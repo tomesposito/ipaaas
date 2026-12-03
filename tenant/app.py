@@ -1,0 +1,175 @@
+import argparse
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import sqlite3
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from broker import HOSTS
+from engine import ASK, Engine, init
+from watchdog import activate, eligible, supervise
+
+STYLE = """body{margin:3rem auto;padding:0 1.5rem;max-width:58rem;background:#f6f6f1;color:#182d26;font:17px/1.5 system-ui}
+nav{display:flex;gap:2rem;border-bottom:2px solid #295649;padding-bottom:1rem}a{color:#12614a}section,details,aside{
+background:white;border:1px solid #cbd6cd;padding:1rem;margin:1rem 0;border-radius:8px}button,input{font:inherit;padding:.5rem}
+button{color:white;background:#205744;border:0;border-radius:4px;margin:.3rem}input[type=text]{width:min(94%,34rem)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.87rem}summary{cursor:pointer}aside{background:#fff1c3}"""
+
+
+def pre(value):
+    return "<pre>" + escape(json.dumps(value, indent=2, ensure_ascii=False)) + "</pre>"
+
+
+def serve(root, authority, port, offline=False):
+    engine = Engine(root)
+    token = secrets.token_urlsafe(24)
+
+    def agent():
+        while True:
+            try:
+                engine.wake()
+            except Exception as exc:
+                print("Author unavailable:", type(exc).__name__, flush=True)
+            time.sleep(.5)
+
+    if not offline:
+        threading.Thread(target=agent, daemon=True).start()
+
+    class UI(BaseHTTPRequestHandler):
+        def form(self, route, content):
+            return (f'<form method="post" action="/{route}"><input type="hidden" name="csrf" '
+                    f'value="{token}">{content}</form>')
+
+        def display(self, body, status=200):
+            page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                    '<title>Tenant workspace</title><style>'+STYLE+'</style><nav><a href="/">Chat</a>'
+                    '<a href="/jobs">Jobs</a><a href="/keys">Keys</a></nav>'+body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(page)
+
+        def allowed(self):
+            return self.headers.get("Host") in {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+        def do_GET(self):
+            if not self.allowed():
+                return self.send_error(403)
+            route = urlsplit(self.path).path
+            if route not in {"/", "/jobs", "/keys"}:
+                return self.send_error(404)
+            try:
+                engine.validate()
+                engine.services()
+                with engine.tx() as db:
+                    jobs = db.execute("SELECT * FROM jobs ORDER BY id DESC").fetchall()
+                    alerts = [f'Job {j["id"]} · {j["incident"]}' for j in jobs if j["incident"]]
+                    cards = db.execute("SELECT * FROM cards ORDER BY rowid DESC").fetchall()
+                    waits = sum(c["state"]=="waiting" and time.time()<c["expiry"]<time.time()+3600 for c in cards)
+                    try:
+                        active = eligible(root, authority) and time.time()-(root/"heartbeat").stat().st_mtime<4
+                    except OSError:
+                        active = False
+                    body = (f'<aside>Agent {"offline" if offline else "idle"} · {len(alerts)} paused incidents · '
+                            f'{waits} approvals expiring within an hour · '
+                            f'{"dispatcher online" if active else "dispatch inhibited or stale"}</aside>')
+                    if alerts:
+                        body += "<aside>"+escape(" / ".join(alerts))+"</aside>"
+                    if route == "/keys":
+                        body += "<h1>Keys</h1>"
+                        for name, host in HOSTS.items():
+                            connected = name in engine.broker.connected()
+                            body += f"<section><h2>{name}</h2>{host} · "
+                            body += "Connected" if connected else self.form("connect",
+                                f'<input type="hidden" name="name" value="{name}"><label><input type="checkbox" '
+                                f'name="host" value="{host}" required> Confirm {host}</label>'
+                                '<button>Create synthetic test key</button>')
+                            body += "</section>"
+                    elif route == "/jobs":
+                        body += "<h1>Jobs</h1>"
+                        for j in jobs:
+                            if not j["pin"]:
+                                continue
+                            m = engine.manifest(db, j["pin"])
+                            runs = db.execute("SELECT * FROM runs WHERE job=? ORDER BY occurrence DESC",(j["id"],))
+                            body += (f'<details><summary>#{j["id"]} CRM leads sync · {escape(j["state"])} · '
+                                     f'{j["pin"][:12]}</summary><p>Every {m["schedule_seconds"]}s · Next '
+                                     f'{time.ctime(j["next"])} UTC</p>'+pre(m)+"<h3>Runs</h3>"+
+                                     "".join(pre(dict(r)) for r in runs)+"</details>")
+                    else:
+                        body += "<h1>Chat</h1>"+self.form("ask",f'<input type="text" name="ask" aria-label="Job request" value="{ASK}"><button>Plan job</button>')
+                        for c in cards:
+                            body += f'<section><h2>Job {c["job"]} · {escape(c["step"])}</h2>'
+                            data = json.loads(c["checkpoint"])
+                            if c["step"] == "plan":
+                                data["connections"] = {n:n in engine.broker.connected() for n in HOSTS}
+                            body += pre(data)
+                            if c["state"]=="waiting" and c["expiry"]>time.time():
+                                if c["step"]=="first use" and set(engine.broker.connected())!=set(HOSTS):
+                                    body += '<a href="/keys">Connect missing test keys</a>'
+                                else:
+                                    body += self.form("resolve",f'<input type="hidden" name="id" value="{c["id"]}">'
+                                        '<button name="action" value="approve">Approve</button>'
+                                        '<button name="action" value="reject">Reject</button>')
+                            else:
+                                body += escape(c["state"] if c["state"]!="waiting" else "expired")
+                            body += "</section>"
+                self.display(body)
+            except Exception:
+                self.display("<aside>Degraded · Registry or artifact unavailable. Dispatch requires validation.</aside>",503)
+
+        def do_POST(self):
+            if not self.allowed() or not 0<int(self.headers.get("Content-Length",0))<=4096:
+                return self.send_error(403)
+            try:
+                data = {k:v[0] for k,v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
+                if not secrets.compare_digest(data.get("csrf",""),token):
+                    return self.send_error(403)
+                engine.validate()
+                if self.path == "/connect":
+                    engine.services()
+                    engine.broker.connect(data["name"],data["host"])
+                elif self.path == "/ask" and not offline:
+                    engine.ask(data["ask"])
+                elif self.path == "/resolve":
+                    engine.resolve(data["id"],data["action"])
+                else:
+                    return self.send_error(400)
+                self.send_response(303)
+                self.send_header("Location","/")
+                self.end_headers()
+            except (ValueError, KeyError, PermissionError) as exc:
+                self.display("<aside>"+escape(str(exc))+"</aside>",409)
+
+    ThreadingHTTPServer(("127.0.0.1",port), UI).serve_forever()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["init","activate","watchdog","serve"])
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--authority", type=Path)
+    parser.add_argument("--interval",type=int,default=60)
+    parser.add_argument("--port",type=int,default=8765)
+    parser.add_argument("--offline",action="store_true")
+    args = parser.parse_args()
+    if args.command == "init":
+        init(args.root,args.interval)
+    elif not args.authority:
+        parser.error("--authority required")
+    elif args.command == "activate":
+        activate(args.root,args.authority)
+    elif args.command == "watchdog":
+        signal.signal(signal.SIGTERM, lambda *_: exit(0))
+        supervise(args.root,args.authority)
+    else:
+        serve(args.root,args.authority,args.port,args.offline)

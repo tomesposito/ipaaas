@@ -1,0 +1,122 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+from broker import HOSTS
+
+HERE = Path(__file__).resolve().parent
+WORKLOAD = HERE.parent / "spike/workload"
+
+
+def digest(value):
+    if not isinstance(value, bytes):
+        value = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(value).hexdigest()
+
+
+def save(root, data):
+    key = digest(data)
+    path = root / key
+    if not path.exists():
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
+            tmp.write(data)
+        os.replace(tmp.name, path)
+    return key
+
+
+def build(root, patch):
+    src = (WORKLOAD / "main.go").read_text()
+    # Schema errors are distinct from permitted empty email values.
+    validation = '''
+    var records []map[string]json.RawMessage
+    if err := json.Unmarshal(raw, &records); err != nil { fail(2, "invalid batch") }
+    for i, row := range records {
+        email, ok := row["email"]
+        PATCH
+        if !ok || string(email) == "null" { fail(42, "schema drift") }
+        if err := json.Unmarshal(email, &src[i].Email); err != nil { fail(42, "schema drift") }
+    }
+'''
+    fallback = 'if !ok { email, ok = row["email_address"] }' if patch else ''
+    src = src.replace("fetched := len(src)", validation.replace("PATCH", fallback) + "fetched := len(src)")
+    go = shutil.which("go") or str(Path.home() / "workspace/tools/go1.23.4/bin/go")
+    mod = (WORKLOAD / "go.mod").read_bytes()
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        (work / "main.go").write_text(src)
+        (work / "go.mod").write_bytes(mod)
+        env = dict(PATH=os.path.dirname(go) + ":/usr/bin", HOME=directory,
+                   GOCACHE=str(root.parent / "build-cache"), GOTOOLCHAIN="local",
+                   GOPROXY="off", GOSUMDB="off", GOENV="off", GOOS="wasip1",
+                   GOARCH="wasm", CGO_ENABLED="0", GOMAXPROCS="2")
+        Path(env["GOCACHE"]).mkdir(exist_ok=True)
+        (work / "tmp").mkdir()
+        env["TMPDIR"] = str(work / "tmp")
+        subprocess.run([sys.executable, HERE / "build_sandbox.py", go, "build", "-trimpath", "-buildvcs=false", "-o", "job.wasm", "."],
+                       cwd=work, env=env, check=True, timeout=180)
+        return {"artifact": save(root, (work / "job.wasm").read_bytes()),
+                "source": save(root, src.encode()), "dependencies": save(root, mod),
+                "compiler": subprocess.check_output([go, "version"], env=env, text=True).strip()}
+
+
+class Drift(Exception):
+    pass
+
+
+class Incomplete(Exception):
+    pass
+
+
+class Host:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.process = subprocess.Popen(["node", HERE / "host.mjs"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, text=True, env={"PATH": os.defpath})
+
+    def run(self, root, artifact, batch):
+        rows = batch["rows"]
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            (work / "source.json").write_text(json.dumps(rows))
+            request = dict(path=str(root / artifact), hash=artifact, work=folder)
+            with self.lock:
+                self.process.stdin.write(json.dumps(request) + "\n")
+                self.process.stdin.flush()
+                if not select.select([self.process.stdout], [], [], 15)[0]:
+                    self.process.kill()
+                    raise RuntimeError("WASM timeout")
+                code = json.loads(self.process.stdout.readline())["code"]
+            if code == 42:
+                raise Drift()
+            if code:
+                raise RuntimeError("WASM execution failed")
+            result = work / "destination.json"
+            output = json.loads(result.read_text()) if result.exists() else []
+        rejected = sum(r.get("email", r.get("email_address")) == "" for r in rows)
+        accepted = len(output)
+        distinct = {r.get("email", r.get("email_address")) for r in rows} - {""}
+        if batch["expected"] != len(rows) or distinct != {r["email"] for r in output}:
+            raise Incomplete()
+        return output, dict(fetched=len(rows), accepted=accepted, rejected=rejected,
+                            duplicates=len(rows)-accepted-rejected)
+
+
+def environment():
+    return {name: digest((HERE / name).read_bytes()) for name in
+            ("runtime.py", "host.mjs", "broker.py", "engine.py", "build_sandbox.py")} | {
+                "node": subprocess.check_output(["node", "-v"], text=True).strip()}
+
+
+def verify(root, manifest):
+    for key in ("source", "artifact", "dependencies"):
+        if digest((root / manifest[key]).read_bytes()) != manifest[key]:
+            raise ValueError("Artifact integrity failure")
+    if manifest["runtime"] != environment() or manifest["connections"] != HOSTS:
+        raise ValueError("Execution closure changed")
