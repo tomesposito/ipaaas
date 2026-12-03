@@ -1,0 +1,82 @@
+{
+  "native": {
+    "exit": 0,
+    "summary_line": [
+      "SUMMARY {\"committed_new\":95,\"completeness\":\"reconciled\",\"destination_total\":95,\"duplicates_dropped\":20,\"fetched\":120,\"kept\":95,\"rejected\":5,\"skipped_resume\":0,\"watermark\":\"2026-12-02T09:00:00Z\"}"
+    ],
+    "destination_total": 95,
+    "destination_unique_emails": 95,
+    "checkpoint": {
+      "committed_count": 95,
+      "watermark": "2026-12-02T09:00:00Z"
+    }
+  },
+  "wasm": {
+    "exit": 0,
+    "summary_line": [
+      "SUMMARY {\"committed_new\":95,\"completeness\":\"reconciled\",\"destination_total\":95,\"duplicates_dropped\":20,\"fetched\":120,\"kept\":95,\"rejected\":5,\"skipped_resume\":0,\"watermark\":\"2026-12-02T09:00:00Z\"}"
+    ],
+    "destination_total": 95,
+    "destination_unique_emails": 95,
+    "checkpoint": {
+      "committed_count": 95,
+      "watermark": "2026-12-02T09:00:00Z"
+    }
+  },
+  "cold_start_native": {
+    "median_ms": 11.84,
+    "min_ms": 10.34,
+    "n": 20
+  },
+  "cold_start_wasm": {
+    "median_ms": 285.78,
+    "min_ms": 222.09,
+    "n": 20
+  },
+  "rss_native_kb": 11284,
+  "rss_wasm_kb": 99020,
+  "denial_native": {
+    "exit": 10,
+    "marker": [
+      "DENIED_EFFECT_SUCCEEDED bytes=1191"
+    ]
+  },
+  "denial_wasm": {
+    "exit": 11,
+    "marker": [
+      "DENIED_EFFECT_BLOCKED err=open /etc/passwd: Invalid argument"
+    ]
+  },
+  "timeout_native": {
+    "outcome": "killed_by_harness_timeout",
+    "elapsed_ms": 502
+  },
+  "timeout_wasm": {
+    "outcome": "killed_by_harness_timeout",
+    "elapsed_ms": 508
+  },
+  "crash_resume_native": {
+    "crash_exit": 3,
+    "destination_after_crash": 2,
+    "resume_exit": 0,
+    "resume_summary": [
+      "SUMMARY {\"committed_new\":93,\"completeness\":\"reconciled\",\"destination_total\":95,\"duplicates_dropped\":20,\"fetched\":120,\"kept\":95,\"rejected\":5,\"skipped_resume\":2,\"watermark\":\"2026-12-02T09:00:00Z\"}"
+    ],
+    "final_total": 95,
+    "final_unique": 95
+  },
+  "crash_resume_wasm": {
+    "crash_exit": 3,
+    "destination_after_crash": 2,
+    "resume_exit": 0,
+    "resume_summary": [
+      "SUMMARY {\"committed_new\":93,\"completeness\":\"reconciled\",\"destination_total\":95,\"duplicates_dropped\":20,\"fetched\":120,\"kept\":95,\"rejected\":5,\"skipped_resume\":2,\"watermark\":\"2026-12-02T09:00:00Z\"}"
+    ],
+    "final_total": 95,
+    "final_unique": 95
+  },
+  "sizes": {
+    "native_bytes": 2919595,
+    "wasm_bytes": 3324140
+  }
+}
