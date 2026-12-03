@@ -31,7 +31,7 @@ def save(root, data):
     return key
 
 
-def build(root, patch):
+def build(root, patch, progress):
     src = (WORKLOAD / "main.go").read_text()
     # Schema errors are distinct from permitted empty email values.
     validation = '''
@@ -46,6 +46,7 @@ def build(root, patch):
 '''
     fallback = 'if !ok { email, ok = row["email_address"] }' if patch else ''
     src = src.replace("fetched := len(src)", validation.replace("PATCH", fallback) + "fetched := len(src)")
+    src = src.replace('fmt.Printf("SUMMARY %s', 'if err := os.WriteFile(filepath.Join(base, "summary.json"), out, 0600); err != nil { fail(2, "summary") }; fmt.Printf("SUMMARY %s')
     go = shutil.which("go") or str(Path.home() / "workspace/tools/go1.23.4/bin/go")
     mod = (WORKLOAD / "go.mod").read_bytes()
     with tempfile.TemporaryDirectory() as directory:
@@ -59,6 +60,7 @@ def build(root, patch):
         Path(env["GOCACHE"]).mkdir(exist_ok=True)
         (work / "tmp").mkdir()
         env["TMPDIR"] = str(work / "tmp")
+        progress("compiling")
         subprocess.run([sys.executable, HERE / "build_sandbox.py", go, "build", "-trimpath", "-buildvcs=false", "-o", "job.wasm", "."],
                        cwd=work, env=env, check=True, timeout=180)
         return {"artifact": save(root, (work / "job.wasm").read_bytes()),
@@ -80,12 +82,12 @@ class Host:
         self.process = subprocess.Popen(["node", HERE / "host.mjs"], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, text=True, env={"PATH": os.defpath})
 
-    def run(self, root, artifact, batch):
+    def run(self, root, artifact, batch, refs):
         rows = batch["rows"]
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             (work / "source.json").write_text(json.dumps(rows))
-            request = dict(path=str(root / artifact), hash=artifact, work=folder)
+            request = dict(path=str(root / artifact), hash=artifact, work=folder, refs=refs)
             with self.lock:
                 self.process.stdin.write(json.dumps(request) + "\n")
                 self.process.stdin.flush()
@@ -97,12 +99,16 @@ class Host:
                 raise Drift()
             if code:
                 raise RuntimeError("WASM execution failed")
+            summary = json.loads((work / "summary.json").read_text())
             result = work / "destination.json"
             output = json.loads(result.read_text()) if result.exists() else []
         rejected = sum(r.get("email", r.get("email_address")) == "" for r in rows)
         accepted = len(output)
         distinct = {r.get("email", r.get("email_address")) for r in rows} - {""}
-        if batch["expected"] != len(rows) or distinct != {r["email"] for r in output}:
+        if (batch["expected"] != len(rows) or distinct != {r["email"] for r in output}
+                or summary["fetched"] != len(rows) or summary["kept"] != accepted
+                or summary["rejected"] != rejected or summary["committed_new"] != accepted
+                or len(rows) != accepted + rejected + summary["duplicates_dropped"]):
             raise Incomplete()
         return output, dict(fetched=len(rows), accepted=accepted, rejected=rejected,
                             duplicates=len(rows)-accepted-rejected)

@@ -1,0 +1,16 @@
+[Unit]
+Description=B-02 synthetic tenant schedule supervisor
+After=local-fs.target
+RequiresMountsFor=/var/lib/ipaaas-fence
+
+[Service]
+User=ipaaas
+WorkingDirectory=/opt/ipaaas
+ExecStart=/usr/bin/python3 tenant/app.py watchdog /var/lib/ipaaas/tenant --authority /var/lib/ipaaas-fence
+Restart=always
+RestartSec=2
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

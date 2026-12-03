@@ -22,7 +22,23 @@ Jobs are registered through the VM's local scheduler API. Everything a tenant do
 
 ## Status
 
-Design stage. The design of record, the ruled decisions, the flow walkthrough, and the build queue are in [`docs/`](docs/). No code yet — the build queue (`docs/BUILD-QUEUE.md`) starts with this repo (B-00) and a Go-vs-WASM runtime spike (B-01).
+B-02 implements the single-VM tenant skeleton for reference workload #1. The local author handles the synthetic CRM sync and a known schema change. The scheduler executes pinned Go/WASM artifacts independently. Design and scope are in [docs](docs/).
+
+### Run the tenant skeleton
+
+Use Linux with Landlock ABI 3 or newer, libseccomp, Python 3.10+, Node 22+ and Go 1.23+ on PATH. The compiler uses an offline cache and the standard library. Run as a dedicated local account. Each initialized tenant needs its own private state directory. The fence authority must be outside the snapshot, shared by the original and any recovery candidate, with working exclusive file locks.
+
+```sh
+python3 tenant/app.py init /tmp/b02-tenant --interval 10
+python3 tenant/app.py activate /tmp/b02-tenant --authority /tmp/b02-authority
+python3 tenant/app.py watchdog /tmp/b02-tenant --authority /tmp/b02-authority
+```
+
+In a second terminal run `python3 tenant/app.py serve /tmp/b02-tenant --authority /tmp/b02-authority` and open [the local Chat screen](http://127.0.0.1:8765). Approve the plan, confirm both fixture hosts in Keys, then return to Chat to authorize first use, review the sample and pin the job. The prefilled ask uses the configured interval. Prefix it with “Every morning” for 07:00 UTC. Keys generates fixture credentials internally. The VM accepts no user-supplied credential or connector URL.
+
+For boot supervision, [the systemd unit](tenant/watchdog.service) gives the watchdog its own service. Set its account, checkout and persistent directories for your VM. The watchdog starts inhibited on a new kernel boot. Only the explicit activation command binds the external fence to that boot and tenant directory. On restore, start the watchdog inhibited, stop the old watchdog and its dispatcher, then activate the restored directory against the same authority. Activation verifies the registry and pinned artifacts before the dispatcher may start.
+
+Run `python3 tenant/acceptance.py` for the HTTP create flow, offline schedule, drift approval and rejection, broker denial, completeness and recovery drills. It creates and removes private temporary tenants and loopback destinations.
 
 Until the pre-live-credentials gates drills (B-03) pass, development uses synthetic data and test destinations only. No live tenant credentials before that gate.
 
@@ -31,7 +47,7 @@ Until the pre-live-credentials gates drills (B-03) pass, development uses synthe
 All v1 design decisions were ruled on Dec 3, 2026 (D-01..D-09, S-01..S-03, in `docs/AGENTIC-IPAAS-RULING-SHEET-v1.md`), including:
 
 - Apache-2.0 license (D-09)
-- Go as the default compiled target, WASM as the intended runtime form to be settled by the B-01 spike (D-03)
+- Go as the default compiled target, WASM under a capability host as the runtime form settled by B-01 (D-03)
 - One standard VM size for v1 — 2 vCPU / 2 GB / 40 GB — not final until the workload-envelope measurement in B-03 (D-06)
 - Tenant VMs pull updates; nobody pushes code into a sovereign VM, with a signed security channel (D-05)
 - Backups are a guest-encrypted volume under a tenant-held external key; a lost key means backups are unrecoverable, stated plainly (D-08)

@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -21,6 +22,12 @@ def lock(authority):
     return fd
 
 
+def binding(root, epoch):
+    # A restored VM can have exactly the same absolute paths and disk contents.
+    # The boot nonce comes from the running kernel, outside the restored volume.
+    return [str(root.resolve()), Path("/proc/sys/kernel/random/boot_id").read_text().strip(), epoch]
+
+
 def activate(root, authority):
     if root.resolve() == authority.resolve() or root.resolve() in authority.resolve().parents:
         raise ValueError("Keep fencing authority outside recovered state")
@@ -31,12 +38,12 @@ def activate(root, authority):
         epoch = uuid.uuid4().hex
         (root / "epoch").write_text(epoch)
         new = authority / "next"
-        new.write_text(json.dumps([str(root.resolve()), epoch]))
+        new.write_text(json.dumps(binding(root, epoch)))
         os.replace(new, authority / "active")
 
 
 def eligible(root, authority):
-    return json.loads((authority / "active").read_text()) == [str(root.resolve()), (root / "epoch").read_text()]
+    return json.loads((authority / "active").read_text()) == binding(root, (root / "epoch").read_text())
 
 
 def worker(root):
@@ -48,6 +55,7 @@ def worker(root):
         db.execute("UPDATE runs SET status='effect unknown' WHERE status='claimed'")
     while True:
         engine.dispatch()
+        (root / "worker-alive").touch()
         time.sleep(.15)
 
 
@@ -62,14 +70,20 @@ def supervise(root, authority):
                 child = subprocess.Popen([sys.executable, __file__, str(root), str(fence.fileno())],
                                          pass_fds=(fence.fileno(),))
                 try:
+                    started = time.time()
                     while child.poll() is None:
-                        (root / "heartbeat").write_text(str(time.time()))
+                        alive = root / "worker-alive"
+                        last = alive.stat().st_mtime if alive.exists() else 0
+                        if time.time() - max(started,last) > 30:
+                            break
+                        if last >= started:
+                            (root / "heartbeat").touch()
                         time.sleep(1)
                 finally:
                     if child.poll() is None:
                         child.terminate()
                     child.wait()
-        except (OSError, ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, IndexError) as error:
             print(f"Dispatch inhibited: {error}", file=sys.stderr, flush=True)
         time.sleep(1)
 

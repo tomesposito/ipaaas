@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import secrets
 import signal
-import sqlite3
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -78,9 +77,13 @@ def serve(root, authority, port, offline=False):
                         active = eligible(root, authority) and time.time()-(root/"heartbeat").stat().st_mtime<4
                     except OSError:
                         active = False
-                    body = (f'<aside>Agent {"offline" if offline else "idle"} · {len(alerts)} paused incidents · '
+                    state = "offline" if offline else db.execute("SELECT agent FROM tenant").fetchone()[0]
+                    body = (f'<aside>Agent {escape(state)} · {len(alerts)} paused incidents · '
                             f'{waits} approvals expiring within an hour · '
                             f'{"dispatcher online" if active else "dispatch inhibited or stale"}</aside>')
+                    if route == "/" and (state in {"writing","compiling","test run"} or
+                                         any(j["state"]=="build queued" for j in jobs)):
+                        body += '<meta http-equiv="refresh" content="2"><p>Building and testing your draft…</p>'
                     if alerts:
                         body += "<aside>"+escape(" / ".join(alerts))+"</aside>"
                     if route == "/keys":
@@ -101,17 +104,33 @@ def serve(root, authority, port, offline=False):
                             m = engine.manifest(db, j["pin"])
                             runs = db.execute("SELECT * FROM runs WHERE job=? ORDER BY occurrence DESC",(j["id"],))
                             body += (f'<details><summary>#{j["id"]} CRM leads sync · {escape(j["state"])} · '
-                                     f'{j["pin"][:12]}</summary><p>Every {m["schedule_seconds"]}s · Next '
+                                     f'{j["pin"][:12]}</summary><p>{escape(m["schedule"])} · Next '
                                      f'{time.ctime(j["next"])} UTC</p>'+pre(m)+"<h3>Runs</h3>"+
                                      "".join(pre(dict(r)) for r in runs)+"</details>")
                     else:
-                        body += "<h1>Chat</h1>"+self.form("ask",f'<input type="text" name="ask" aria-label="Job request" value="{ASK}"><button>Plan job</button>')
+                        body += "<h1>Chat</h1>"
+                        if not jobs:
+                            body += "<p>Describe the CRM sync to create your first job. I’ll ask for test connections when needed.</p>"
+                        body += self.form("ask",f'<input type="text" name="ask" aria-label="Job request" value="{ASK}"><button>Plan job</button>')
                         for c in cards:
                             body += f'<section><h2>Job {c["job"]} · {escape(c["step"])}</h2>'
+                            if c["step"] in {"patch", "pin"} and c["state"]=="approve":
+                                body += '<p>Version pinned. <a href="/jobs">View schedule and runs</a></p>'
                             data = json.loads(c["checkpoint"])
                             if c["step"] == "plan":
                                 data["connections"] = {n:n in engine.broker.connected() for n in HOSTS}
-                            body += pre(data)
+                            if c["step"] in {"patch", "pin", "test"}:
+                                m = data["manifest"]
+                                body += (f'<p>{escape(m["name"])} · {escape(m["schedule"])} · '
+                                         f'{escape(m["language"])} · Artifact {escape(data["artifact_short"])}</p>'
+                                         f'<p>{escape(", ".join(m["grants"]))} · Estimated cost $0</p>'
+                                         f'<p>{escape(m["completeness"])}</p>'
+                                         +pre(m["test_evidence"]))
+                                if c["step"] == "patch":
+                                    body += "<h3>Manifest changes</h3>"+pre(data["delta"])
+                                body += "<details><summary>Approved closure and version history</summary>"+pre(data)+"</details>"
+                            else:
+                                body += pre(data)
                             if c["state"]=="waiting" and c["expiry"]>time.time():
                                 if c["step"]=="first use" and set(engine.broker.connected())!=set(HOSTS):
                                     body += '<a href="/keys">Connect missing test keys</a>'
@@ -119,6 +138,10 @@ def serve(root, authority, port, offline=False):
                                     body += self.form("resolve",f'<input type="hidden" name="id" value="{c["id"]}">'
                                         '<button name="action" value="approve">Approve</button>'
                                         '<button name="action" value="reject">Reject</button>')
+                                if c["step"] in {"plan", "test"}:
+                                    body += self.form("resolve", f'<input type="hidden" name="id" value="{c["id"]}">'
+                                        f'<input type="text" aria-label="Revised request" name="revision" value="{ASK}">'
+                                        '<button name="action" value="change">Change plan</button>')
                             else:
                                 body += escape(c["state"] if c["state"]!="waiting" else "expired")
                             body += "</section>"
@@ -140,7 +163,7 @@ def serve(root, authority, port, offline=False):
                 elif self.path == "/ask" and not offline:
                     engine.ask(data["ask"])
                 elif self.path == "/resolve":
-                    engine.resolve(data["id"],data["action"])
+                    engine.resolve(data["id"],data["action"],data.get("revision",""))
                 else:
                     return self.send_error(400)
                 self.send_response(303)

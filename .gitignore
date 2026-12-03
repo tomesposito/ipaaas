@@ -2,3 +2,4 @@
 *.tmp
 spike/sync-native
 spike/sync.wasm
+__pycache__/
