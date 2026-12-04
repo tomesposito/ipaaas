@@ -127,9 +127,9 @@ def serve(root, authority, port, offline=False):
                             body += self.form("manual", f'<input type="hidden" name="job" value="{j["id"]}"><button>Run job</button>')
                             m = engine.manifest(db, j["pin"])
                             runs = db.execute("SELECT * FROM runs WHERE job=? ORDER BY occurrence DESC",(j["id"],))
-                            body += (f'<details><summary>#{j["id"]} CRM leads sync · {escape(j["state"])} · '
-                                     f'{j["pin"][:12]}</summary><p>{escape(m["schedule"])} · Next '
-                                     f'{time.ctime(j["next"])} UTC</p>'+pre(m)+"<h3>Runs</h3>"+
+                            upcoming = f' · Next {time.ctime(j["next"])} UTC' if j["next"] is not None else ""
+                            body += (f'<details><summary>#{j["id"]} {escape(m["name"])} · {escape(j["state"])} · '
+                                     f'{j["pin"][:12]}</summary><p>{escape(m["schedule"])}{upcoming}</p>'+pre(m)+"<h3>Runs</h3>"+
                                      "".join(pre(dict(r)) for r in runs)+"</details>")
                     else:
                         body += "<h1>Chat</h1>"

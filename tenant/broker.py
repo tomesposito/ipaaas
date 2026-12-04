@@ -8,6 +8,7 @@ import json
 import secrets
 import socket
 from database import connection
+import reference_connectors as reference
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -47,11 +48,16 @@ class Broker:
                 self.wfile.write(raw)
 
             def handle_effect(self, name):
+                host = self.headers.get("Host")
+                key_name = host if host in reference.ORIGINS else name
                 with connection(broker.fixture) as fixture:
-                    key = fixture.execute("SELECT verifier FROM verifiers WHERE name=?", (name,)).fetchone()
+                    key = fixture.execute("SELECT verifier FROM verifiers WHERE name=?", (key_name,)).fetchone()
                 token = self.headers.get("Authorization", "")
-                if (self.headers.get("Host") != HOSTS[name] or self.path != "/leads"
-                        or not key or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), key[0])):
+                if not key or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), key[0]):
+                    return self.reply({}, 403)
+                if host in reference.ORIGINS:
+                    return reference.serve(self, broker.fixture, host, self.command)
+                if host != HOSTS[name] or self.path != "/leads":
                     return self.reply({}, 403)
                 with connection(broker.fixture) as db:
                     if name == "crm":
@@ -82,9 +88,17 @@ class Broker:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def connect(self, name, confirmed):
-        if HOSTS.get(name) != confirmed or name not in HOSTS:
+        if name not in HOSTS or HOSTS[name] != confirmed:
             raise ValueError("Confirm the fixture host")
-        # The private .test zone has two CNAMEs to localhost. Resolve the
+        self._enroll(name)
+
+    def connect_reference(self, role, host):
+        if reference.ORIGINS.get(host) != role or role not in HOSTS:
+            raise ValueError("Unknown reference fixture")
+        self._enroll(host)
+
+    def _enroll(self, name):
+        # The private .test zone routes to localhost. Resolve the
         # target once at enrollment and connect only to that numeric pin.
         answers = socket.getaddrinfo("localhost", None, socket.AF_INET, socket.SOCK_STREAM)
         addresses = {a[4][0] for a in answers}
@@ -117,7 +131,7 @@ class Broker:
         finally:
             self.sessions.pop(identity, None)
 
-    def request(self, identity, ref, host, method, rows=None):
+    def request(self, identity, ref, host, method, rows=None, *, resource="leads", after=None):
         session = self.sessions.get(identity)
         if not session or session[5] < time.monotonic():
             raise PermissionError("Execution identity expired")
@@ -125,41 +139,65 @@ class Broker:
         name = next((name for name in refs if refs[name] == ref), None)
         operations = {("crm", "GET"): "read crm.test/leads",
                       ("warehouse", "POST"): "upsert warehouse.test/leads"}
-        operation = operations.get((name,method))
+        fixture = host in reference.ORIGINS
+        key_name = host if fixture else name
+        if fixture:
+            verb = reference.operation(name, method, resource)
+            operation = f"{verb} {host}/{resource}" if verb and reference.ORIGINS[host] == name else None
+        else:
+            operation = operations.get((name,method)) if HOSTS.get(name) == host and resource == "leads" else None
         once_allowed = operation and "once "+operation in grants and (lane=="build" or once is not None)
-        if name not in HOSTS or host != HOSTS[name] or (operation not in grants and not once_allowed):
+        standing_allowed = operation in grants and resource != "invoice-drafts"
+        if not operation or not (standing_allowed or once_allowed):
             raise PermissionError("Effect denied")
+        if after is not None and (resource != "changes" or type(after) is not int or after < 0):
+            raise PermissionError("Invalid source cursor")
         with connection(self.vault) as db:
-            token = db.execute("SELECT token,address FROM keys WHERE name=?", (name,)).fetchone()
+            token = db.execute("SELECT token,address FROM keys WHERE name=?", (key_name,)).fetchone()
         if not token:
             raise PermissionError("Missing fixture connection")
         if token[1] != "127.0.0.1":
             raise PermissionError("Invalid address pin")
         if method == "POST":
-            if not isinstance(rows,list) or any(not isinstance(row,dict) or
+            if resource == "invoice-drafts":
+                if not isinstance(rows, list) or not rows or not all(reference.valid_draft(row) for row in rows):
+                    raise PermissionError("Unclassified invoice draft")
+            elif not isinstance(rows,list) or any(not isinstance(row,dict) or
                     not set(row) <= {"id","email","name","updated_at"} or
                     not isinstance(row.get("email"),str) or
+                    (fixture and not isinstance(row.get("updated_at"), str)) or
                     any(not isinstance(value,str) for value in row.values()) for row in rows):
                 raise PermissionError("Unclassified warehouse fields")
             if once is not None:
                 with connection(self.root / "registry.db") as db:
                     db.execute("BEGIN IMMEDIATE")
-                    card = db.execute("""SELECT checkpoint,expiry FROM cards WHERE id=? AND job=?
-                        AND parent_pin=? AND state='approve' AND step='effect'""",
+                    card = db.execute("""SELECT c.checkpoint,c.expiry FROM cards c JOIN jobs j
+                        ON j.id=c.job AND j.state='live' AND j.pin=c.parent_pin
+                        WHERE c.id=? AND c.job=? AND c.parent_pin=? AND c.state='approve' AND c.step='effect'
+                        AND c.principal='owner' AND c.policy_revision=1""",
                         (once,job,pin)).fetchone()
                     if not card or card[1] <= time.time():
                         raise PermissionError("Once grant expired or consumed")
                     checkpoint = json.loads(card[0])
-                    if checkpoint["rows"] != rows or checkpoint["operation"] != operations[(name,method)]:
+                    if checkpoint["rows"] != rows or checkpoint["operation"] != operation:
                         raise PermissionError("Once grant parameters differ")
                     db.execute("UPDATE cards SET state='spent' WHERE id=?",(once,))
         conn = http.client.HTTPConnection(token[1], self.server.server_port, timeout=3)
         try:
-            conn.request(method, "/leads", json.dumps(rows) if rows is not None else None,
+            path = "/" + resource + (f"?after={after}" if after is not None else "")
+            body = [reference.encode(host, row) for row in rows] if fixture and rows is not None else rows
+            conn.request(method, path, json.dumps(body) if body is not None else None,
                          {"Host": host, "Authorization": token[0], "X-Fixture-Preview": str(int(lane=="build"))})
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError("Test connector refused effect")
-            return json.load(response)
+            reply = json.load(response)
+            if fixture and method == "GET":
+                return reference.batch(host, resource, reply, after or 0)
+            if fixture and method == "POST":
+                expected = [reference.receipt_id(host, resource, row) for row in rows]
+                if reply.get("committed") != len(rows) or reply.get("receipts") != expected:
+                    raise ValueError("Unverified fixture receipt")
+            return reply
         finally:
             conn.close()

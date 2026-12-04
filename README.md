@@ -24,6 +24,20 @@ Jobs are registered through the VM's local scheduler API. Everything a tenant do
 
 B-02 implements the single-VM tenant skeleton for reference workload #1. The local author handles the synthetic CRM sync and a known schema change. The scheduler executes pinned Go/WASM artifacts independently. Design and scope are in [docs](docs/).
 
+### Run the four reference workloads
+
+From the repository root on x86-64 or arm64 Linux, run the following command. Use Python 3.10+, Node 22+ with WASI, Go 1.23+ on PATH, libseccomp.so.2 and a kernel that permits Landlock ABI 3+, seccomp, loopback sockets and process supervision. The run needs a writable temporary directory with space for a Go build cache. Set `TMPDIR` if your system temporary directory is small.
+
+```sh
+python3 tenant/reference_suite.py
+```
+
+The command builds the contact and invoice jobs offline with the Go standard library. It creates a disposable tenant for each workload and connector pair, previews the artifact against test connections, and pins the tested manifest. All endpoints run on loopback and the suite generates its own fixture keys. You can run it again from the same checkout.
+
+Expect eight `PASS` lines and exit 0. Each line identifies the workload, vendor pair and record counts. An assertion or runtime failure exits nonzero. The scheduled sync checks deduplication and a short source batch. The webhook test delivers a signed notification to the tenant HTTP endpoint. The polling test kills the dispatcher after the first page and checks the replacement worker's reads, writes and receipts. The invoice test exercises owner rejection, exact approval and attempted grant reuse against a recording draft ledger. Neither the model nor a vendor account is needed.
+
+The B-02 and B-03 regression commands and the extra guest-storage prerequisites for B-03 are documented below.
+
 ### Run the tenant skeleton
 
 Use Linux with Landlock ABI 3 or newer, libseccomp, Python 3.10+, Node 22+ and Go 1.23+ on PATH. The compiler uses an offline cache and the standard library. Run as a dedicated local account. Each initialized tenant needs its own private state directory. The fence authority must be outside the snapshot, shared by the original and any recovery candidate, with working exclusive file locks.

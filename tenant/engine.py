@@ -28,6 +28,12 @@ CREATE TABLE runs(job, occurrence REAL, pin, artifact, status, counts, duration,
 
 
 SUPPORT_SCHEMA = """
+CREATE VIEW IF NOT EXISTS dispatchable_jobs AS
+ SELECT j.* FROM jobs j WHERE j.state='live' AND NOT EXISTS (
+   SELECT 1 FROM runs r WHERE r.job=j.id AND (r.status='claimed' OR
+     (r.status IN ('awaiting approval','approved') AND EXISTS (
+       SELECT 1 FROM versions v WHERE v.pin=j.pin AND json_extract(v.manifest,'$.input')='changes'))));
+CREATE TABLE IF NOT EXISTS run_receipts(job, occurrence REAL, receipts NOT NULL, cursor INTEGER, PRIMARY KEY(job,occurrence));
 CREATE TABLE IF NOT EXISTS hooks(job PRIMARY KEY, secret);
 CREATE TABLE IF NOT EXISTS inbox(event, job, pin, lane, arrived REAL, claimed REAL, PRIMARY KEY(job,lane,event));
 CREATE TABLE IF NOT EXISTS pending(job, occurrence REAL, pin, rows, counts, card, PRIMARY KEY(job,occurrence));
@@ -48,6 +54,8 @@ def migrate(root):
 
 
 def next_fire(m, now):
+    if m["schedule"] == "webhook":
+        return None
     if m["schedule"] == "daily 07:00 UTC":
         day = datetime.fromtimestamp(now, timezone.utc).replace(hour=7, minute=0, second=0, microsecond=0)
         return (day if day.timestamp() > now else day + timedelta(days=1)).timestamp()
@@ -304,9 +312,33 @@ class Engine:
                 raise ValueError("Inactive job")
             db.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?)",(event,job,j["pin"],lane,now,now if failure else None))
 
+    def read_batch(self, m, identity, refs, cursor=None):
+        source = m.get("input", "leads")
+        options = {"resource": source} if "input" in m else {}
+        if source == "changes":
+            options["after"] = int(cursor or 0)
+        return self.broker.request(identity, refs["crm"], m["connections"]["crm"], "GET", **options)
+
+    def write_batch(self, m, identity, refs, rows):
+        options = {"resource": m["output"]} if "output" in m else {}
+        if options and not rows:
+            return {"committed": 0, "receipts": []}
+        return self.broker.request(identity, refs["warehouse"], m["connections"]["warehouse"],
+                                   "POST", rows, **options)
+
+    def finish_batch(self, db, key, m, rows, cursor, receipt):
+        if "output" in m:
+            db.execute("INSERT INTO run_receipts VALUES (?,?,?,?)",
+                       (*key,json.dumps(receipt["receipts"]),cursor))
+        if cursor is not None:
+            db.execute("UPDATE jobs SET watermark=? WHERE id=?", (cursor,key[0]))
+        elif rows and m.get("input") != "invoices":
+            db.execute("UPDATE jobs SET watermark=max(coalesce(watermark,''),?) WHERE id=?",
+                       (max(r["updated_at"] for r in rows),key[0]))
+
     def resume_effect(self):
         with self.tx() as db:
-            effect = db.execute("""SELECT p.* FROM pending p JOIN jobs j ON j.id=p.job
+            effect = db.execute("""SELECT p.*,c.checkpoint FROM pending p JOIN cards c ON c.id=p.card JOIN jobs j ON j.id=p.job
                 AND j.pin=p.pin WHERE j.state='live' LIMIT 1""").fetchone()
             if not effect:
                 return False
@@ -320,7 +352,8 @@ class Engine:
         try:
             self.write_intent(key[0])
             with self.broker.session("dispatch",key[0],effect["pin"],m["grants"],once=effect["card"]) as (identity,refs):
-                counts.update(self.broker.request(identity,refs["warehouse"],HOSTS["warehouse"],"POST",rows))
+                receipt = self.write_batch(m, identity, refs, rows)
+                counts["committed"] = receipt["committed"]
             if counts["committed"] == counts["accepted"]:
                 status = "complete"
         finally:
@@ -329,9 +362,8 @@ class Engine:
                            (status,json.dumps(counts),*key))
                 if status != "complete":
                     db.execute("UPDATE jobs SET state='paused',incident=? WHERE id=?",(status,key[0]))
-                elif rows:
-                    db.execute("UPDATE jobs SET watermark=max(coalesce(watermark,''),?) WHERE id=?",
-                               (max(r["updated_at"] for r in rows),key[0]))
+                else:
+                    self.finish_batch(db, key, m, rows, json.loads(effect["checkpoint"]).get("cursor"), receipt)
         return True
 
     def dispatch(self):
@@ -339,12 +371,12 @@ class Engine:
         if self.resume_effect():
             return
         with self.tx() as db:
-            j = db.execute("SELECT * FROM jobs WHERE state='live' AND next<=? ORDER BY next LIMIT 1",
+            j = db.execute("SELECT * FROM dispatchable_jobs WHERE next<=? ORDER BY next LIMIT 1",
                            (time.time(),)).fetchone()
             event = None
             if not j:
-                event = db.execute("""SELECT i.* FROM inbox i JOIN jobs j ON j.id=i.job AND j.pin=i.pin
-                    WHERE i.claimed IS NULL AND j.state='live' ORDER BY arrived LIMIT 1""").fetchone()
+                event = db.execute("""SELECT i.* FROM inbox i JOIN dispatchable_jobs j ON j.id=i.job AND j.pin=i.pin
+                    WHERE i.claimed IS NULL ORDER BY arrived LIMIT 1""").fetchone()
                 if not event:
                     return
                 j = db.execute("SELECT * FROM jobs WHERE id=?", (event["job"],)).fetchone()
@@ -361,17 +393,21 @@ class Engine:
         batch = None
         try:
             with self.broker.session("dispatch", j["id"], j["pin"], m["grants"]) as (identity, refs):
-                batch = self.broker.request(identity, refs["crm"], HOSTS["crm"], "GET")
-                output, counts = self.host.run(self.objects, m["artifact"], batch, refs)
-                if ("once upsert warehouse.test/leads" in m["grants"] or
-                        (event and event["lane"] == "manual")):
+                batch = self.read_batch(m, identity, refs, j["watermark"])
+                output, counts = self.host.run(self.objects, m["artifact"], batch, refs, m.get("input", "leads"))
+                operation = m.get("write_operation", "upsert warehouse.test/leads")
+                needs_approval = "once "+operation in m["grants"] or (event and event["lane"] == "manual")
+                if needs_approval and (output or "output" not in m):
                     with self.tx() as db:
-                        self.card(db,j["id"],"effect",dict(operation="upsert warehouse.test/leads",
-                                  rows=output,occurrence=key[1],counts=counts))
-                        db.execute("UPDATE runs SET status='awaiting approval' WHERE job=? AND occurrence=?",key)
+                        self.card(db,j["id"],"effect",dict(operation=operation,
+                                  rows=output,occurrence=key[1],counts=counts,cursor=batch.get("cursor")))
+                        db.execute("UPDATE runs SET status='awaiting approval',counts=? WHERE job=? AND occurrence=?",
+                                   (json.dumps(dict(counts, committed=0)), *key))
                     return
-                self.write_intent(j["id"])
-                counts.update(self.broker.request(identity, refs["warehouse"], HOSTS["warehouse"], "POST", output))
+                if output or "output" not in m:
+                    self.write_intent(j["id"])
+                receipt = self.write_batch(m, identity, refs, output)
+                counts["committed"] = receipt["committed"]
             if counts["committed"] != counts["accepted"]:
                 raise Incomplete()
             status = "complete"
@@ -386,8 +422,7 @@ class Engine:
             db.execute("UPDATE runs SET status=?,counts=?,duration=? WHERE job=? AND occurrence=?",
                        (status, json.dumps(counts), time.monotonic()-start, *key))
             if status == "complete":
-                watermark = max([j["watermark"] or ""] + [r["updated_at"] for r in output])
-                db.execute("UPDATE jobs SET watermark=? WHERE id=?", (watermark,j["id"]))
+                self.finish_batch(db, key, m, output, batch.get("cursor"), receipt)
             else:
                 db.execute("UPDATE jobs SET state='paused',incident=?,failed=? WHERE id=?",
                            (status,json.dumps(batch),j["id"]))
