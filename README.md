@@ -36,7 +36,7 @@ The command builds the contact and invoice jobs offline with the Go standard lib
 
 Expect eight `PASS` lines and exit 0. Each line identifies the workload, vendor pair and record counts. An assertion or runtime failure exits nonzero. The scheduled sync checks deduplication and a short source batch. The webhook test delivers a signed notification to the tenant HTTP endpoint. The polling test kills the dispatcher after the first page and checks the replacement worker's reads, writes and receipts. The invoice test exercises owner rejection, exact approval and attempted grant reuse against a recording draft ledger. Neither the model nor a vendor account is needed.
 
-The B-02 and B-03 regression commands and the extra guest-storage prerequisites for B-03 are documented below.
+The [B-04 evidence report](docs/WORKLOADS-B-04-REPORT.md) records the results for both pairs. The B-02 and B-03 regression commands and the extra guest-storage prerequisites for B-03 are documented below.
 
 ### Run the tenant skeleton
 
