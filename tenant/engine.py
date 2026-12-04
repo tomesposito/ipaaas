@@ -2,10 +2,13 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
+import secrets
+import hmac
 import json
 import re
 from pathlib import Path
 import sqlite3
+from database import connection
 import time
 import uuid
 import threading
@@ -16,12 +19,32 @@ from runtime import Host, Drift, Incomplete, build, digest, environment, verify
 ASK = "Sync CRM leads to the warehouse, dedupe on email"
 SCHEMA = """
 CREATE TABLE tenant(id PRIMARY KEY, interval INTEGER, wakes INTEGER DEFAULT 0, agent DEFAULT 'idle');
-CREATE TABLE jobs(id INTEGER PRIMARY KEY, state, pin, artifact, schedule, next REAL, watermark, incident, failed);
+CREATE TABLE jobs(id INTEGER PRIMARY KEY, state, pin, artifact, schedule, next REAL, watermark, incident, failed, once_only INTEGER DEFAULT 0);
 CREATE TABLE versions(pin PRIMARY KEY, manifest NOT NULL);
 CREATE TABLE cards(id PRIMARY KEY, job, step, version, request_digest, effect_id UNIQUE,
  parent_pin, principal, account, policy_revision, expiry, checkpoint, state);
 CREATE TABLE runs(job, occurrence REAL, pin, artifact, status, counts, duration, cost, PRIMARY KEY(job, occurrence));
 """
+
+
+SUPPORT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS hooks(job PRIMARY KEY, secret);
+CREATE TABLE IF NOT EXISTS inbox(event, job, pin, lane, arrived REAL, claimed REAL, PRIMARY KEY(job,lane,event));
+CREATE TABLE IF NOT EXISTS pending(job, occurrence REAL, pin, rows, counts, card, PRIMARY KEY(job,occurrence));
+CREATE TABLE IF NOT EXISTS owner(vm PRIMARY KEY, credential, claim, expiry REAL, active INTEGER);
+CREATE TABLE IF NOT EXISTS effect_heads(job PRIMARY KEY, nonce NOT NULL);
+CREATE TABLE IF NOT EXISTS incidents(job, pin, reason, events INTEGER, investigations INTEGER DEFAULT 0,
+ PRIMARY KEY(job,pin,reason));
+CREATE TABLE IF NOT EXISTS model_meter(calls INTEGER, budget INTEGER);
+INSERT INTO model_meter SELECT 0,1 WHERE NOT EXISTS (SELECT 1 FROM model_meter);
+"""
+
+
+def migrate(root):
+    with connection((root / "registry.db").resolve().as_uri()+"?mode=rw",uri=True) as db:
+        db.executescript("BEGIN IMMEDIATE;"+SUPPORT_SCHEMA)
+        if "once_only" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
+            db.execute("ALTER TABLE jobs ADD COLUMN once_only INTEGER DEFAULT 0")
 
 
 def next_fire(m, now):
@@ -36,13 +59,14 @@ def init(root, interval):
         raise ValueError("Schedule must be at least one second")
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     (root / "objects").mkdir()
-    with sqlite3.connect(root / "registry.db") as db:
-        db.executescript(SCHEMA)
+    with connection(root / "registry.db") as db:
+        db.executescript(SCHEMA + SUPPORT_SCHEMA)
         db.execute("INSERT INTO tenant(id, interval) VALUES (?,?)", (uuid.uuid4().hex, interval))
 
 
 class Engine:
-    def __init__(self, root):
+    def __init__(self, root, model=None):
+        self.model = model
         self.root = root.resolve()
         self.objects = self.root / "objects"
         self.host = None
@@ -108,15 +132,17 @@ class Engine:
         # A closed grammar keeps extra effect requests visibly unclassified.
         pattern = (r"(?:(every morning|daily)[, ]+)?sync (?:new )?(?:crm leads|leads from (?:the )?crm) "
                    r"to (?:the )?warehouse[, ]+(?:dedupe|deduplicate) (?:on|by) email[.!]?")
-        match = re.fullmatch(pattern, ask.strip(), re.IGNORECASE)
+        once_only = bool(re.search(r",\s*approve each write[.!]?$",ask.strip(),re.I))
+        request = re.sub(r",\s*approve each write[.!]?$","",ask.strip(),flags=re.I)
+        match = re.fullmatch(pattern, request, re.IGNORECASE)
         schedule = "daily 07:00 UTC" if match and match[1] else f"every {seconds}s"
-        db.execute("UPDATE jobs SET schedule=? WHERE id=?", (schedule,job))
+        db.execute("UPDATE jobs SET schedule=?,once_only=? WHERE id=?", (schedule,once_only,job))
         return self.card(db, job, "plan", {
             "reads": "CRM leads", "writes": "Warehouse leads", "transform": "Newest lead per email",
             "trigger": schedule + (" for the requested morning sync" if match and match[1] else " for the scheduled fixture"),
             "language": "Go for repeated batch work, compiled to WASM",
             "connections": {k: k in self.broker.connected() for k in HOSTS},
-            "effects": ["read CRM", "upsert warehouse"], "estimated cost": 0,
+            "effects": ["read CRM", "upsert warehouse"], "write approval": "once per effect" if once_only else "standing", "estimated cost": 0,
             "unclassified": [] if match else
             ["Request outside reference workload. Change the plan before building."]})
 
@@ -130,7 +156,8 @@ class Engine:
         progress("writing")
         artifact = build(self.objects, patch, progress)
         m = dict(**artifact, name="CRM leads sync", language="Go / WASI", runtime=environment(),
-                 connections=HOSTS, grants=["read crm.test/leads", "upsert warehouse.test/leads"],
+                 connections=HOSTS, grants=["read crm.test/leads",
+                    ("once " if snapshot["once_only"] else "")+"upsert warehouse.test/leads"],
                  schedule=snapshot["schedule"], schedule_seconds=86400 if snapshot["schedule"]=="daily 07:00 UTC" else interval,
                  completeness="Expected count and distinct accepted emails reconcile before watermark",
                  estimated_cost=0, skills=[], schema="email or email_address" if patch else "email")
@@ -185,12 +212,25 @@ class Engine:
             current = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
             if (digest(fields) != c["request_digest"] or c["principal"] != "owner" or
                     c["policy_revision"] != 1 or current["pin"] != c["parent_pin"] or
-                    current["state"] not in {"draft","tested","paused"} or
+                    (current["state"] != "live" if step == "effect" else
+                     current["state"] not in {"draft","tested","paused"}) or
                     (step == "patch" and current["incident"] != "schema drift")):
                 raise ValueError("Stale authority")
             if action not in {"approve", "reject", "change"}:
                 raise ValueError("Unknown decision")
             db.execute("UPDATE cards SET state=? WHERE id=?", (action, ident))
+            if step == "effect":
+                if action == "change":
+                    raise ValueError("Exact effect approval required")
+                key = (job,payload["occurrence"])
+                status = "approved" if action == "approve" else "rejected"
+                if not db.execute("""UPDATE runs SET status=? WHERE job=? AND occurrence=?
+                              AND status='awaiting approval'""",(status,*key)).rowcount:
+                    raise ValueError("Run is no longer awaiting approval")
+                if action == "approve":
+                    db.execute("INSERT INTO pending VALUES (?,?,?,?,?,?)",
+                               (*key,current["pin"],json.dumps(payload["rows"]),json.dumps(payload["counts"]),ident))
+                return
             if action == "change":
                 if step not in {"plan", "test"}:
                     raise ValueError("Cannot revise this step")
@@ -217,21 +257,105 @@ class Engine:
             m = self.manifest(db, pin)
             if digest(payload["manifest"]) != pin:
                 raise ValueError("Promotion digest mismatch")
+            db.execute("INSERT OR IGNORE INTO hooks VALUES (?,?)",(job,secrets.token_hex(32)))
             db.execute("UPDATE jobs SET pin=?,artifact=?,state='live',incident=NULL,failed=NULL,next=? WHERE id=?",
                        (pin, m["artifact"], next_fire(m, time.time()), job))
 
+    def write_intent(self, job):
+        # The fencing authority survives disk rollback. Commit there first so a
+        # crash between the two commits fails closed at the next activation.
+        authority = Path((self.root / "authority-path").read_text())
+        with self.tx() as db:
+            nonce = uuid.uuid4().hex
+            with connection((authority / "effect-heads.db").as_uri()+"?mode=rw",uri=True) as journal:
+                journal.execute("INSERT OR REPLACE INTO heads VALUES (?,?)", (job, nonce))
+            db.execute("INSERT OR REPLACE INTO effect_heads VALUES (?,?)", (job, nonce))
+
+    def enqueue(self, job, event, lane, timestamp=None, signature=None, failure=None):
+        if lane not in {"webhook","manual"} or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}",event):
+            raise ValueError("Invalid trigger")
+        now = time.time()
+        with self.tx() as db:
+            j = db.execute("SELECT pin,state,incident FROM jobs WHERE id=?",(job,)).fetchone()
+            if not j:
+                raise ValueError("Inactive job")
+            if lane == "webhook":
+                hook = db.execute("SELECT secret FROM hooks WHERE job=?", (job,)).fetchone()
+                if not hook:
+                    raise PermissionError("Webhook not enrolled")
+                secret, = hook
+                message = f"{job}/{timestamp}/{event}".encode()
+                if failure is not None:
+                    message += f"/failure/{failure[0]}/{failure[1]}".encode()
+                if abs(now-int(timestamp)) > 300 or not hmac.compare_digest(
+                        hmac.digest(secret.encode(),message,"sha256").hex(),signature):
+                    raise PermissionError("Webhook authentication failed")
+            if db.execute("SELECT 1 FROM inbox WHERE job=? AND lane=? AND event=?", (job,lane,event)).fetchone():
+                raise ValueError("Duplicate event")
+            if db.execute("SELECT count(*) FROM inbox WHERE claimed IS NULL OR arrived>?",(now-60,)).fetchone()[0]>=128:
+                raise ValueError("Trigger capacity reached")
+            if failure is not None:
+                if lane!="webhook" or j["state"]!="paused" or failure != (j["pin"],j["incident"]):
+                    raise ValueError("Failure does not match the paused incident")
+                if not db.execute("""UPDATE incidents SET events=events+1 WHERE job=? AND pin=? AND reason=?""",
+                                  (job,*failure)).rowcount:
+                    raise ValueError("Unknown incident")
+            elif j["state"]!="live":
+                raise ValueError("Inactive job")
+            db.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?)",(event,job,j["pin"],lane,now,now if failure else None))
+
+    def resume_effect(self):
+        with self.tx() as db:
+            effect = db.execute("""SELECT p.* FROM pending p JOIN jobs j ON j.id=p.job
+                AND j.pin=p.pin WHERE j.state='live' LIMIT 1""").fetchone()
+            if not effect:
+                return False
+            key = (effect["job"],effect["occurrence"])
+            m = self.manifest(db,effect["pin"])
+            db.execute("DELETE FROM pending WHERE job=? AND occurrence=?",key)
+            db.execute("UPDATE runs SET status='claimed' WHERE job=? AND occurrence=?",key)
+        rows = json.loads(effect["rows"])
+        counts = json.loads(effect["counts"])
+        status = "effect unknown"
+        try:
+            self.write_intent(key[0])
+            with self.broker.session("dispatch",key[0],effect["pin"],m["grants"],once=effect["card"]) as (identity,refs):
+                counts.update(self.broker.request(identity,refs["warehouse"],HOSTS["warehouse"],"POST",rows))
+            if counts["committed"] == counts["accepted"]:
+                status = "complete"
+        finally:
+            with self.tx() as db:
+                db.execute("UPDATE runs SET status=?,counts=? WHERE job=? AND occurrence=?",
+                           (status,json.dumps(counts),*key))
+                if status != "complete":
+                    db.execute("UPDATE jobs SET state='paused',incident=? WHERE id=?",(status,key[0]))
+                elif rows:
+                    db.execute("UPDATE jobs SET watermark=max(coalesce(watermark,''),?) WHERE id=?",
+                               (max(r["updated_at"] for r in rows),key[0]))
+        return True
+
     def dispatch(self):
         self.services()
+        if self.resume_effect():
+            return
         with self.tx() as db:
             j = db.execute("SELECT * FROM jobs WHERE state='live' AND next<=? ORDER BY next LIMIT 1",
                            (time.time(),)).fetchone()
+            event = None
             if not j:
-                return
+                event = db.execute("""SELECT i.* FROM inbox i JOIN jobs j ON j.id=i.job AND j.pin=i.pin
+                    WHERE i.claimed IS NULL AND j.state='live' ORDER BY arrived LIMIT 1""").fetchone()
+                if not event:
+                    return
+                j = db.execute("SELECT * FROM jobs WHERE id=?", (event["job"],)).fetchone()
+                db.execute("UPDATE inbox SET claimed=? WHERE job=? AND lane=? AND event=?",
+                           (time.time(),event["job"],event["lane"],event["event"]))
             m = self.manifest(db, j["pin"])
-            key = (j["id"], j["next"])
+            key = (j["id"], event["arrived"] if event else j["next"])
             db.execute("INSERT INTO runs VALUES (?,?,?,?,'claimed',NULL,NULL,0)",
                        (*key, j["pin"], m["artifact"]))
-            db.execute("UPDATE jobs SET next=? WHERE id=?", (next_fire(m, time.time()), j["id"]))
+            if not event:
+                db.execute("UPDATE jobs SET next=? WHERE id=?", (next_fire(m, time.time()), j["id"]))
         start = time.monotonic()
         counts = {}
         batch = None
@@ -239,6 +363,14 @@ class Engine:
             with self.broker.session("dispatch", j["id"], j["pin"], m["grants"]) as (identity, refs):
                 batch = self.broker.request(identity, refs["crm"], HOSTS["crm"], "GET")
                 output, counts = self.host.run(self.objects, m["artifact"], batch, refs)
+                if ("once upsert warehouse.test/leads" in m["grants"] or
+                        (event and event["lane"] == "manual")):
+                    with self.tx() as db:
+                        self.card(db,j["id"],"effect",dict(operation="upsert warehouse.test/leads",
+                                  rows=output,occurrence=key[1],counts=counts))
+                        db.execute("UPDATE runs SET status='awaiting approval' WHERE job=? AND occurrence=?",key)
+                    return
+                self.write_intent(j["id"])
                 counts.update(self.broker.request(identity, refs["warehouse"], HOSTS["warehouse"], "POST", output))
             if counts["committed"] != counts["accepted"]:
                 raise Incomplete()
@@ -260,6 +392,10 @@ class Engine:
                 db.execute("UPDATE jobs SET state='paused',incident=?,failed=? WHERE id=?",
                            (status,json.dumps(batch),j["id"]))
 
+                if status == "schema drift":
+                    db.execute("""INSERT INTO incidents(job,pin,reason,events) VALUES (?,?,?,1)
+                        ON CONFLICT(job,pin,reason) DO UPDATE SET events=events+1""",(j["id"],j["pin"],status))
+
     def wake(self):
         # A crash releases this kernel lock. Queued work is then retried from its
         # persisted step without consuming another approval or blocking dispatch.
@@ -276,9 +412,21 @@ class Engine:
                     return
                 patch = j["incident"] == "schema drift"
                 if patch:
+                    admitted = db.execute("""UPDATE incidents SET investigations=1
+                        WHERE job=? AND pin=? AND reason=? AND investigations=0 AND
+                        (SELECT budget FROM model_meter)>0""", (j["id"],j["pin"],j["incident"]))
+                    if not admitted.rowcount:
+                        return
+                    db.execute("UPDATE model_meter SET budget=budget-1")
                     db.execute("UPDATE tenant SET wakes=wakes+1")
+                    if self.model is not None:
+                        # Reserve a call before crossing the model boundary. An
+                        # uncertain failure still counts against the reservation.
+                        db.execute("UPDATE model_meter SET calls=calls+1")
             self.services()
             try:
+                if patch and self.model is not None:
+                    self.model("schema drift")
                 self.preview(j["id"], patch)
             except Exception:
                 with self.tx() as db:

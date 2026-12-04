@@ -29,18 +29,27 @@ B-02 implements the single-VM tenant skeleton for reference workload #1. The loc
 Use Linux with Landlock ABI 3 or newer, libseccomp, Python 3.10+, Node 22+ and Go 1.23+ on PATH. The compiler uses an offline cache and the standard library. Run as a dedicated local account. Each initialized tenant needs its own private state directory. The fence authority must be outside the snapshot, shared by the original and any recovery candidate, with working exclusive file locks.
 
 ```sh
-python3 tenant/app.py init /tmp/b02-tenant --interval 10
-python3 tenant/app.py activate /tmp/b02-tenant --authority /tmp/b02-authority
-python3 tenant/app.py watchdog /tmp/b02-tenant --authority /tmp/b02-authority
+umask 077
+# OWNER_MEDIA is the tenant's external key storage. GUEST_MOUNT receives plaintext.
+openssl rand -hex 32 > "$OWNER_MEDIA/volume.key"
+python3 tenant/volume.py create "$CIPHER_DISK" --key "$OWNER_MEDIA/volume.key"
+python3 tenant/volume.py unlock "$CIPHER_DISK" --key "$OWNER_MEDIA/volume.key" --mount "$GUEST_MOUNT"
+tenant_root="$GUEST_MOUNT/tenant"
+python3 tenant/app.py init "$tenant_root" --interval 10
+python3 tenant/app.py enroll "$tenant_root" --owner-fingerprint "$OWNER_FINGERPRINT"
+python3 tenant/app.py activate "$tenant_root" --authority "$FENCE"
+python3 tenant/app.py watchdog "$tenant_root" --authority "$FENCE"
 ```
 
-In a second terminal run `python3 tenant/app.py serve /tmp/b02-tenant --authority /tmp/b02-authority` and open [the local Chat screen](http://127.0.0.1:8765). Approve the plan, confirm both fixture hosts in Keys, then return to Chat to authorize first use, review the sample and pin the job. The prefilled ask uses the configured interval. Prefix it with “Every morning” for 07:00 UTC. Keys generates fixture credentials internally. The VM accepts no user-supplied credential or connector URL.
+Set these paths to separate guest mount, ciphertext, tenant-held key storage and fencing locations. The volume commands require gocryptfs and guest FUSE. The owner supplies the SHA-256 fingerprint of a high-entropy synthetic login credential generated on their own device (hash the credential bytes without a trailing newline). Deliver the VM identity and five-minute, single-use claim to that owner through the trusted provisioning channel. The owner claims the VM at `/claim` and signs in using their credential. The external key storage also holds the owner-approved guest software measurement. Stop services and lock the volume with `python3 tenant/volume.py lock "$GUEST_MOUNT"` before copying its ciphertext for a consistent offline snapshot.
+
+In a second terminal run `python3 tenant/app.py serve "$tenant_root" --authority "$FENCE"` and open [the local Chat screen](http://127.0.0.1:8765). Approve the plan, confirm both fixture hosts in Keys, then return to Chat to authorize first use, review the sample and pin the job. The prefilled ask uses the configured interval. Prefix it with “Every morning” for 07:00 UTC. Keys generates fixture credentials internally. The VM accepts no user-supplied credential or connector URL.
 
 For boot supervision, [the systemd unit](tenant/watchdog.service) gives the watchdog its own service. Set its account, checkout and persistent directories for your VM. The watchdog starts inhibited on a new kernel boot. Only the explicit activation command binds the external fence to that boot and tenant directory. On restore, start the watchdog inhibited, stop the old watchdog and its dispatcher, then activate the restored directory against the same authority. Activation verifies the registry and pinned artifacts before the dispatcher may start.
 
 Run `python3 tenant/acceptance.py` for the HTTP create flow, offline schedule, drift approval and rejection, broker denial, completeness and recovery drills. It creates and removes private temporary tenants and loopback destinations.
 
-Until the pre-live-credentials gates drills (B-03) pass, development uses synthetic data and test destinations only. No live tenant credentials before that gate.
+Run `python3 tenant/drills.py` for the seven B-03 gates. The storage and Unix permissions probes use a disposable guest with FUSE. On a FUSE-less x86-64 host the runner uses QEMU TCG, busybox-static, cpio, gocryptfs, fusermount3 and a distro kernel with built-in FUSE and devtmpfs. Set `IPAAS_DRILL_KERNEL` to its vmlinuz path or install the test kernel at `/usr/local/share/ipaaas/drill-vmlinuz`. The two emulated boots have loopback only and receive no host filesystem mounts. The remaining drills use temporary synthetic directories and test destinations.
 
 ## Decisions of record
 
@@ -48,7 +57,7 @@ All v1 design decisions were ruled on Dec 3, 2026 (D-01..D-09, S-01..S-03, in `d
 
 - Apache-2.0 license (D-09)
 - Go as the default compiled target, WASM under a capability host as the runtime form settled by B-01 (D-03)
-- One standard VM size for v1 — 2 vCPU / 2 GB / 40 GB — not final until the workload-envelope measurement in B-03 (D-06)
+- One standard VM size for v1 — 2 vCPU / 2 GB / 40 GB — confirmed for the B-03 synthetic workload envelope (D-06)
 - Tenant VMs pull updates; nobody pushes code into a sovereign VM, with a signed security channel (D-05)
 - Backups are a guest-encrypted volume under a tenant-held external key; a lost key means backups are unrecoverable, stated plainly (D-08)
 

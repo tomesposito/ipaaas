@@ -7,7 +7,7 @@ import http.client
 import json
 import secrets
 import socket
-import sqlite3
+from database import connection
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,9 +26,9 @@ class Broker:
         self.sessions = {}
         self.vault = root / "vault.db"
         self.fixture = root / "fixtures.db"
-        with sqlite3.connect(self.vault) as db:
+        with connection(self.vault) as db:
             db.execute("CREATE TABLE IF NOT EXISTS keys(name PRIMARY KEY,token, address)")
-        with sqlite3.connect(self.fixture) as db:
+        with connection(self.fixture) as db:
             db.execute("CREATE TABLE IF NOT EXISTS verifiers(name PRIMARY KEY, verifier)")
             db.execute("CREATE TABLE IF NOT EXISTS leads(email PRIMARY KEY, row)")
             db.execute("CREATE TABLE IF NOT EXISTS scenario(mode)")
@@ -47,13 +47,13 @@ class Broker:
                 self.wfile.write(raw)
 
             def handle_effect(self, name):
-                with sqlite3.connect(broker.fixture) as fixture:
+                with connection(broker.fixture) as fixture:
                     key = fixture.execute("SELECT verifier FROM verifiers WHERE name=?", (name,)).fetchone()
                 token = self.headers.get("Authorization", "")
                 if (self.headers.get("Host") != HOSTS[name] or self.path != "/leads"
                         or not key or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), key[0])):
                     return self.reply({}, 403)
-                with sqlite3.connect(broker.fixture) as db:
+                with connection(broker.fixture) as db:
                     if name == "crm":
                         mode, = db.execute("SELECT mode FROM scenario").fetchone()
                         rows = [dict(r) for r in ROWS]
@@ -91,7 +91,7 @@ class Broker:
         if addresses != {"127.0.0.1"}:
             raise PermissionError("Fixture DNS outside reserved loopback")
         secret = "Fixture " + secrets.token_urlsafe(32)
-        with sqlite3.connect(self.vault) as db:
+        with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
             created = db.execute("INSERT OR IGNORE INTO keys VALUES (?,?,?)",
                                  (name, secret, addresses.pop())).rowcount
@@ -100,18 +100,18 @@ class Broker:
                            (name, hashlib.sha256(secret.encode()).hexdigest()))
 
     def connected(self):
-        with sqlite3.connect(self.vault) as db:
+        with connection(self.vault) as db:
             return [r[0] for r in db.execute("SELECT name FROM keys")]
 
     @contextmanager
-    def session(self, lane, job, pin, grants):
+    def session(self, lane, job, pin, grants, once=None):
         # Only the trusted host issues sessions; neither WASM nor the browser
         # can invoke this method. References are local to this occurrence.
         if lane not in {"build", "dispatch"}:
             raise PermissionError("Invalid execution identity")
         identity = secrets.token_urlsafe()
         refs = {name: "ref:" + secrets.token_urlsafe() for name in HOSTS}
-        self.sessions[identity] = (lane, job, pin, set(grants), refs.copy(), time.monotonic()+60)
+        self.sessions[identity] = (lane, job, pin, set(grants), refs.copy(), time.monotonic()+60, once)
         try:
             yield identity, refs
         finally:
@@ -121,18 +121,38 @@ class Broker:
         session = self.sessions.get(identity)
         if not session or session[5] < time.monotonic():
             raise PermissionError("Execution identity expired")
-        lane, job, pin, grants, refs, expiry = session
+        lane, job, pin, grants, refs, expiry, once = session
         name = next((name for name in refs if refs[name] == ref), None)
         operations = {("crm", "GET"): "read crm.test/leads",
                       ("warehouse", "POST"): "upsert warehouse.test/leads"}
-        if name not in HOSTS or host != HOSTS[name] or operations.get((name,method)) not in grants:
+        operation = operations.get((name,method))
+        once_allowed = operation and "once "+operation in grants and (lane=="build" or once is not None)
+        if name not in HOSTS or host != HOSTS[name] or (operation not in grants and not once_allowed):
             raise PermissionError("Effect denied")
-        with sqlite3.connect(self.vault) as db:
+        with connection(self.vault) as db:
             token = db.execute("SELECT token,address FROM keys WHERE name=?", (name,)).fetchone()
         if not token:
             raise PermissionError("Missing fixture connection")
         if token[1] != "127.0.0.1":
             raise PermissionError("Invalid address pin")
+        if method == "POST":
+            if not isinstance(rows,list) or any(not isinstance(row,dict) or
+                    not set(row) <= {"id","email","name","updated_at"} or
+                    not isinstance(row.get("email"),str) or
+                    any(not isinstance(value,str) for value in row.values()) for row in rows):
+                raise PermissionError("Unclassified warehouse fields")
+            if once is not None:
+                with connection(self.root / "registry.db") as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    card = db.execute("""SELECT checkpoint,expiry FROM cards WHERE id=? AND job=?
+                        AND parent_pin=? AND state='approve' AND step='effect'""",
+                        (once,job,pin)).fetchone()
+                    if not card or card[1] <= time.time():
+                        raise PermissionError("Once grant expired or consumed")
+                    checkpoint = json.loads(card[0])
+                    if checkpoint["rows"] != rows or checkpoint["operation"] != operations[(name,method)]:
+                        raise PermissionError("Once grant parameters differ")
+                    db.execute("UPDATE cards SET state='spent' WHERE id=?",(once,))
         conn = http.client.HTTPConnection(token[1], self.server.server_port, timeout=3)
         try:
             conn.request(method, "/leads", json.dumps(rows) if rows is not None else None,

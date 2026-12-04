@@ -49,7 +49,7 @@ def build(root, patch, progress):
     src = src.replace('fmt.Printf("SUMMARY %s', 'if err := os.WriteFile(filepath.Join(base, "summary.json"), out, 0600); err != nil { fail(2, "summary") }; fmt.Printf("SUMMARY %s')
     go = shutil.which("go") or str(Path.home() / "workspace/tools/go1.23.4/bin/go")
     mod = (WORKLOAD / "go.mod").read_bytes()
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory(dir=root.parent) as directory:
         work = Path(directory)
         (work / "main.go").write_text(src)
         (work / "go.mod").write_bytes(mod)
@@ -80,11 +80,11 @@ class Host:
     def __init__(self):
         self.lock = threading.Lock()
         self.process = subprocess.Popen(["node", HERE / "host.mjs"], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, text=True, env={"PATH": os.defpath})
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={"PATH": os.defpath})
 
     def run(self, root, artifact, batch, refs):
         rows = batch["rows"]
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory(dir=root.parent) as folder:
             work = Path(folder)
             (work / "source.json").write_text(json.dumps(rows))
             request = dict(path=str(root / artifact), hash=artifact, work=folder, refs=refs)
@@ -116,7 +116,7 @@ class Host:
 
 def environment():
     return {name: digest((HERE / name).read_bytes()) for name in
-            ("runtime.py", "host.mjs", "broker.py", "engine.py", "build_sandbox.py")} | {
+            ("runtime.py", "host.mjs", "broker.py", "engine.py", "database.py", "build_sandbox.py")} | {
                 "node": subprocess.check_output(["node", "-v"], text=True).strip()}
 
 

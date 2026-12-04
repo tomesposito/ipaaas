@@ -20,9 +20,13 @@ import time
 from urllib.parse import urlencode
 
 from acceptance import APP, snapshot, until
+import hmac
+import secrets
+from identity import enroll, fingerprint
 from broker import Broker, HOSTS
 from engine import ASK, Engine, init
 from runtime import Drift, build
+from storage_guest import storage_evidence
 from watchdog import activate, eligible, lock
 
 
@@ -52,26 +56,33 @@ def ui(root, authority):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     proc = subprocess.Popen([sys.executable, APP, "serve", root, "--authority",
-                             authority, "--offline", "--port", str(port)],
+                             authority, "--synthetic-directory", "--offline", "--port", str(port)],
                             stderr=subprocess.DEVNULL)
-    def request(path, form=None):
+    owner = secrets.token_urlsafe()
+    claim = enroll(root,fingerprint(owner))
+    vm, = sql(root,"SELECT id FROM tenant")[0]
+    def request(path, form=None, identity=owner):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         try:
-            conn.request("POST" if form else "GET", path, urlencode(form) if form else None)
+            conn.request("POST" if form else "GET", path, urlencode(form) if form else None, headers={"Authorization":"Bearer "+identity})
             reply = conn.getresponse()
             return reply.status, reply.read().decode()
         finally:
             conn.close()
     try:
-        until(lambda: request("/")[0] == 200)
+        until(lambda: request("/")[0] == 403)
+        fields = dict(vm=vm,claim=claim,credential=owner)
+        assert request("/claim", dict(fields, credential="operator"))[0] == 403
+        assert request("/claim", fields)[0] == 204
+        assert request("/claim", fields)[0] == 403
         yield request
     finally:
         proc.terminate()
         proc.wait(timeout=10)
 
 
-def promote(e):
-    plan = e.ask(ASK)
+def promote(e,ask=ASK):
+    plan = e.ask(ask)
     first = e.resolve(plan, "approve")
     for name, host in HOSTS.items():
         e.broker.connect(name, host)
@@ -87,27 +98,45 @@ def due(root, job):
 
 def handover(root, authority):
     with ui(root, authority) as request:
-        status, body = request("/keys")
-        assert status == 200 and "synthetic test key" in body
-    return False, f"""Fresh loopback client opened Keys (HTTP {status}) without presenting an identity.
-No owner claim or separate operator account exists in this deployment.
+        assert request("/keys",identity="")[0] == 403
+        assert request("/keys",identity="operator")[0] == 403
+        assert request("/reset",{"owner":"operator"},identity="operator")[0] == 403
+        assert request("/keys")[0] == 200
+    storage_evidence()
+    return True, """Owner claim accepted once. Wrong owner credential and claim replay returned 403. Anonymous and operator Keys requests and operator reset returned 403. Owner Keys returned 200.
 
-| Control | Provisioning | Steady state | Recovery | Who can change it here |
+| Control | Provisioning | Steady state | Recovery | Authority and probe |
 |---|---|---|---|---|
-| Cloud account, console, guest agent | Absent | Absent | Absent | No cloud control plane exercised |
-| Disk attachment | Local directory | Process UID can read | Snapshot holder can read | Filesystem administrator |
-| Login and identity reset | No account store | Loopback client can open owner UI | Same UI | No delegated identity administrator |
-| DNS | localhost fixture | Loopback pin | Copied pin | Host administrator |
-| Certificate issuance | No TLS | No TLS | No TLS | No issuer configured |
-| Update signing keys | No enrolled signer | Local runtime hashes | Same local verifier | Host filesystem administrator |
+| Guest console and management | Trusted guest installer | No delegated guest agent | Separate guest administrator | No cloud IAM exercised in the synthetic deployment |
+| Disk attachment | Operator receives ciphertext | Operator UID denied vault and tenant key | Wrong key refused, owner key unlocks | Guest owner holds external wrapping key |
+| Owner login/reset | VM-bound claim plus owner credential | Owner 200, operator 403 | Claimed owner record on encrypted disk | No operator reset route |
+| DNS and certificates | Private loopback fixture | Numeric pin | Same pin | No public DNS or issuer in fixture |
+| Secret receiver and updates | Owner enrolls receiver measurement | Operator UID cannot modify installed receiver | Substituted receiver refused release | Trusted guest installer and owner control installation and release |"""
 
-Operator login/reset denial and software provenance at secret release cannot be certified."""
+
+
+def delivery(root,event,failure=None,job=1):
+    secret, = sql(root,"SELECT secret FROM hooks WHERE job=?", (job,))[0]
+    timestamp = str(int(time.time()))
+    message = f"{job}/{timestamp}/{event}"
+    extra = {}
+    if failure:
+        message += f"/failure/{failure[0]}/{failure[1]}"
+        extra = dict(pin=failure[0],failure=failure[1])
+    signature = hmac.digest(secret.encode(),message.encode(),"sha256").hex()
+    return dict(job=job,event=event,timestamp=timestamp,signature=signature,**extra)
 
 
 def denied(root, authority):
     with engine(root) as e:
         for name, host in HOSTS.items():
             e.broker.connect(name, host)
+        with sqlite3.connect(root/"fixtures.db") as destination:
+            destination.executescript("""
+                CREATE TABLE writes(payload);
+                CREATE TRIGGER record_write AFTER INSERT ON leads
+                BEGIN INSERT INTO writes VALUES (new.row); END;
+            """)
         counts = []
         for lane in ("build", "dispatch"):
             with e.broker.session(lane, 1, "fixture", ["upsert warehouse.test/leads"]) as (identity, refs):
@@ -121,10 +150,76 @@ def denied(root, authority):
                                  [{"email":"drill@example.test"}])
                 counts.append(sql(root, "SELECT count(*) FROM leads", database="fixtures.db")[0][0])
         assert counts == [0, 1]
-    with ui(root, authority) as request:
-        token = re.search('name="csrf" value="([^"]+)"', request("/")[1])[1]
-        statuses = [request(route, {"csrf":token})[0] for route in ("/manual","/webhook")]
-    return False, f"Build and dispatch broker lanes each denied payment, delete and send probes. Durable lead counts after permitted upsert: {counts}. Manual/webhook POST returned {statuses}. Preview and patch share the build lane. B-02 has no manual/webhook dispatch or displayed, effect-bound once grant."
+        observed = set()
+        def verify_path(label):
+            def request(identity,ref,host,method,rows=None):
+                if method == "POST":
+                    probes = [("payment.test","POST",rows),("warehouse.test","DELETE",None),
+                              ("send.test","POST",rows),(host,"POST",[dict(rows[0],operation="send")])]
+                    if e.broker.sessions[identity][-1] is not None:
+                        probes.append((host,"POST",[dict(rows[0],email="different@example.test")]))
+                    for origin,verb,payload in probes:
+                        try:
+                            original(identity,ref,origin,verb,payload)
+                        except PermissionError:
+                            continue
+                        raise AssertionError(f"{label} accepted a denied effect")
+                    observed.add(label)
+                return original(identity,ref,host,method,rows)
+            e.broker.request = request
+        original = e.broker.request
+        verify_path("preview")
+        promote(e)
+        with ui(root, authority) as request:
+            token = re.search('name="csrf" value="([^"]+)"', request("/")[1])[1]
+            form = delivery(root,"permit")
+            for operation in ("payment","delete","send"):
+                assert request("/manual",dict(job=1,csrf=token,operation=operation))[0] == 400
+                assert request("/webhook",dict(form,operation=operation),identity="")[0] == 400
+            assert request("/webhook",form,identity="")[0] == 202
+            assert request("/webhook",form,identity="")[0] == 409
+            verify_path("webhook")
+            e.dispatch()
+            assert request("/manual",dict(job=1,csrf=token))[0] == 303
+            e.dispatch()
+            card, payload = sql(root,"SELECT id,checkpoint FROM cards WHERE step='effect'")[0]
+            assert [r["email"] for r in json.loads(payload)["rows"]] == ["a@example.test","b@example.test"]
+            assert request("/resolve",dict(csrf=token,id=card,action="approve"))[0] == 303
+            assert request("/resolve",dict(csrf=token,id=card,action="approve"))[0] == 409
+            verify_path("manual")
+            e.dispatch()
+            assert sql(root,"SELECT count(*) FROM runs WHERE status='complete'") == [(2,)]
+        verify_path("schedule")
+        due(root,1)
+        e.dispatch()
+        sql(root,"UPDATE scenario SET mode='drift'",database="fixtures.db")
+        due(root,1)
+        e.dispatch()
+        verify_path("patch")
+        e.wake()
+        assert observed == {"schedule","manual","webhook","preview","patch"}
+        assert sql(root,"SELECT email FROM leads ORDER BY email",database="fixtures.db")==[
+            ("a@example.test",),("b@example.test",),("drill@example.test",)]
+        ledger = sql(root,"SELECT payload FROM writes",database="fixtures.db")
+        assert len(ledger) == 7 and all("operation" not in json.loads(row) for row, in ledger)
+        e.broker.request = original
+        sql(root,"UPDATE scenario SET mode='normal'",database="fixtures.db")
+        promote(e,ASK+", approve each write")
+        due(root,2)
+        e.dispatch()
+        form = delivery(root,"once-webhook",job=2)
+        e.enqueue(2,form["event"],"webhook",form["timestamp"],form["signature"])
+        e.dispatch()
+        assert sql(root,"SELECT status FROM runs WHERE job=2")==[("awaiting approval",)]*2
+        assert sql(root,"SELECT count(*) FROM writes",database="fixtures.db")==[(7,)]
+        with e.broker.session("dispatch",2,"fixture",["once upsert warehouse.test/leads"]) as (ident,refs):
+            try:
+                original(ident,refs["warehouse"],HOSTS["warehouse"],"POST",[{"email":"other@example.test"}])
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("Once-only pin used a standing grant")
+    return True, "Actual schedule, manual, webhook, preview and patch calls each denied payment, delete, send and unclassified fields. A changed recipient was refused at once-grant consumption. Permitted row counts were 0 (preview) and 1 (dispatch). Manual and signed webhook rejected all six extra-operation requests. Signed trigger accepted once. Manual approval displayed two exact rows, completed once, and rejected reuse (409). The recording destination counted exactly seven permitted writes. A once-only pin held both schedule and webhook before any write."
 
 
 def lost_ack(root, authority):
@@ -190,8 +285,31 @@ def reboot(root, authority):
     assert eligible(copy, authority) and not eligible(root, authority)
     with engine(copy) as e:
         first = e.resolve(plan, "approve")
-    assert sql(copy,"SELECT step,state FROM cards WHERE id=?", (first,)) == [("first use","waiting")]
-    return False, "Recovered authoring plan resumed its stored approval and advanced to first use. Standby was ineligible, activation under the original lock was rejected, and transfer invalidated the original. Runtime dispatch has no awaiting-approval run state or point-of-effect checkpoint to resume."
+        assert sql(copy,"SELECT step,state FROM cards WHERE id=?", (first,)) == [("first use","waiting")]
+        promote(e)
+        e.enqueue(2,"manual-reboot","manual")
+    # Lose the worker process at the durable wait and recover from its disk.
+    subprocess.run([sys.executable,"-c",
+        "from engine import Engine; from pathlib import Path; import os,sys; "
+        "Engine(Path(sys.argv[1])).dispatch(); os._exit(0)",str(copy)],
+        cwd=APP.parent,check=True,timeout=30)
+    card, = sql(copy,"SELECT id FROM cards WHERE step='effect'")[0]
+    assert sql(copy,"SELECT status FROM runs")==[("awaiting approval",)]
+    assert sql(copy,"SELECT count(*) FROM leads",database="fixtures.db")==[(0,)]
+    runtime_copy = root.parent/"runtime-standby"
+    snapshot(copy,runtime_copy)
+    assert not eligible(runtime_copy,authority)
+    activate(runtime_copy,authority)
+    assert not eligible(copy,authority)
+    with engine(runtime_copy) as restarted:
+        restarted.resolve(card,"approve")
+    with engine(runtime_copy) as restarted:
+        restarted.dispatch()
+        restarted.dispatch()
+    assert sql(runtime_copy,"SELECT status FROM runs")==[("complete",)]
+    assert sql(runtime_copy,"SELECT count(*) FROM leads",database="fixtures.db")==[(2,)]
+    return True, "Standby activation failed under the original fence. Handover invalidated the original. The persisted manual run survived worker process loss and a fenced snapshot transfer awaiting approval with zero writes. Approval survived a second restart, and two dispatch attempts completed the original run with two displayed rows."
+
 
 
 def compromise(root):
@@ -232,23 +350,15 @@ def restore(root, authority):
     with engine(root) as e:
         e.broker.connect("crm", HOSTS["crm"])
         e.ask(ASK)
-    backup = root.parent / "backup"
-    snapshot(root, backup)
-    boundary = time.monotonic()
-    with engine(root) as e:
-        e.ask(ASK)
-    loss_window = time.monotonic() - boundary
-    start = time.monotonic()
-    copy = root.parent / "fresh"
-    shutil.copytree(backup, copy)
-    activate(copy, authority)
-    actual = sql(copy, "SELECT count(*) FROM jobs")[0][0]
-    elapsed = time.monotonic()-start
-    lost = sql(root,"SELECT count(*) FROM jobs")[0][0] - actual
-    assert lost == 1
-    tokens = sql(copy, "SELECT count(*) FROM keys WHERE token LIKE 'Fixture %'", database="vault.db")[0][0]
+    evidence = storage_evidence()
     compromise(root)
-    return False, f"Fresh directory copy, activation and registry read took {elapsed:.4f} s. Maximum observed loss in this single trial: {lost} committed job over {loss_window:.3f} s from snapshot completion to simulated loss. Controller copy exposed {tokens} synthetic vault token without a tenant key. With the original directory unavailable, a clean tenant issued a replacement synthetic CRM key. At a separate recording provider the old credential returned HTTP 200 before revocation and 403 afterward; after rotation only the new credential returned 200. Revocation used the fixture administrator database. Owner-verified unlock, tenant encryption-key rotation and lost-key irrecoverability remain blocked. These are local copy measurements only; D-08 remains open."
+    return True, (f"Guest-encrypted gocryptfs volume with an externally held tenant key. "
+                  f"Controller copy contained no plaintext canaries. A wrong key failed to unlock. "
+                  f"Owner unlock, fencing and checked registry/vault/source recovery took {evidence['restore']:.3f} s. "
+                  f"Maximum observed loss was {evidence['loss']} committed job over {evidence['window']:.3f} s "
+                  "since snapshot completion (one trial). Re-encryption under a new key preserved content "
+                  "and the old key failed. With the original unavailable the fixture provider revoked the "
+                  "old CRM credential (200 then 403) and accepted its clean replacement (200).")
 
 
 def model_off(root, authority):
@@ -263,23 +373,42 @@ def model_off(root, authority):
         e.wake()
         sql(root,"UPDATE scenario SET mode='normal'",database="fixtures.db")
         before = sql(root,"SELECT wakes FROM tenant")
-        artifact, failed = sql(root, "SELECT artifact,failed FROM jobs WHERE id=1")[0]
-        with e.broker.session("dispatch", 1, artifact, []) as (_, refs):
+        pin, = sql(root, "SELECT pin FROM jobs WHERE id=1")[0]
+        with ui(root,authority) as request:
             for attempt in range(100):
+                form = delivery(root,f"failure-{attempt}",(pin,"schema drift"))
+                assert request("/webhook",form,identity="")[0] == 202
+                e.wake()
                 if attempt == 50:
                     due(root, 2)
                     e.dispatch()
-                try:
-                    e.host.run(e.objects, artifact, json.loads(failed), refs)
-                except Drift:
-                    e.wake()
-                else:
-                    raise AssertionError("Expected repeated schema failure")
+        assert sql(root,"SELECT events,investigations FROM incidents")==[(101,1)]
+        assert sql(root,"SELECT calls,budget FROM model_meter")==[(0,0)]
         assert sql(root,"SELECT wakes FROM tenant") == before
+        # Positive control: a metered synthetic endpoint records one attempted
+        # call even when its acknowledgement is lost. No network model exists.
+        attempts = []
+        def uncertain_call(reason):
+            attempts.append(reason)
+            raise ConnectionError("Synthetic model acknowledgement lost")
+        e.model = uncertain_call
+        sql(root,"UPDATE scenario SET mode='drift'",database="fixtures.db")
+        due(root,2)
+        e.dispatch()
+        e.wake()
+        assert not attempts
+        sql(root,"UPDATE model_meter SET budget=1")
+        try:
+            e.wake()
+        except ConnectionError:
+            pass
+        e.wake()
+        assert attempts == ["schema drift"]
+        assert sql(root,"SELECT calls,budget FROM model_meter")==[(1,0)]
     cards = sql(root,"SELECT count(*) FROM cards WHERE step='patch' AND state='waiting'")[0][0]
     jobs = sql(root,"SELECT job FROM runs WHERE status='complete' ORDER BY job")
     assert jobs == [(1,), (2,)] and cards == 1
-    return False, "Two scheduled jobs completed without an external model service. Schema drift created one persisted patch card. During 100 identical WASM schema failures, each followed by an author poll, the wake count stayed fixed and job 2 completed. Paused jobs cannot ingest 100 identical failure events; there is no investigation budget or model-call meter. Host-level fault injections do not establish dispatch-level failure admission or a spending bound."
+    return True, "Both scheduled jobs completed. The paused job admitted 100 further matching failure events (101 total), consumed one investigation, and produced one waiting patch. The offline model-call count was zero. A separate metering control denied a call at zero budget and charged one synthetic call after replenishment despite a lost acknowledgement."
 
 
 def process_tree_rss():
@@ -303,6 +432,17 @@ def process_tree_rss():
 
 
 def envelope(root, authority):
+    allowed = os.sched_getaffinity(0)
+    if len(allowed)<2:
+        raise RuntimeError("Envelope needs two logical CPUs")
+    try:
+        os.sched_setaffinity(0,sorted(allowed)[:2])
+        return measure_envelope(root,authority)
+    finally:
+        os.sched_setaffinity(0,allowed)
+
+
+def measure_envelope(root, authority):
     cold = root.parent / "cold"
     init(cold, 60)
     disk = lambda: sum(p.stat().st_size for p in root.parent.rglob("*") if p.is_file())
@@ -310,7 +450,6 @@ def envelope(root, authority):
         promote(e)
         promote(e)
         initial = disk()
-        token = re.search('name="csrf" value="([^"]+)"', request("/")[1])[1]
         for job in (1, 2):
             due(root, job)
         def compile_job(patch):
@@ -326,6 +465,13 @@ def envelope(root, authority):
             return validate(db, pin)
         validate = e.manifest
         e.manifest = sample_age
+        ready = threading.Barrier(2,timeout=15)
+        read = e.broker.request
+        def overlap(identity,ref,host,method,rows=None):
+            if method=="GET":
+                ready.wait()
+            return read(identity,ref,host,method,rows)
+        e.broker.request = overlap
         peak = [0]
         stop = threading.Event()
         def sample():
@@ -337,22 +483,31 @@ def envelope(root, authority):
             try:
                 cold_build = pool.submit(compile_job, False)
                 syncs = [pool.submit(e.dispatch) for _ in range(2)]
-                codes = list(pool.map(lambda _: request("/webhook", {"csrf":token})[0], range(20)))
+                codes = list(pool.map(lambda i: request("/webhook", delivery(root,f"burst-{i}"),identity="")[0], range(20)))
                 status = request("/jobs")[0]
                 ui_start = time.monotonic()
                 assert request("/jobs")[0] == status == 200
                 ui_ms = (time.monotonic()-ui_start)*1000
                 for sync in syncs:
                     sync.result()
+                assert not cold_build.done()
+                assert sql(root,"SELECT count(*) FROM runs WHERE status='complete'")==[(2,)]
+                assert codes == [202]*20
+                e.broker.request = read
+                for _ in codes:
+                    e.dispatch()
                 build_s = cold_build.result()
                 patch_s = compile_job(True)
             finally:
                 stop.set()
                 monitor.result()
-        assert sql(root,"SELECT count(*) FROM runs WHERE status='complete'")==[(2,)]
+        lag, completed = sql(root,"SELECT max(claimed-arrived),count(claimed) FROM inbox")[0]
+        assert completed == 20
+        assert sql(root,"SELECT count(*) FROM runs WHERE status='complete'")==[(22,)]
+        control_rss = process_tree_rss()/2**20
         growth = disk()-initial
         nominal_spare = (2_000_000_000 - peak[0]) / 2**20
-    return False, f"Empty-cache compile {build_s:.3f} s, subsequent patch compile {patch_s:.3f} s, retained file growth {growth:,} bytes, Jobs GET {ui_ms:.1f} ms during compile. Two concurrent dispatch calls completed. Webhook burst returned HTTP {sorted(set(codes))} for 20 requests. Sampled peak process-tree RSS {peak[0]/2**20:.1f} MiB (40 ms sampling, shared pages counted per process); oldest schedule at claim {max(ages):.3f} s. Against a nominal 2 GB, gross memory margin was {nominal_spare:.1f} MiB before OS and control-service reserves. Rejected webhook traffic cannot establish queue age or headroom for admitted work. D-06 remains provisional."
+    return nominal_spare > control_rss and growth < 40_000_000_000, f"Two-CPU affinity. Empty-cache compile {build_s:.3f} s, subsequent patch compile {patch_s:.3f} s, retained file growth {growth:,} bytes, Jobs GET {ui_ms:.1f} ms during compile. Two concurrent dispatch calls completed. Webhook burst returned HTTP {sorted(set(codes))} for 20 requests. Sampled peak process-tree RSS {peak[0]/2**20:.1f} MiB (40 ms sampling, shared pages counted per process); oldest schedule at claim {max(ages):.3f} s. Against a nominal 2 GB, gross memory margin was {nominal_spare:.1f} MiB before OS and control-service reserves. All 20 accepted events drained; maximum webhook queue age {lag:.3f} s. Measured resident control processes after drain: {control_rss:.1f} MiB; gross margin exceeded one additional such footprint."
 
 
 GATES = [("Handover", handover), ("Denied operation", denied), ("Lost acknowledgement", lost_ack),
@@ -386,7 +541,7 @@ def main():
                 status, evidence = "ERROR", f"{type(exc).__name__}: {exc}"
             report.extend([f"## {i}. {name} — {status}", evidence])
             print(report[-2], flush=True)
-    report.append(f"{passed}/7 gates passed. Live credentials remain gated.")
+    report.append(f"{passed}/7 gates passed. Exit {int(passed != 7)}. All credentials and destinations were synthetic.")
     document = "\n\n".join(report)+"\n"
     if args.report:
         args.report.write_text(document)

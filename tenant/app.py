@@ -2,14 +2,18 @@ import argparse
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from http.cookies import SimpleCookie
 import os
 from pathlib import Path
 import secrets
 import signal
+from database import connection
+import subprocess
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from identity import authenticated, enroll, redeem
 from broker import HOSTS
 from engine import ASK, Engine, init
 from watchdog import activate, eligible, supervise
@@ -28,6 +32,8 @@ def pre(value):
 def serve(root, authority, port, offline=False):
     engine = Engine(root)
     token = secrets.token_urlsafe(24)
+    session = secrets.token_urlsafe(32)
+    login_csrf = secrets.token_urlsafe(24)
 
     def agent():
         while True:
@@ -43,7 +49,7 @@ def serve(root, authority, port, offline=False):
     class UI(BaseHTTPRequestHandler):
         def form(self, route, content):
             return (f'<form method="post" action="/{route}"><input type="hidden" name="csrf" '
-                    f'value="{token}">{content}</form>')
+                    f'value="{login_csrf if route in {"login","claim"} else token}">{content}</form>')
 
         def display(self, body, status=200):
             page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
@@ -59,9 +65,26 @@ def serve(root, authority, port, offline=False):
         def allowed(self):
             return self.headers.get("Host") in {f"127.0.0.1:{port}", f"localhost:{port}"}
 
+        def owner(self):
+            if authenticated(root,self.headers.get("Authorization","")):
+                return True
+            cookies = SimpleCookie(self.headers.get("Cookie",""))
+            return "owner_session" in cookies and secrets.compare_digest(
+                cookies["owner_session"].value,session)
+
         def do_GET(self):
             if not self.allowed():
                 return self.send_error(403)
+            if not self.owner():
+                if self.path == "/claim":
+                    return self.display('<h1>Claim this tenant</h1>'+self.form("claim",
+                        '<label>Provisioned VM identity <input name="vm" required></label>'
+                        '<label>One-time claim <input type="password" name="claim" required></label>'
+                        '<label>Owner credential <input type="password" name="credential" required></label>'
+                        '<button>Claim</button>'))
+                return self.display('<h1>Owner sign in</h1>'+self.form("login",
+                    '<label>Owner credential <input type="password" name="credential" required></label>'
+                    '<button>Sign in</button>')+'<p><a href="/claim">Claim this tenant</a></p>',403)
             route = urlsplit(self.path).path
             if route not in {"/", "/jobs", "/keys"}:
                 return self.send_error(404)
@@ -101,6 +124,7 @@ def serve(root, authority, port, offline=False):
                         for j in jobs:
                             if not j["pin"]:
                                 continue
+                            body += self.form("manual", f'<input type="hidden" name="job" value="{j["id"]}"><button>Run job</button>')
                             m = engine.manifest(db, j["pin"])
                             runs = db.execute("SELECT * FROM runs WHERE job=? ORDER BY occurrence DESC",(j["id"],))
                             body += (f'<details><summary>#{j["id"]} CRM leads sync · {escape(j["state"])} · '
@@ -150,14 +174,45 @@ def serve(root, authority, port, offline=False):
                 self.display("<aside>Degraded · Registry or artifact unavailable. Dispatch requires validation.</aside>",503)
 
         def do_POST(self):
+            if self.headers.get("Origin") not in (None,"http://"+self.headers.get("Host","")):
+                return self.send_error(403)
             if not self.allowed() or not 0<int(self.headers.get("Content-Length",0))<=4096:
                 return self.send_error(403)
             try:
                 data = {k:v[0] for k,v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
+                if self.path == "/webhook":
+                    required = {"job","event","timestamp","signature"}
+                    if set(data) not in (required, required | {"pin","failure"}):
+                        return self.send_error(400)
+                    engine.enqueue(int(data["job"]),data["event"],"webhook",data["timestamp"],data["signature"],
+                                   (data["pin"],data["failure"]) if "failure" in data else None)
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                if self.path == "/claim":
+                    ok = redeem(root,data["vm"],data["claim"],data["credential"])
+                    self.send_response(204 if ok else 403)
+                    self.end_headers()
+                    return
+                if self.path == "/login":
+                    if not secrets.compare_digest(data.get("csrf",""),login_csrf) or not authenticated(
+                            root,"Bearer "+data.get("credential","")):
+                        return self.send_error(403)
+                    self.send_response(303)
+                    self.send_header("Set-Cookie",f"owner_session={session}; HttpOnly; SameSite=Strict; Path=/")
+                    self.send_header("Location","/")
+                    self.end_headers()
+                    return
+                if not self.owner():
+                    return self.send_error(403)
                 if not secrets.compare_digest(data.get("csrf",""),token):
                     return self.send_error(403)
                 engine.validate()
-                if self.path == "/connect":
+                if self.path == "/manual":
+                    if set(data) != {"job","csrf"}:
+                        return self.send_error(400)
+                    engine.enqueue(int(data["job"]),secrets.token_hex(16),"manual")
+                elif self.path == "/connect":
                     engine.services()
                     engine.broker.connect(data["name"],data["host"])
                 elif self.path == "/ask" and not offline:
@@ -178,15 +233,28 @@ def serve(root, authority, port, offline=False):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["init","activate","watchdog","serve"])
+    parser.add_argument("command", choices=["init","enroll","activate","watchdog","serve"])
     parser.add_argument("root", type=Path)
+    parser.add_argument("--owner-fingerprint")
     parser.add_argument("--authority", type=Path)
     parser.add_argument("--interval",type=int,default=60)
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--offline",action="store_true")
+    parser.add_argument("--synthetic-directory",action="store_true",
+                        help="Use a disposable plaintext test fixture")
     args = parser.parse_args()
+    if not args.synthetic_directory:
+        path = args.root if args.root.exists() else args.root.parent
+        fs = subprocess.check_output(["findmnt","-n","-o","FSTYPE","-T",path],text=True).strip()
+        if fs != "fuse.gocryptfs":
+            parser.error("Unlock the guest volume before opening the tenant")
     if args.command == "init":
         init(args.root,args.interval)
+    elif args.command == "enroll":
+        claim = enroll(args.root,args.owner_fingerprint)
+        with connection(args.root/"registry.db") as db:
+            vm, = db.execute("SELECT id FROM tenant").fetchone()
+        print(f"VM {vm}\nOne-time claim {claim}")
     elif not args.authority:
         parser.error("--authority required")
     elif args.command == "activate":

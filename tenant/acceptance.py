@@ -13,7 +13,9 @@ import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+import secrets
+from identity import enroll, fingerprint, redeem
 
 from broker import HOSTS, Broker
 from engine import ASK, Engine, init
@@ -53,6 +55,12 @@ def drill(base):
     authority = base / "authority"
     init(root, 1)
     activate(root, authority)
+    credential = secrets.token_urlsafe()
+    claim = enroll(root, fingerprint(credential))
+    with sqlite3.connect(root / "registry.db") as db:
+        vm, = db.execute("SELECT id FROM tenant").fetchone()
+    assert redeem(root, vm, claim, credential)
+    headers = {"Authorization":"Bearer " + credential}
     children = []
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
@@ -61,7 +69,7 @@ def drill(base):
 
     def start(cmd, path=root, extra=()):
         proc = subprocess.Popen([sys.executable, APP, cmd, path, "--authority", authority,
-                                 "--port", str(port), *extra], stdout=subprocess.DEVNULL)
+                                 "--synthetic-directory","--port", str(port), *extra], stdout=subprocess.DEVNULL)
         children.append(proc)
         return proc
 
@@ -74,11 +82,11 @@ def drill(base):
             return db.execute(sql,args).fetchall()
 
     def get(route="/"):
-        return urlopen(url+route,timeout=120).read().decode()
+        return urlopen(Request(url+route,headers=headers),timeout=120).read().decode()
 
     def post(route, **kw):
         raw = urlencode(dict(csrf=csrf, **kw)).encode()
-        return urlopen(url+route, raw, timeout=200).read().decode()
+        return urlopen(Request(url+route,raw,headers=headers), timeout=200).read().decode()
 
     def decision(step, action="approve", job=1):
         card, = until(lambda: query("SELECT id FROM cards WHERE step=? AND job=? AND state='waiting'",

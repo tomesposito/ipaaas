@@ -4,12 +4,13 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from database import connection
 import subprocess
 import sys
 import time
 import uuid
 
-from engine import Engine
+from engine import Engine, migrate
 
 
 def lock(authority):
@@ -34,7 +35,25 @@ def activate(root, authority):
     authority.mkdir(parents=True, exist_ok=True)
     with lock(authority):
         engine = Engine(root)
+        migrate(root)
         engine.validate()
+        journal_path = authority / "effect-heads.db"
+        if (root / "epoch").exists() and not journal_path.exists():
+            raise ValueError("External effect journal unavailable; recovery inhibited")
+        with connection(journal_path) as journal, engine.tx() as db:
+            tenant, = db.execute("SELECT id FROM tenant").fetchone()
+            journal.execute("CREATE TABLE IF NOT EXISTS identity(tenant PRIMARY KEY)")
+            prior = journal.execute("SELECT tenant FROM identity").fetchone()
+            if prior and prior[0] != tenant:
+                raise ValueError("Fencing authority belongs to another tenant")
+            journal.execute("INSERT OR IGNORE INTO identity VALUES (?)",(tenant,))
+            journal.execute("CREATE TABLE IF NOT EXISTS heads(job PRIMARY KEY, nonce)")
+            for job, nonce in journal.execute("SELECT job,nonce FROM heads"):
+                if not db.execute("SELECT 1 FROM effect_heads WHERE job=? AND nonce=?", (job,nonce)).fetchone():
+                    if not db.execute("UPDATE jobs SET state='paused',incident='effect unknown' WHERE id=?",
+                                      (job,)).rowcount:
+                        raise ValueError("Effect journal newer than recovered job registry; reconcile before activation")
+        (root / "authority-path").write_text(str(authority.resolve()))
         epoch = uuid.uuid4().hex
         (root / "epoch").write_text(epoch)
         new = authority / "next"
