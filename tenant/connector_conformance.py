@@ -144,6 +144,17 @@ def slack_directory(e, authority, m, pin):
     with connection(e.root / "registry.db") as db:
         registry = "\n".join(db.iterdump())
     assert all(token not in recording + registry for token in (first, current, bearer()))
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+    def repeated_cursor(handler, value, code=200):
+        if handler.path.startswith("/api/users.list"):
+            value = dict(value, response_metadata={"next_cursor": "page:2"})
+        reply(handler, value, code)
+    before = wire_writes(e)
+    e.enqueue(1, "incomplete-directory", "manual")
+    with patch.object(handler, "reply", repeated_cursor):
+        e.dispatch()
+    assert sql(e.root, "SELECT state FROM jobs") == [("paused",)] and wire_writes(e) == before
     return "signed webhook, two users.list pages, scope/expiry checks, rotation and revocation verified"
 
 
@@ -192,6 +203,9 @@ def stripe_approval(e, authority, m, pin):
             attempt([INVOICE], job=2, once=card)
         with refused():
             attempt([INVOICE], version="other-pin", once=card)
+        [(expires,)] = sql(e.root, "SELECT expiry FROM cards WHERE id=?", (card,))
+        with patch("broker.time.time", return_value=expires + 1), refused():
+            attempt([INVOICE], once=card)
         assert wire_writes(e) == [] and destination(e, "SELECT count(*) FROM effects") == [(0,)]
         e.dispatch()
         with refused():

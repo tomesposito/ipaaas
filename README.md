@@ -38,6 +38,8 @@ Expect eight `PASS` lines and exit 0. Each line identifies the workload, vendor 
 
 The [B-04 evidence report](docs/WORKLOADS-B-04-REPORT.md) records the results for both pairs. The B-02 and B-03 regression commands and the extra guest-storage prerequisites for B-03 are documented below.
 
+Run `python3 tenant/connector_conformance.py` with the same prerequisites to exercise the generic REST/webhook, Slack-style directory and Stripe test-mode invoice-item connectors. The five cases use loopback recording doubles and locally generated credentials. See the [connector contract](docs/CONNECTOR-CONTRACT.md) for the supported operations and approval rules.
+
 ### Run the tenant skeleton
 
 Use Linux with Landlock ABI 3 or newer, libseccomp, Python 3.10+, Node 22+ and Go 1.23+ on PATH. The compiler uses an offline cache and the standard library. Run as a dedicated local account. Each initialized tenant needs its own private state directory. The fence authority must be outside the snapshot, shared by the original and any recovery candidate, with working exclusive file locks.

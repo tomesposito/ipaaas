@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from database import connection
 import reference_connectors as reference
-from sandbox_connectors import REST, SLACK, STRIPE, SLACK_SCOPES, wire_key
+from sandbox_connectors import REST, SLACK, STRIPE, SLACK_SCOPES, valid_contact, wire_key
 
 
 def initialize(path):
@@ -59,6 +59,8 @@ def record_effect(db, host, body, media, key, preview):
         event = json.loads(body)
         resource = "contacts"
         row = event["data"]
+        if not valid_contact(row):
+            return {}, 400
         receipt = reference.receipt_id(host, resource, row)
         if (media != "application/json" or event != {"id": receipt, "type": "contact.updated", "data": row}
                 or wire_key(receipt) != key):

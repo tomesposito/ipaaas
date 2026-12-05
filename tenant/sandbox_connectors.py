@@ -30,6 +30,12 @@ def wire_key(receipt):
     return hashlib.sha256(receipt.encode()).hexdigest()
 
 
+def valid_contact(row):
+    return (isinstance(row, dict) and set(row) <= {"id", "name", "email", "updated_at"}
+            and all(isinstance(v, str) for v in row.values()) and bool(row.get("email"))
+            and bool(row.get("updated_at")))
+
+
 def read_rest(resource, after, send):
     path = "/" + resource
     if resource == "changes":

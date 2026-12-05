@@ -100,7 +100,7 @@ class Broker:
         self._enroll(name)
 
     def connect_reference(self, role, host):
-        if host in sandbox.ORIGINS and (role, host) in {(r, h) for r, h, _, _ in sandbox.OPERATIONS}:
+        if host in sandbox.ORIGINS and any(pair.get(role) == host for pair in sandbox.PAIRS):
             recording_doubles.initialize(self.fixture)
         elif reference.ORIGINS.get(host) != role or role not in HOSTS:
             raise ValueError("Unknown reference fixture")
@@ -112,7 +112,8 @@ class Broker:
     def revoke_slack(self):
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            db.execute("DELETE FROM keys WHERE name=?", (sandbox.SLACK,))
+            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.SLACK,)).rowcount:
+                return
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.SLACK,))
             db.execute("DELETE FROM fixture.slack_access WHERE origin=?", (sandbox.SLACK,))
 
@@ -193,11 +194,13 @@ class Broker:
             if resource == "invoice-drafts":
                 if not isinstance(rows, list) or not rows or not all(reference.valid_draft(row) for row in rows):
                     raise PermissionError("Unclassified invoice draft")
+            elif adapter:
+                if not isinstance(rows, list) or not all(sandbox.valid_contact(row) for row in rows):
+                    raise PermissionError("Unclassified webhook fields")
             elif not isinstance(rows,list) or any(not isinstance(row,dict) or
                     not set(row) <= {"id","email","name","updated_at"} or
                     not isinstance(row.get("email"),str) or
-                    ((fixture or adapter) and not isinstance(row.get("updated_at"), str)) or
-                    (adapter and not (row["email"] and row["updated_at"])) or
+                    (fixture and not isinstance(row.get("updated_at"), str)) or
                     any(not isinstance(value,str) for value in row.values()) for row in rows):
                 raise PermissionError("Unclassified warehouse fields")
             if once is not None:
@@ -224,9 +227,9 @@ class Broker:
             try:
                 conn.request(method, path, body, headers)
                 response = conn.getresponse()
-                if response.status in {401, 403}:
+                if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if response.status == 409:
+                if adapter and response.status == 409:
                     raise ValueError("Conflicting sandbox effect")
                 if response.status != 200:
                     raise ValueError(f"Test connector refused request ({response.status})")
