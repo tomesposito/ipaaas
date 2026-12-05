@@ -1,0 +1,42 @@
+# Errand connector contract · B-06
+
+A connector translates a pinned job operation into a bounded request. The job supplies a broker-issued reference, a logical origin, an operation and classified data. The broker owns the credential, network destination and preview flag. B-06 uses disposable tenants and HTTP recording doubles on `127.0.0.1`. All host names below are fixture `Host` headers. Enrollment accepts a catalog entry and generates synthetic credentials locally.
+
+## Supported operations and maintenance
+
+| Connector and logical origin | Job operation | Double's wire contract (B-06 revision 1) | Effect class | Fixture maintainer |
+| --- | --- | --- | --- | --- |
+| Generic REST / webhook, `rest.test` | `read` contacts, changes or invoices | `GET /contacts`, `GET /changes?after=N`, `GET /invoices` | Read | Codex |
+| Generic REST / webhook, `rest.test` | `upsert` contacts | `POST /hooks/contacts` with a contact update event and an idempotency key | Write | Codex |
+| Slack-style directory, `slack.test` | `read` contacts | `GET /api/users.list`, using the returned page cursor until the terminal page | Read | Codex |
+| Stripe test-mode pattern, `stripe.test` | `stage` invoice-drafts | `POST /v1/invoiceitems`, a form-encoded pending invoice item for a synthetic customer | Money-adjacent | Codex |
+
+Codex owns adapter drift, double fidelity and synthetic reproduction for these three local fixtures. Tom is the fallback contact for ownership or scope decisions. Each conformance run provisions its own test identity. The sweep owns independent verification and publication. These assignments cover the local build. A vendor account, live scope or production maintenance commitment requires Tom's ruling.
+
+## Authority and credentials
+
+* Follow the `operation(role, method, resource)` pattern in `tenant/reference_connectors.py`. Match the entire role, origin, verb and logical resource before looking up a key. A read reference cannot write. `tenant/broker.py` requires a live build or dispatch session and the exact manifest grant, e.g. `upsert rest.test/contacts`. Unknown methods, fields and routes fail closed. A caller cannot supply a URL, authorization header or idempotency key.
+* The broker connects to the enrolled numeric loopback address and its own fixture port. A fixture checks the presented credential against a verifier before serving the exact wire route. Credentials stay in the tenant vault. Requests recorded for evidence contain paths, synthetic payloads, replay keys and preview state. They omit authorization headers. Job inputs, results and receipts contain no credentials.
+* REST uses a generated fixture credential. Slack models a scoped, expiring OAuth bearer for `users:read` and `users:read.email`. Local rotation replaces the bearer and invalidates the old value. Revocation prevents subsequent use. Stripe uses a generated test-only credential. None of the three needs a vendor login, OAuth redirect, external token exchange, payment instrument or network registration.
+* A build preview validates the same request and receipt shape as dispatch. The double records it as a preview and leaves its effect ledger untouched. A standing write grant can authorize the generic webhook. A dispatch to Stripe always requires `once stage stripe.test/invoice-drafts` and an owner-approved effect card for the live job and pin. The broker checks expiry, operation and exact rows and consumes the approval in a transaction before egress. Decline, expiry, changed amount or payee, and reuse cannot produce a second write. Only pending invoice items are in scope.
+
+## Business identity and acknowledgement
+
+`reference_connectors.receipt_id` defines a compact JSON array `[host,resource,key]`. For contact updates the key is `[email,updated_at]`. For a staged invoice it is the invoice ID. The same business occurrence retains its ID across previews, attempts and worker restarts. A card's unique `effect_id` identifies one approval request. A run occurrence identifies one scheduled or delivered run. Neither replaces the business key on a retry.
+
+Both write adapters derive the wire idempotency key from the business receipt and verify the reply before acknowledging a row. The double durably binds that key to the exact payload before replying. Repeating identical input returns the same receipt and leaves one ledger entry. Reusing the key with different parameters is a conflict. The host requires the expected number and order of receipts before committing a cursor or watermark. A request count may exceed the number of durable business effects.
+
+A contact webhook carries one event per row. Staging maps the invoice, payee, USD currency and positive integer minor units into the test item. The approval covers the exact ordered rows. A lost reply or failure partway through a batch can leave effects at the destination. Dispatch holds the run for reconciliation with its receipts and leaves the previous checkpoint in place. A spent money approval never authorizes a retry.
+
+## Failure handling
+
+| Condition | Connector and host behavior |
+| --- | --- |
+| Unclassified operation or payload, missing grant, expired session or invalid approval | Broker denies before sending the effect. |
+| Missing, revoked, expired or insufficiently scoped credential | Enrollment or identity needs attention. Refuse the operation and suppress the credential in diagnostics. |
+| Schema or protocol drift | Reject an unexpected envelope, invalid page cursor or unverifiable success. The contact workload also detects missing required fields. |
+| Incomplete source | Reconcile the declared REST total or contiguous changes page before writing. Slack supplies a continuation cursor. Its terminal page establishes traversal completion, without an independent directory total. |
+| Duplicate or conflict | Identical replay is acknowledged by its existing key. A changed payload for that key is refused. |
+| Transport error, non-success response, throttling or missing/mismatched receipt | Stop. Dispatch treats an uncertain write as `effect unknown`, pauses the job and retains the checkpoint. Reconcile the destination before resuming. |
+
+The [B-04 reference suite](../tenant/reference_suite.py) defines the behavior exercised at the job boundary. Its value checks, signed webhook delivery, page checkpoints, worker replacement and owner decisions are the baseline for the local doubles.
