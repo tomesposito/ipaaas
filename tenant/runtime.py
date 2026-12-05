@@ -11,6 +11,7 @@ import threading
 
 from broker import HOSTS
 from reference_connectors import PAIRS, valid_draft
+from sandbox_connectors import PAIRS as SANDBOX_PAIRS
 
 HERE = Path(__file__).resolve().parent
 WORKLOAD = HERE.parent / "spike/workload"
@@ -130,7 +131,8 @@ class Host:
 
 def environment():
     return {name: digest((HERE / name).read_bytes()) for name in
-            ("runtime.py", "host.mjs", "broker.py", "reference_connectors.py", "engine.py", "database.py", "build_sandbox.py")} | {
+            ("runtime.py", "host.mjs", "broker.py", "reference_connectors.py", "sandbox_connectors.py",
+             "recording_doubles.py", "engine.py", "database.py", "build_sandbox.py")} | {
                 "node": subprocess.check_output(["node", "-v"], text=True).strip()}
 
 
@@ -138,5 +140,5 @@ def verify(root, manifest):
     for key in ("source", "artifact", "dependencies"):
         if digest((root / manifest[key]).read_bytes()) != manifest[key]:
             raise ValueError("Artifact integrity failure")
-    if manifest["runtime"] != environment() or manifest["connections"] not in (HOSTS, *PAIRS.values()):
+    if manifest["runtime"] != environment() or manifest["connections"] not in (HOSTS, *PAIRS.values(), *SANDBOX_PAIRS):
         raise ValueError("Execution closure changed")

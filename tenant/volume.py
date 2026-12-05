@@ -10,7 +10,8 @@ import subprocess
 
 def software_digest(image):
     digest = hashlib.sha256()
-    for name in ("app.py","broker.py","reference_connectors.py","build_sandbox.py","engine.py","host.mjs",
+    for name in ("app.py","broker.py","reference_connectors.py","sandbox_connectors.py","recording_doubles.py",
+                 "build_sandbox.py","engine.py","host.mjs",
                  "database.py","identity.py","runtime.py","watchdog.py","volume.py"):
         digest.update(name.encode()+b"\0"+hashlib.sha256((image/name).read_bytes()).digest())
     return digest.hexdigest()

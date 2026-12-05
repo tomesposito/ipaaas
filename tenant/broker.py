@@ -9,6 +9,8 @@ import secrets
 import socket
 from database import connection
 import reference_connectors as reference
+import recording_doubles
+import sandbox_connectors as sandbox
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -49,12 +51,12 @@ class Broker:
 
             def handle_effect(self, name):
                 host = self.headers.get("Host")
+                if host in sandbox.ORIGINS:
+                    return recording_doubles.serve(self, broker.fixture, host)
                 key_name = host if host in reference.ORIGINS else name
                 with connection(broker.fixture) as fixture:
-                    key = fixture.execute("SELECT verifier FROM verifiers WHERE name=?", (key_name,)).fetchone()
-                token = self.headers.get("Authorization", "")
-                if not key or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), key[0]):
-                    return self.reply({}, 403)
+                    if not self.authenticated(fixture, key_name):
+                        return self.reply({}, 403)
                 if host in reference.ORIGINS:
                     return reference.serve(self, broker.fixture, host, self.command)
                 if host != HOSTS[name] or self.path != "/leads":
@@ -78,6 +80,11 @@ class Broker:
                         db.commit()
                     self.reply({"committed": len(rows)})
 
+            def authenticated(self, db, key_name):
+                key = db.execute("SELECT verifier FROM verifiers WHERE name=?", (key_name,)).fetchone()
+                token = self.headers.get("Authorization", "")
+                return key is not None and hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), key[0])
+
             def do_GET(self):
                 self.handle_effect("crm")
 
@@ -93,25 +100,43 @@ class Broker:
         self._enroll(name)
 
     def connect_reference(self, role, host):
-        if reference.ORIGINS.get(host) != role or role not in HOSTS:
+        if host in sandbox.ORIGINS and (role, host) in {(r, h) for r, h, _, _ in sandbox.OPERATIONS}:
+            recording_doubles.initialize(self.fixture)
+        elif reference.ORIGINS.get(host) != role or role not in HOSTS:
             raise ValueError("Unknown reference fixture")
         self._enroll(host)
 
-    def _enroll(self, name):
+    def rotate_slack(self):
+        self._enroll(sandbox.SLACK, rotate=True)
+
+    def revoke_slack(self):
+        with connection(self.vault) as db:
+            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            db.execute("DELETE FROM keys WHERE name=?", (sandbox.SLACK,))
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.SLACK,))
+            db.execute("DELETE FROM fixture.slack_access WHERE origin=?", (sandbox.SLACK,))
+
+    def _enroll(self, name, *, rotate=False):
         # The private .test zone routes to localhost. Resolve the
         # target once at enrollment and connect only to that numeric pin.
         answers = socket.getaddrinfo("localhost", None, socket.AF_INET, socket.SOCK_STREAM)
         addresses = {a[4][0] for a in answers}
         if addresses != {"127.0.0.1"}:
             raise PermissionError("Fixture DNS outside reserved loopback")
-        secret = "Fixture " + secrets.token_urlsafe(32)
+        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE} else "Fixture "
+        secret = prefix + secrets.token_urlsafe(32)
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            created = db.execute("INSERT OR IGNORE INTO keys VALUES (?,?,?)",
-                                 (name, secret, addresses.pop())).rowcount
-            if created:
-                db.execute("INSERT INTO fixture.verifiers VALUES (?,?)",
-                           (name, hashlib.sha256(secret.encode()).hexdigest()))
+            if rotate:
+                if not db.execute("UPDATE keys SET token=? WHERE name=?", (secret, name)).rowcount:
+                    raise PermissionError("Missing fixture connection")
+            elif not db.execute("INSERT OR IGNORE INTO keys VALUES (?,?,?)", (name, secret, addresses.pop())).rowcount:
+                return
+            db.execute("INSERT OR REPLACE INTO fixture.verifiers VALUES (?,?)",
+                       (name, hashlib.sha256(secret.encode()).hexdigest()))
+            if name == sandbox.SLACK:
+                db.execute("INSERT OR REPLACE INTO fixture.slack_access VALUES (?,?,?)",
+                           (name, " ".join(sorted(sandbox.SLACK_SCOPES)), time.time() + 3600))
 
     def connected(self):
         with connection(self.vault) as db:
@@ -140,8 +165,12 @@ class Broker:
         operations = {("crm", "GET"): "read crm.test/leads",
                       ("warehouse", "POST"): "upsert warehouse.test/leads"}
         fixture = host in reference.ORIGINS
-        key_name = host if fixture else name
-        if fixture:
+        adapter = host in sandbox.ORIGINS
+        key_name = host if fixture or adapter else name
+        if adapter:
+            verb = sandbox.OPERATIONS.get((name, host, method, resource))
+            operation = f"{verb} {host}/{resource}" if verb else None
+        elif fixture:
             verb = reference.operation(name, method, resource)
             operation = f"{verb} {host}/{resource}" if verb and reference.ORIGINS[host] == name else None
         else:
@@ -152,6 +181,8 @@ class Broker:
             raise PermissionError("Effect denied")
         if after is not None and (resource != "changes" or type(after) is not int or after < 0):
             raise PermissionError("Invalid source cursor")
+        if adapter and method == "GET" and rows is not None:
+            raise PermissionError("Unclassified read parameters")
         with connection(self.vault) as db:
             token = db.execute("SELECT token,address FROM keys WHERE name=?", (key_name,)).fetchone()
         if not token:
@@ -165,7 +196,8 @@ class Broker:
             elif not isinstance(rows,list) or any(not isinstance(row,dict) or
                     not set(row) <= {"id","email","name","updated_at"} or
                     not isinstance(row.get("email"),str) or
-                    (fixture and not isinstance(row.get("updated_at"), str)) or
+                    ((fixture or adapter) and not isinstance(row.get("updated_at"), str)) or
+                    (adapter and not (row["email"] and row["updated_at"])) or
                     any(not isinstance(value,str) for value in row.values()) for row in rows):
                 raise PermissionError("Unclassified warehouse fields")
             if once is not None:
@@ -182,22 +214,38 @@ class Broker:
                     if checkpoint["rows"] != rows or checkpoint["operation"] != operation:
                         raise PermissionError("Once grant parameters differ")
                     db.execute("UPDATE cards SET state='spent' WHERE id=?",(once,))
-        conn = http.client.HTTPConnection(token[1], self.server.server_port, timeout=3)
-        try:
-            path = "/" + resource + (f"?after={after}" if after is not None else "")
-            body = [reference.encode(host, row) for row in rows] if fixture and rows is not None else rows
-            conn.request(method, path, json.dumps(body) if body is not None else None,
-                         {"Host": host, "Authorization": token[0], "X-Fixture-Preview": str(int(lane=="build"))})
-            response = conn.getresponse()
-            if response.status != 200:
-                raise ValueError("Test connector refused effect")
-            reply = json.load(response)
-            if fixture and method == "GET":
-                return reference.batch(host, resource, reply, after or 0)
-            if fixture and method == "POST":
-                expected = [reference.receipt_id(host, resource, row) for row in rows]
-                if reply.get("committed") != len(rows) or reply.get("receipts") != expected:
-                    raise ValueError("Unverified fixture receipt")
-            return reply
-        finally:
-            conn.close()
+        def send(method, path, body=None, content_type=None, replay_key=None):
+            headers = {"Host": host, "Authorization": token[0], "X-Fixture-Preview": str(int(lane=="build"))}
+            if content_type:
+                headers["Content-Type"] = content_type
+            if replay_key:
+                headers["Idempotency-Key"] = replay_key
+            conn = http.client.HTTPConnection(token[1], self.server.server_port, timeout=3)
+            try:
+                conn.request(method, path, body, headers)
+                response = conn.getresponse()
+                if response.status in {401, 403}:
+                    raise PermissionError("Test credential refused")
+                if response.status == 409:
+                    raise ValueError("Conflicting sandbox effect")
+                if response.status != 200:
+                    raise ValueError(f"Test connector refused request ({response.status})")
+                reply = json.load(response)
+                if not isinstance(reply, dict):
+                    raise ValueError("Invalid connector reply")
+                return reply
+            finally:
+                conn.close()
+
+        if adapter:
+            return sandbox.request(host, method, resource, rows, after, send)
+        path = "/" + resource + (f"?after={after}" if after is not None else "")
+        body = [reference.encode(host, row) for row in rows] if fixture and rows is not None else rows
+        reply = send(method, path, json.dumps(body) if body is not None else None)
+        if fixture and method == "GET":
+            return reference.batch(host, resource, reply, after or 0)
+        if fixture and method == "POST":
+            expected = [reference.receipt_id(host, resource, row) for row in rows]
+            if reply.get("committed") != len(rows) or reply.get("receipts") != expected:
+                raise ValueError("Unverified fixture receipt")
+        return reply

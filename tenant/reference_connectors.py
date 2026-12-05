@@ -46,10 +46,10 @@ def receipt_id(host, resource, row):
 
 
 SCHEMA = """
-CREATE TABLE source_rows(origin, resource, seq INTEGER, payload, PRIMARY KEY(origin,resource,seq));
-CREATE TABLE totals(origin, resource, expected INTEGER, PRIMARY KEY(origin,resource));
-CREATE TABLE requests(origin, method, path, body, preview INTEGER);
-CREATE TABLE effects(origin, resource, business_key, payload, PRIMARY KEY(origin,resource,business_key));
+CREATE TABLE IF NOT EXISTS source_rows(origin, resource, seq INTEGER, payload, PRIMARY KEY(origin,resource,seq));
+CREATE TABLE IF NOT EXISTS totals(origin, resource, expected INTEGER, PRIMARY KEY(origin,resource));
+CREATE TABLE IF NOT EXISTS requests(origin, method, path, body, preview INTEGER);
+CREATE TABLE IF NOT EXISTS effects(origin, resource, business_key, payload, PRIMARY KEY(origin,resource,business_key));
 """
 
 

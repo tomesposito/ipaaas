@@ -36,7 +36,8 @@ def initramfs(work, handoff=None, *, entry="storage_drill", extra_modules=(), ex
         result = subprocess.run(["ldd",executable],capture_output=True,text=True)
         for name in re.findall(r"(/[^ \n]+) \(0x",result.stdout):
             copy(name)
-    for module in ("storage_drill","engine","volume","identity","watchdog","runtime","broker","reference_connectors","app","build_sandbox","database", *extra_modules):
+    for module in ("storage_drill","engine","volume","identity","watchdog","runtime","broker","reference_connectors",
+                   "sandbox_connectors","recording_doubles","app","build_sandbox","database", *extra_modules):
         copy(HERE/(module+".py"),"/tenant/"+module+".py")
     copy(HERE/"host.mjs","/tenant/host.mjs")
     for folder in ("dev","proc","sys","tmp","etc","bin","run"):
