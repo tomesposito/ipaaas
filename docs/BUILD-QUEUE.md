@@ -36,9 +36,23 @@ Workloads #2–#4 from D-02: webhook-triggered job, polling job with checkpoints
 Provision / start / stop / destroy a tenant VM from an image; lifecycle metadata only, per D-04; the C1–C5 flow from `FLOWS-v1.md`, including idempotent provisioning and the claim handover that destroys bootstrap credentials.
 *Acceptance:* a second tenant VM created through the controller and claimed under a separate owner identity, with the operator demonstrably unable to see into it (the F01 matrix, exercised end to end).
 
+**Phase 1 (B-00→B-05) complete and published, Dec 4, 2026.**
+
+## Phase 2 (approved by Tom, Dec 4, 2026 — scoped in `PHASE-2-QUEUE-DRAFT.md`)
+
+### B-06 — Connector contract + first real connectors
+A written connector contract (operations, effect classes — read / write / money-adjacent, idempotency and effect-ID rules, error taxonomy, credential needs; the broker's per-connector operation contracts from B-02/B-03 become the spec), then the first real connectors against vendor sandbox/test endpoints only — no live credentials (a separate Tom go-ahead, even though the B-03 gate has passed). First three chosen by effect shape, per Tom's approval of the draft: (1) a generic REST/webhook connector, (2) one real SaaS with a sandbox (OAuth-style key handling), (3) one money-adjacent sandbox (point-of-effect approval against a real vendor's test mode). Named products are picked at build-brief time. Named maintainer per connector (F19); draft kill criterion 4 watches drift cost.
+*Acceptance:* the contract is written and in the repo; each connector passes a conformance run (the reference-suite checks pointed at its sandbox); no live credential used anywhere.
+
+### B-07 — Installable by someone who is not us (Gate 1 packaging)
+One documented install path: image + install script + a short operator guide (provision a tenant, hand over the claim link, read lifecycle state, upgrade via the signed channel, back up / restore). The guide is the product being tested.
+*Acceptance:* a clean-environment install run by the sweep from the guide alone, no builder knowledge, ending with the reference suite green on the fresh install. On that pass the install path is declared ready and the 90-day second-operator clock (draft kill criterion 1) starts; recruiting the outside installer is Tom's.
+
+### B-08 — Brand name
+A naming pass on the Lexicon/Placek lines: a short candidate list with reasoning per name, checked for the obvious collisions (GitHub, domain, trademark quick scan). Tom picks; the repo rename and doc sweep are a small mechanical build once picked. Prepared in parallel with B-06/B-07; must be ruled before B-07 outreach.
+*Acceptance:* candidate list presented to Tom with collision checks; on his pick, rename executed and published.
+
 ## Parked / out of queue
 
-- Brand name — the working name is **ipaaas** (Tom, Dec 3, 2026); a clever brand name is a later exercise, as the project gets further along. Not a build item, and nothing waits on it.
 - Hosted controller, any paid layer — ruled out for v1 (D-07). Not a build item.
-- Connector breadth beyond the reference suite — after B-04, and only with named maintainers per connector (F19).
 - Marketing surface — none until there is something an outside installer can run.
