@@ -1,6 +1,6 @@
-# ipaaas
+# Errand
 
-**ipaaas** is the working name (a clever brand name comes later) for an open source integration platform as an agentic service: iPaaS, with the extra "a" for agentic.
+**Errand** is an open source integration platform as an agentic service: iPaaS, with an agent for the errands. (Developed under the working name *ipaaas*; renamed Errand on Dec 5, 2026.)
 
 ## What it is
 

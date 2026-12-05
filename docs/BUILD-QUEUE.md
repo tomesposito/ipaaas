@@ -51,6 +51,7 @@ One documented install path: image + install script + a short operator guide (pr
 ### B-08 — Brand name
 A naming pass on the Lexicon/Placek lines: a short candidate list with reasoning per name, checked for the obvious collisions (GitHub, domain, trademark quick scan). Tom picks; the repo rename and doc sweep are a small mechanical build once picked. Prepared in parallel with B-06/B-07; must be ruled before B-07 outreach.
 *Acceptance:* candidate list presented to Tom with collision checks; on his pick, rename executed and published.
+*RULED Dec 5, 2026:* Tom picked **Errand**. Path there, for the record: the first-pass recommendation was Orrery; Tom picked it, a deeper screen found it crowded by live AI products (an AI-model platform, SuperNova Leap's "Orrery Platform," 2389 Research's Orrery), and Tom switched to Errand with the known collision in front of him — Runta's Errand (runta-dev/errand, "persistent AI teammates with their own cloud computers," a live open-source product) is a premise neighbor; Tom confirmed "rename anyway" on Dec 5. Brand adopted in the README and docs Dec 5, 2026. The GitHub repo rename itself needs Tom's web-UI step (the fine-grained PAT has no Administration permission — API rename returns 403): repo Settings → rename tomesposito/ipaaas → tomesposito/errand. Local directory names (~/workspace/ipaaas/, ~/workspace/projects/ipaaas/) stay as-is; they are internal.
 
 ## Parked / out of queue
 
