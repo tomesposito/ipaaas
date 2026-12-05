@@ -29,22 +29,25 @@ def pre(value):
     return "<pre>" + escape(json.dumps(value, indent=2, ensure_ascii=False)) + "</pre>"
 
 
-def serve(root, authority, port, offline=False):
+def tenant_server(root, authority, port, offline=False, vm_identity=None):
     engine = Engine(root)
     token = secrets.token_urlsafe(24)
     session = secrets.token_urlsafe(32)
     login_csrf = secrets.token_urlsafe(24)
 
+    closing = threading.Event()
+
     def agent():
-        while True:
+        while not closing.is_set():
             try:
                 engine.wake()
             except Exception as exc:
                 print("Author unavailable:", type(exc).__name__, flush=True)
-            time.sleep(.5)
+            closing.wait(.5)
 
     if not offline:
-        threading.Thread(target=agent, daemon=True).start()
+        author = threading.Thread(target=agent, daemon=True)
+        author.start()
 
     class UI(BaseHTTPRequestHandler):
         def form(self, route, content):
@@ -84,7 +87,8 @@ def serve(root, authority, port, offline=False):
                         '<button>Claim</button>'))
                 return self.display('<h1>Owner sign in</h1>'+self.form("login",
                     '<label>Owner credential <input type="password" name="credential" required></label>'
-                    '<button>Sign in</button>')+'<p><a href="/claim">Claim this tenant</a></p>',403)
+                    '<button>Sign in</button>')+(f"<p>{escape(vm_identity)} identifies your machine. Expect the same fingerprint at every login.</p>"
+                        if vm_identity else '<p><a href="/claim">Claim this tenant</a></p>'),403)
             route = urlsplit(self.path).path
             if route not in {"/", "/jobs", "/keys"}:
                 return self.send_error(404)
@@ -111,6 +115,8 @@ def serve(root, authority, port, offline=False):
                         body += "<aside>"+escape(" / ".join(alerts))+"</aside>"
                     if route == "/keys":
                         body += "<h1>Keys</h1>"
+                        if vm_identity:
+                            body += "<p>Store the recovery key outside this machine. Losing it makes backups unrecoverable.</p>"
                         for name, host in HOSTS.items():
                             connected = name in engine.broker.connected()
                             body += f"<section><h2>{name}</h2>{host} · "
@@ -227,7 +233,21 @@ def serve(root, authority, port, offline=False):
             except (ValueError, KeyError, PermissionError) as exc:
                 self.display("<aside>"+escape(str(exc))+"</aside>",409)
 
-    ThreadingHTTPServer(("127.0.0.1",port), UI).serve_forever()
+    class Server(ThreadingHTTPServer):
+        def server_close(self):
+            closing.set()
+            if not offline:
+                author.join()
+            super().server_close()
+
+    server = Server(("127.0.0.1",port), UI)
+    port = server.server_port
+    return server
+
+
+def serve(root, authority, port, offline=False):
+    with tenant_server(root, authority, port, offline) as server:
+        server.serve_forever()
 
 
 if __name__ == "__main__":

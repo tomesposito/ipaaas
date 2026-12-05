@@ -14,7 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def initramfs(work, handoff=None):
+def initramfs(work, handoff=None, *, entry="storage_drill", extra_modules=(), extra_programs=()):
     tree = work/"root"
     tree.mkdir()
     def copy(source, name=None):
@@ -29,14 +29,14 @@ def initramfs(work, handoff=None):
     stdlib = Path(os.__file__).parent
     shutil.copytree(stdlib,tree/stdlib.relative_to("/"),ignore=shutil.ignore_patterns("__pycache__","test","tests"))
     programs = [Path(sys.executable).resolve(), *(Path(shutil.which(n)) for n in
-                ("gocryptfs","fusermount3","busybox"))]
+                ("gocryptfs","fusermount3","busybox", *extra_programs))]
     for program in programs:
         copy(program)
     for executable in programs + list(stdlib.glob("lib-dynload/*.so")):
         result = subprocess.run(["ldd",executable],capture_output=True,text=True)
         for name in re.findall(r"(/[^ \n]+) \(0x",result.stdout):
             copy(name)
-    for module in ("storage_drill","engine","volume","identity","watchdog","runtime","broker","reference_connectors","app","build_sandbox","database"):
+    for module in ("storage_drill","engine","volume","identity","watchdog","runtime","broker","reference_connectors","app","build_sandbox","database", *extra_modules):
         copy(HERE/(module+".py"),"/tenant/"+module+".py")
     copy(HERE/"host.mjs","/tenant/host.mjs")
     for folder in ("dev","proc","sys","tmp","etc","bin","run"):
@@ -54,10 +54,11 @@ export PATH=/usr/bin:/bin
 mount -t devtmpfs dev /dev
 mount -t proc proc /proc
 mount -t sysfs sys /sys
-chmod 755 / /usr /usr/bin /bin /tenant
+chmod 755 / /usr /usr/bin /bin /tenant /lib /lib64 /lib/x86_64-linux-gnu
 chmod 1777 /tmp
 ip link set lo up
-{programs[0]} /tenant/storage_drill.py
+{"ip addr add 192.0.2.1/32 dev lo" if entry == "controller_acceptance" else ""}
+{programs[0]} /tenant/{entry}.py
 poweroff -f
 """)
     (tree/"init").chmod(0o755)

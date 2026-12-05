@@ -78,3 +78,9 @@ All v1 design decisions were ruled on Dec 3, 2026 (D-01..D-09, S-01..S-03, in `d
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+## B-05 synthetic fleet controller
+
+Run `python3 tenant/controller_acceptance.py` from the repository root. The drill provisions two local tenant instances, submits the C1–C5 forms, claims each through its own synthetic mailbox, and checks the operator permissions against the running guests and an offline disk copy. A passing run prints `B05_RESULT` with provisioning and claim times in seconds and the inspected fleet record. The drill uses the B-03 guest prerequisites above, plus Node on the guest image builder's PATH. On a native Linux test host with root and FUSE, set `IPAAS_SCAN_ADDRESS` to an assigned non-loopback IPv4 address. The QEMU fallback provisions its own test address with networking disabled.
+
+On a native FUSE test host as root, `python3 tenant/fleet_ui.py --help` describes the standalone loopback console. Supply a private synthetic operator bearer credential file, the host's scan address, and a private fixture mail directory containing a separate recipient directory for each synthetic owner. The trusted launcher owns these directories and runs the console under UID 65534. Only the fleet store is writable by that UID. The operator opens the printed loopback URL and signs in as `operator` with the fixture credential. Scripted clients can use the same credential in an Authorization bearer header. Each owner receives the local claim URL and expected fingerprint through their own mailbox. The launcher keeps the local guest unlock key and fence outside the snapshotted disk. For a controlled shutdown, interrupt the launcher. The disks and fleet records persist for its next start.
