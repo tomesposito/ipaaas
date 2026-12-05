@@ -26,7 +26,7 @@ COUNTS = dict(fetched=4, accepted=2, rejected=1, duplicates=1, committed=2)
 NAMES = ("Scheduled contact sync", "Webhook contact sync", "Polling contact changes", "Stage invoice draft")
 
 
-def prepare(e, number, hosts, artifacts, cache):
+def prepare(e, number, hosts, artifacts, cache, *, encode_source=encode):
     """Fixture author. Preview and promote through the same verified pin and card transitions."""
     source = {3: "changes", 4: "invoices"}.get(number, "contacts")
     target = "invoice-drafts" if number == 4 else "contacts"
@@ -38,7 +38,7 @@ def prepare(e, number, hosts, artifacts, cache):
     with connection(e.broker.fixture) as db:
         db.executescript(SCHEMA)
         db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
-                       [(hosts["crm"],source,i,json.dumps(encode(hosts["crm"],row)))
+                       [(hosts["crm"],source,i,json.dumps(encode_source(hosts["crm"],row)))
                         for i,row in enumerate(source_rows,1)])
         db.execute("INSERT INTO totals VALUES (?,?,?)", (hosts["crm"],source,len(source_rows)))
     for role, host in hosts.items():
@@ -101,11 +101,11 @@ def verify_contacts(e, m, ids):
     assert destination(e,"SELECT count(*) FROM effects") == [(len(ids),)]
 
 
-def scheduled(e, authority, m, pin):
+def scheduled(e, authority, m, pin, *, check_contacts=verify_contacts):
     due(e.root,1)
     e.dispatch()
     assert runs(e) == [("complete",COUNTS)]
-    verify_contacts(e,m,["2","3"])
+    check_contacts(e,m,["2","3"])
     watermark = sql(e.root,"SELECT watermark FROM jobs")
     destination(e,"UPDATE totals SET expected=5")
     due(e.root,1)
@@ -113,11 +113,11 @@ def scheduled(e, authority, m, pin):
     assert runs(e)[-1] == ("completeness discrepancy", {"fetched":4,"expected":5})
     assert sql(e.root,"SELECT state,watermark FROM jobs") == [("paused","2026-01-03")]
     assert watermark == [("2026-01-03",)]
-    verify_contacts(e,m,["2","3"])
+    check_contacts(e,m,["2","3"])
     return f"{COUNTS}; missing fifth row paused the job at {watermark[0][0]}"
 
 
-def webhook(e, authority, m, pin):
+def webhook(e, authority, m, pin, *, check_contacts=verify_contacts):
     e.dispatch()
     assert not runs(e) and sql(e.root,"SELECT next FROM jobs") == [(None,)]
     with ui(e.root, authority) as request:
@@ -131,11 +131,11 @@ def webhook(e, authority, m, pin):
     e.dispatch()
     e.dispatch()
     assert runs(e) == [("complete",COUNTS)]
-    verify_contacts(e,m,["2","3"])
+    check_contacts(e,m,["2","3"])
     return f"{COUNTS}; invalid signature 409, accepted 202, duplicate 409, one pinned run"
 
 
-def polling(e, authority, m, pin):
+def polling(e, authority, m, pin, *, check_contacts=verify_contacts):
     def checkpoints():
         return sql(e.root,"SELECT cursor,receipts FROM run_receipts ORDER BY occurrence")
     def worker_pid(supervisor):
@@ -146,7 +146,7 @@ def polling(e, authority, m, pin):
     try:
         until(lambda: len(checkpoints()) == 1)
         assert checkpoints()[0][0] == 2 and sql(e.root,"SELECT watermark FROM jobs") == [(2,)]
-        verify_contacts(e,m,["2"])
+        check_contacts(e,m,["2"])
         original = worker_pid(proc)
         os.kill(original,signal.SIGKILL)
         until(lambda: worker_pid(proc) not in (None,original))
@@ -163,7 +163,7 @@ def polling(e, authority, m, pin):
     receipts = [rid for _,raw in saved for rid in json.loads(raw)]
     assert len(receipts) == len(set(receipts)) == 3
     assert set(receipts) == {key for key, in destination(e,"SELECT business_key FROM effects")}
-    verify_contacts(e,m,["2","3","5"])
+    check_contacts(e,m,["2","3","5"])
     totals = []
     for status, counts in runs(e):
         assert status == "complete"

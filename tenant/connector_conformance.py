@@ -1,0 +1,272 @@
+"""Run the B-06 reference workloads and boundary probes against local recording doubles."""
+from datetime import datetime, timezone
+import hashlib
+from html import unescape
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+from unittest.mock import patch
+from urllib.parse import parse_qs
+
+from broker import ROWS
+from database import connection
+from drills import due, engine, sql, ui
+from engine import init
+from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
+from runtime import build
+from sandbox_connectors import REST, SLACK, STRIPE
+from watchdog import activate
+
+
+def seed_source(host, row):
+    if host == SLACK:
+        timestamp = datetime.fromisoformat(row["updated_at"]).replace(tzinfo=timezone.utc)
+        return dict(id=row["id"], real_name="Member " + row["id"], updated=int(timestamp.timestamp()),
+                    profile={"email": row["email"]})
+    return row
+
+
+def check_contacts(e, manifest, ids):
+    source = {row["id"]: row for row in [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]}
+    events = []
+    for row_id in ids:
+        row = dict(name="", **source[row_id])
+        if manifest["connections"]["crm"] == SLACK:
+            row.update(name="Member " + row_id, updated_at=row["updated_at"] + "T00:00:00+00:00")
+        receipt = json.dumps([REST, "contacts", [row["email"], row["updated_at"]]], separators=(",", ":"))
+        events.append({"id": receipt, "type": "contact.updated", "data": row})
+    writes = wire_writes(e)
+    assert [(host, path, json.loads(body)) for host, path, body in writes] == [
+        (REST, "/hooks/contacts", event) for event in events]
+    assert destination(e, """SELECT content_type,replay_key FROM requests r JOIN wire_headers h ON h.request_id=r.rowid
+                             WHERE r.method='POST' AND preview=0 ORDER BY r.rowid""") == [
+        ("application/json", hashlib.sha256(event["id"].encode()).hexdigest()) for event in events]
+    effects = destination(e, "SELECT business_key,payload FROM effects")
+    assert {key: json.loads(payload) for key, payload in effects} == {event["id"]: event for event in events}
+
+
+def rest_schedule(e, authority, m, pin):
+    scheduled(e, authority, m, pin, check_contacts=check_contacts)
+    return "4 fetched, 2 acknowledged, missing fifth contact held the watermark"
+
+
+def rest_poll(e, authority, m, pin):
+    polling(e, authority, m, pin, check_contacts=check_contacts)
+    return "worker replaced at cursor 2, checkpoints 2/4/5/5, three durable webhook events"
+
+
+def rest_uncertain(e, authority, m, pin):
+    # Corrupt the first successful acknowledgement after the real double commits it.
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+    def damaged(handler, value, code=200):
+        if handler.path == "/hooks/contacts" and code == 200:
+            value = dict(value, receipt="wrong-receipt")
+        reply(handler, value, code)
+    due(e.root, 1)
+    with patch.object(handler, "reply", damaged):
+        e.dispatch()
+    assert sql(e.root, "SELECT state,incident,watermark FROM jobs") == [("paused", "effect unknown", None)]
+    assert not sql(e.root, "SELECT * FROM run_receipts")
+    check_contacts(e, m, ["2"])
+    [(receipt,)] = destination(e, "SELECT business_key FROM effects")
+    row = dict(name="", **ROWS[1])
+    with e.broker.session("dispatch", 1, pin, m["grants"]) as (identity, refs):
+        def write(rows):
+            return e.write_batch(m, identity, refs, rows)
+        assert write([row]) == {"committed": 1, "receipts": [receipt]}
+        try:
+            write([dict(row, name="changed")])
+        except ValueError as err:
+            assert str(err) == "Conflicting sandbox effect"
+        else:
+            raise AssertionError("Changed webhook payload acknowledged")
+        before = wire_writes(e)
+        with refused():
+            write([row, dict(row, unexpected=True)])
+        with refused():
+            e.broker.request(identity, refs["crm"], REST, "POST", [row], resource="contacts")
+        with refused():
+            e.broker.request(identity, refs["warehouse"], REST, "POST", [row], resource="hooks/contacts")
+        assert wire_writes(e) == before
+    [(saved,)] = destination(e, "SELECT payload FROM effects")
+    assert json.loads(saved)["data"] == row
+    return "corrupt receipt paused before checkpoint, exact replay acknowledged, changed replay refused"
+
+
+def slack_directory(e, authority, m, pin):
+    webhook(e, authority, m, pin, check_contacts=check_contacts)
+    assert destination(e, "SELECT path FROM requests WHERE origin=? AND preview=0 ORDER BY rowid", (SLACK,)) == [
+        ("/api/users.list?limit=2",), ("/api/users.list?limit=2&cursor=page%3A2",)]
+    def bearer():
+        [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (SLACK,), "vault.db")
+        assert token.startswith("Bearer fixture-test-")
+        return token
+
+    def stale_bearer(token):
+        conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
+        try:
+            conn.request("GET", "/api/users.list?limit=2", headers={"Host": SLACK, "Authorization": token})
+            assert conn.getresponse().status == 403
+        finally:
+            conn.close()
+
+    first = bearer()
+    with e.broker.session("dispatch", 1, pin, m["grants"]) as (identity, refs):
+        def read():
+            return e.read_batch(m, identity, refs)
+        destination(e, "UPDATE slack_access SET scopes='users:read'")
+        with refused():
+            read()
+        e.broker.rotate_slack()
+        current = bearer()
+        assert current != first and read()["expected"] == 4
+        stale_bearer(first)
+        destination(e, "UPDATE slack_access SET expires=0")
+        with refused():
+            read()
+        e.broker.revoke_slack()
+        with refused():
+            read()
+        stale_bearer(current)
+        with refused():
+            e.broker.rotate_slack()
+        # Re-enrollment is explicit and the old bearer stays invalid.
+        e.broker.connect_reference("crm", SLACK)
+        assert len(read()["rows"]) == 4
+        stale_bearer(current)
+    with connection(e.broker.fixture) as db:
+        recording = "\n".join(db.iterdump())
+    with connection(e.root / "registry.db") as db:
+        registry = "\n".join(db.iterdump())
+    assert all(token not in recording + registry for token in (first, current, bearer()))
+    return "signed webhook, two users.list pages, scope/expiry checks, rotation and revocation verified"
+
+
+def stripe_approval(e, authority, m, pin):
+    op = m["write_operation"]
+    def attempt(rows, *, once=None, grants=None, job=1, version=pin, resource="invoice-drafts"):
+        with e.broker.session("dispatch", job, version, grants if grants is not None else m["grants"],
+                              once=once) as (identity, refs):
+            return e.broker.request(identity, refs["warehouse"], STRIPE, "POST", rows, resource=resource)
+
+    def waiting(expected):
+        due(e.root, 1)
+        e.dispatch()
+        [(card, raw)] = sql(e.root, "SELECT id,checkpoint FROM cards WHERE step='effect' AND state='waiting'")
+        checkpoint = json.loads(raw)
+        assert checkpoint["operation"] == op and checkpoint["rows"] == [expected]
+        assert runs(e)[-1][0] == "awaiting approval"
+        return card
+
+    with refused():
+        attempt([INVOICE], grants=[op])
+    with refused():
+        attempt([INVOICE])
+    with refused():
+        attempt([INVOICE], grants=["stage stripe.test/payments"], resource="payments")
+
+    with ui(e.root, authority) as request:
+        csrf = re.search('name="csrf" value="([^"]+)"', request("/")[1])[1]
+        def decide(card, action):
+            return request("/resolve", dict(csrf=csrf, id=card, action=action))[0]
+
+        rejected = waiting(INVOICE)
+        assert decide(rejected, "reject") == 303
+        with refused():
+            attempt([INVOICE], once=rejected)
+        card = waiting(INVOICE)
+        section, = [part for part in unescape(request("/")[1]).split("<section>") if f'value="{card}"' in part]
+        assert json.loads(re.search(r"<pre>(.*?)</pre>", section, re.S)[1])["rows"] == [INVOICE] and op in section
+        with refused():
+            attempt([INVOICE], once=card)
+        assert decide(card, "approve") == 303 and decide(card, "approve") == 409
+        for changed in (dict(amount_minor=2751), dict(payee="Supplier-10"), dict(currency="EUR"), dict(extra=True)):
+            with refused():
+                attempt([dict(INVOICE, **changed)], once=card)
+        with refused():
+            attempt([INVOICE], job=2, once=card)
+        with refused():
+            attempt([INVOICE], version="other-pin", once=card)
+        assert wire_writes(e) == [] and destination(e, "SELECT count(*) FROM effects") == [(0,)]
+        e.dispatch()
+        with refused():
+            attempt([INVOICE], once=card)
+        assert runs(e)[-1] == ("complete", dict(fetched=2, accepted=1, rejected=1, duplicates=0, committed=1))
+
+        # A new approval for an identical invoice reuses the business receipt.
+        repeat = waiting(INVOICE)
+        assert decide(repeat, "approve") == 303
+        e.dispatch()
+        assert runs(e)[-1][0] == "complete"
+        receipt = '["stripe.test","invoice-drafts","INV-7"]'
+        key = hashlib.sha256(receipt.encode()).hexdigest()
+        assert sql(e.root, "SELECT receipts FROM run_receipts ORDER BY occurrence") == [(json.dumps([receipt]),)] * 2
+        expected = {"customer": ["Supplier-9"], "currency": ["usd"], "amount": ["2750"],
+                    "metadata[invoice]": ["INV-7"], "metadata[errand_effect]": [key]}
+        assert [(host, path, parse_qs(body)) for host, path, body in wire_writes(e)] == [
+            (STRIPE, "/v1/invoiceitems", expected)] * 2
+        assert destination(e, """SELECT preview,content_type,replay_key FROM requests r JOIN wire_headers h
+                              ON r.rowid=h.request_id WHERE r.origin=? ORDER BY r.rowid""", (STRIPE,)) == [
+            (preview, "application/x-www-form-urlencoded", key) for preview in (1, 0, 0)]
+
+        changed = dict(INVOICE, amount_minor=2751)
+        destination(e, "UPDATE source_rows SET payload=? WHERE resource='invoices' AND seq=1", (json.dumps(changed),))
+        conflict = waiting(changed)
+        assert decide(conflict, "approve") == 303
+        try:
+            e.dispatch()
+        except ValueError as err:
+            assert str(err) == "Conflicting sandbox effect"
+        else:
+            raise AssertionError("Conflicting approved invoice acknowledged")
+        assert sql(e.root, "SELECT state,incident FROM jobs") == [("paused", "effect unknown")]
+        with refused():
+            attempt([changed], once=conflict)
+    [(saved_id, payload)] = destination(e, "SELECT business_key,payload FROM effects")
+    assert saved_id == receipt and json.loads(payload) == {name: values[0] for name, values in expected.items()}
+    assert len(wire_writes(e)) == 3
+    return "rejection wrote zero, two exact approvals produced one USD 27.50 item, changed replay held"
+
+
+CASES = (
+    ("REST / scheduled contacts", 1, REST, REST, rest_schedule),
+    ("REST / polling contacts", 3, REST, REST, rest_poll),
+    ("REST / uncertain acknowledgement", 1, REST, REST, rest_uncertain),
+    ("Slack / signed webhook directory sync", 2, SLACK, REST, slack_directory),
+    ("Stripe / approved invoice item", 4, REST, STRIPE, stripe_approval),
+)
+
+
+def main():
+    if not __debug__:
+        sys.exit("Run with Python assertions enabled")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        cache = base / "objects"
+        cache.mkdir()
+        artifacts = {kind: build(cache, False, lambda _: None, kind) for kind in ("contacts", "invoices")}
+        for label, number, source, sink, probe in CASES:
+            with tempfile.TemporaryDirectory(dir=base) as case:
+                root, authority = Path(case) / "tenant", Path(case) / "authority"
+                init(root, 3600)
+                activate(root, authority)
+                with engine(root) as e:
+                    m, pin = prepare(e, number, {"crm": source, "warehouse": sink},
+                                     artifacts["invoices" if number == 4 else "contacts"], cache, encode_source=seed_source)
+                    assert destination(e, "SELECT count(*) FROM requests WHERE method='POST' AND preview=1")[0][0] > 0
+                    detail = probe(e, authority, m, pin)
+                    assert sql(root, "SELECT DISTINCT pin,artifact,cost FROM runs") == [(pin, m["artifact"], 0)]
+                    assert sql(root, "SELECT calls FROM model_meter") == [(0,)]
+                    assert sql(root, "SELECT wakes FROM tenant") == [(0,)]
+                    print(f"PASS {label} | {detail}", flush=True)
+    print("3/3 local connector contracts passed")
+
+
+if __name__ == "__main__":
+    main()
