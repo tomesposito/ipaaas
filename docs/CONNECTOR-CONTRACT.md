@@ -11,7 +11,7 @@ A connector translates a pinned job operation into a bounded request. The job su
 | Slack-style directory, `slack.test` | `read` contacts | `GET /api/users.list`, using the returned page cursor until the terminal page | Read | Codex |
 | Stripe test-mode pattern, `stripe.test` | `stage` invoice-drafts | `POST /v1/invoiceitems`, a form-encoded pending invoice item for a synthetic customer | Money-adjacent | Codex |
 
-Codex owns adapter drift, double fidelity and synthetic reproduction for these three local fixtures. Tom is the fallback contact for ownership or scope decisions. Each conformance run provisions its own test identity. The sweep owns independent verification and publication. These assignments cover the local build. A vendor account, live scope or production maintenance commitment requires Tom's ruling.
+Codex owns adapter drift, double fidelity and synthetic reproduction for these three local fixtures. Tom Esposito is the fallback contact for ownership or scope decisions. Each conformance run provisions its own test identity. The sweep owns independent verification and publication. These assignments cover the local build. A vendor account, live scope or production maintenance commitment requires Tom's ruling.
 
 ## Authority and credentials
 
@@ -24,7 +24,7 @@ Codex owns adapter drift, double fidelity and synthetic reproduction for these t
 
 `reference_connectors.receipt_id` defines a compact JSON array `[host,resource,key]`. For contact updates the key is `[email,updated_at]`. For a staged invoice it is the invoice ID. The same business occurrence retains its ID across previews, attempts and worker restarts. A card's unique `effect_id` identifies one approval request. A run occurrence identifies one scheduled or delivered run. Neither replaces the business key on a retry.
 
-Both write adapters derive the wire idempotency key from the business receipt and verify the reply before acknowledging a row. The double durably binds that key to the exact payload before replying. Repeating identical input returns the same receipt and leaves one ledger entry. Reusing the key with different parameters is a conflict. The host requires the expected number and order of receipts before committing a cursor or watermark. A request count may exceed the number of durable business effects.
+Both write adapters send `Idempotency-Key` set to the lowercase hexadecimal SHA-256 of the UTF-8 business receipt. The webhook double echoes the receipt. The Stripe double returns an invoice item with `livemode=false`, the customer, currency, amount and matching invoice and effect metadata. The adapter checks the reply before acknowledging each row. The double durably binds the key to the exact payload before replying. Repeating identical input returns the same receipt and leaves one ledger entry. Reusing the key with different parameters is a conflict. The host requires the expected number and order of receipts before committing a cursor or watermark. A request count may exceed the number of durable business effects.
 
 A contact webhook carries one event per row. Staging maps the invoice, payee, USD currency and positive integer minor units into the test item. The approval covers the exact ordered rows. A lost reply or failure partway through a batch can leave effects at the destination. Dispatch holds the run for reconciliation with its receipts and leaves the previous checkpoint in place. A spent money approval never authorizes a retry.
 
