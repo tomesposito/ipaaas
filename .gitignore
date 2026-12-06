@@ -3,3 +3,4 @@
 spike/sync-native
 spike/sync.wasm
 __pycache__/
+*.privkey
