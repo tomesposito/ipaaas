@@ -244,7 +244,13 @@ if __name__ == "__main__":
         suspend()
     elif sys.argv[1:] == ["resume"]:
         resume()
+    elif len(sys.argv) == 3 and sys.argv[1] == "prepare-kit":
+        kit = Path(sys.argv[2]).resolve()
+        kit.mkdir(mode=0o700)
+        with tempfile.TemporaryDirectory(prefix="errand-publisher-") as work:
+            digest = publisher(HERE.parent, kit, Path(work))
+        print(f"export VERSION=1 DIGEST={digest}")
     elif not sys.argv[1:]:
         run_guide()
     else:
-        sys.exit("usage: install_acceptance.py [suspend|resume]")
+        sys.exit("usage: install_acceptance.py [prepare-kit NEW_DIRECTORY | suspend | resume]")

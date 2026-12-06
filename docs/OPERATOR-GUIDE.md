@@ -15,6 +15,17 @@ and standalone `install.py`. Obtain the installer, initial release number
 (`VERSION`) and SHA-256 (`DIGEST`) through a trusted channel independent
 of the ZIP. Export both values. Keep this shell open through the upgrade.
 
+For an independent synthetic rehearsal, a custodian with Git and a clean
+checkout can prepare the entire delivery directory, including the two full
+releases and refusal fixtures. From the checkout, give it a new directory:
+
+    python3 -B tenant/install_acceptance.py prepare-kit /tmp/errand-delivery
+
+It prints the `export VERSION=… DIGEST=…` assignment. Give that assignment
+and the trusted installer and trust file to the operator independently of
+the candidate release. In the operator shell, enter the delivery directory,
+run the supplied assignment, then follow the remaining steps.
+
 ## Install
 
 ```sh
@@ -126,6 +137,20 @@ existing fencing authority separately. Losing the key makes the backup
 unrecoverable. Restore the copy to a fresh volume, have the owner unlock
 it with the approved guest image, then activate the recovered registry
 against its fence before enabling dispatch.
+
+For a stopped volume at `VOLUME`, set `BACKUP` and `RESTORED` to new
+directory names. The snapshot holder copies ciphertext:
+
+    cp -a -- "$VOLUME" "$BACKUP"
+    cp -a -- "$BACKUP" "$RESTORED"
+
+In the guest, the owner sets `MEASURED_PLATFORM` to the installation
+matching the key's external measurement, `KEY` to the private key file,
+`MOUNT` to a fresh mount point and `FENCE` to the existing authority.
+Unlock and activate before starting the services:
+
+    python3 -B "$MEASURED_PLATFORM/tenant/volume.py" unlock "$RESTORED" --key "$KEY" --mount "$MOUNT"
+    python3 -B "$MEASURED_PLATFORM/tenant/app.py" activate "$MOUNT/tenant" --authority "$FENCE"
 
 Exercise the complete procedure on disposable data with the installed guest.
 
