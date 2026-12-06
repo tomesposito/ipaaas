@@ -41,8 +41,8 @@ The installer verifies the digest before extracting anything and
 fails closed on a mismatch. It refuses paths that would escape the
 install root, and re-running it against the same digest is a no-op.
 A different digest in an existing install root is refused — install
-upgrades into a fresh root (the signed upgrade channel is covered in
-the upgrade section, added with the release-channel work).
+upgrades into a fresh root (see "Upgrade through the signed channel"
+below).
 
 ## Provision a tenant and hand over the claim
 
@@ -86,3 +86,55 @@ Exit code zero means all four reference workloads pass on this
 install: the scheduled sync, the webhook job, the polling job with
 checkpoints, and the money-adjacent job with point-of-effect
 approval.
+
+## Upgrade through the signed channel
+
+Upgrades are pulled, never pushed (D-05). A release is a bundle plus
+a signed manifest (version, bundle digest, issued-at, minimum-version
+floor, signer key id), signed with Ed25519. The tenant side verifies
+before anything is installed:
+
+- the signer key is trusted and not revoked;
+- the signature verifies over the manifest;
+- the release is newer than the installed version (stale releases
+  are refused);
+- the installed version meets the manifest's signed minimum floor.
+
+The upgrade installs into a fresh root beside the current one, runs
+a smoke check, and only then switches the current pointer. The old
+root stays intact and can be switched back. If an upgrade is
+interrupted mid-apply, the tenant registry (including suspended
+runs), the old pin, and the tenant identity are preserved, and the
+upgrade can be completed or abandoned from that state.
+
+A signed advisory channel flags security releases. Checking an
+advisory never applies anything — pulling and consenting to an
+upgrade stay with the owner.
+
+The demonstrations are automated:
+
+```sh
+python3 -B "$PLATFORM/tenant/upgrade_channel.py"
+```
+
+Exit code zero means provenance, revocation, stale/floor refusal,
+staged rollout, interrupted-migration recovery, and the advisory
+check all pass. Signing keys in this repo are TEST ONLY fixtures;
+the private key is never committed.
+
+## Back up and restore
+
+Tenant data lives on a guest-encrypted volume (gocryptfs, per
+B-03/D-08). To back up: copy the encrypted volume directory while
+the tenant is stopped. The tenant key does NOT live on the volume
+or in the controller — it stays with the tenant owner, outside any
+snapshot the operator takes. An operator-side copy of the volume
+exposes no plaintext.
+
+To restore: provision or stop a tenant, place the encrypted volume
+copy back, and let the owner supply the tenant key at start. A wrong
+key is rejected and nothing mounts. Measured on the reference
+deployment (B-03 drills): restore completed 14.7 s after guest
+boot; maximum observed data loss was one committed job over the
+6.9 s since the snapshot (one trial) — see
+`docs/DRILLS-B-03-REPORT.md`.
