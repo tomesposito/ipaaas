@@ -86,7 +86,10 @@ def supervise(root, authority):
                     raise ValueError("Recovered copy inhibited")
                 Engine(root).validate()
                 # Child inherits the fence so supervisor loss cannot overlap dispatch.
-                child = subprocess.Popen([sys.executable, __file__, str(root), str(fence.fileno())],
+                runtime = Path(sys.modules[Engine.__module__].__file__).resolve().parent
+                here = Path(__file__).resolve().parent
+                entry = [__file__] if runtime == here else [here / "pinned_service.py", runtime, "watchdog.py"]
+                child = subprocess.Popen([sys.executable, "-B", *entry, str(root), str(fence.fileno())],
                                          pass_fds=(fence.fileno(),))
                 try:
                     started = time.time()

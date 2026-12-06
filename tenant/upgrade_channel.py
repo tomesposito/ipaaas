@@ -113,6 +113,9 @@ def stage(state_path, manifest, bundle, trusted, revoked, crash):
             return False, "smoke check failed"
         # A terminated apply can leave an unpublished directory at this slot.
         if new_root.exists():
+            marker = new_root / MARKER
+            if not marker.is_file() or load_state(marker).get("digest") != manifest["bundle_digest"].lower():
+                return False, "staging slot occupied by another installation"
             shutil.rmtree(new_root)
         staged.rename(new_root)
     if crash:
@@ -147,9 +150,10 @@ def launch(state_path, service, tenant, options):
         probe = subprocess.run([sys.executable, "-B", modules / "smoke.py", tenant],
                                capture_output=True, text=True)
         if probe.returncode == 0 and probe.stdout.strip() == "smoke-ok":
-            print(f"Verified tenant pins with {root}", flush=True)
-            os.execv(sys.executable, [sys.executable, "-B", str(modules / "app.py"),
-                                      service, tenant, *options])
+            current = Path(state["current_root"]) / "tenant"
+            print(f"Starting {service} from {current.parent} with verified runtime {root}", flush=True)
+            os.execv(sys.executable, [sys.executable, "-B", str(current / "pinned_service.py"),
+                                      str(modules), "app.py", service, tenant, *options])
     raise ValueError("no retained platform verifies the registered pins")
 
 

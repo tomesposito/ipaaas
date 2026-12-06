@@ -77,7 +77,8 @@ installed version in place.
 
 For install acceptance, the local test custodian also supplies invalid
 candidate and revoked-trust fixtures. Create a claimed synthetic tenant,
-suspend an invoice at owner approval and exercise both refusals.
+suspend an invoice at owner approval and exercise signature, revocation
+and bundle-digest refusals.
 
 ```sh
 python3 -B "$PLATFORM/tenant/install_acceptance.py" suspend
@@ -100,8 +101,8 @@ bundle digest, stages a fresh root and smoke-tests it before switching
 dispatcher, run the following in separate shells from the directory
 containing `state.json`, with `PLATFORM` set to the current root and
 `TENANT` and `FENCE` set to the unlocked tenant directory and its existing
-fencing authority. Each launcher selects an installation that verifies the
-tenant's registered job pins. A missing compatible runtime inhibits launch.
+fencing authority. The upgraded UI and watchdog load the execution engine from a retained
+installation that verifies the tenant's registered job pins. A missing compatible runtime inhibits launch.
 
     python3 -B "$PLATFORM/tenant/upgrade_channel.py" launch state.json serve "$TENANT" --authority "$FENCE"
     python3 -B "$PLATFORM/tenant/upgrade_channel.py" launch state.json watchdog "$TENANT" --authority "$FENCE"
