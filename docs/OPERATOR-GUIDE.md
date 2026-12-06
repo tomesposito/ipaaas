@@ -117,6 +117,17 @@ The demonstrations are automated:
 python3 -B "$PLATFORM/tenant/upgrade_channel.py"
 ```
 
+To apply one pulled release to an installed tenant, the operator
+runs the same code against the tenant's persisted state, the
+release manifest, the bundle, and the trust store (trusted key ids
+and revocations). It verifies and applies, or refuses and changes
+nothing; the owner pulls and consents — nothing here runs itself:
+
+```sh
+python3 -B "$PLATFORM/tenant/upgrade_channel.py" upgrade \
+  state.json manifest.json platform.zip trust.json
+```
+
 Exit code zero means provenance, revocation, stale/floor refusal,
 staged rollout, interrupted-migration recovery, and the advisory
 check all pass. Signing keys in this repo are TEST ONLY fixtures;
@@ -132,8 +143,13 @@ snapshot the operator takes. An operator-side copy of the volume
 exposes no plaintext.
 
 To restore: provision or stop a tenant, place the encrypted volume
-copy back, and let the owner supply the tenant key at start. A wrong
-key is rejected and nothing mounts. Measured on the reference
+copy back, and let the owner supply the tenant key at start. Unlock
+also reads the external owner-approved `.image` measurement — a
+volume restored without its matching measurement will not unlock.
+A wrong key is rejected and nothing mounts. After the volume opens,
+the recovered registry is activated against the existing fence
+authority before it is eligible to dispatch work (the B-03 restore
+drill performs both steps). Measured on the reference
 deployment (B-03 drills): restore completed 14.7 s after guest
 boot; maximum observed data loss was one committed job over the
 6.9 s since the snapshot (one trial) — see

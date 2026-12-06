@@ -33,6 +33,28 @@ used: the public key ships as `packaging/test-signing-key.pub.json`
   backup/restore section (guest-encrypted volume, tenant key held
   outside the snapshot, wrong-key rejection, B-03 restore numbers).
 
+## Cold Codex review (gpt-6.2-astra) and fixes
+
+Review of eec020c..b31bfb3: critical=0 high=2 medium=6 low=5.
+Fixed before publish: bundle digest is now checked against the
+signed manifest in apply_upgrade (was: manifest only); interrupted
+migration is now proven against persisted state re-read from disk,
+with a rollback switch-back check and leftover clearing; point
+decoding rejects non-canonical y and the x==0 sign bit, and
+verification rejects identity/small-order keys; verify_manifest /
+verify_advisory validate required fields and integer types, enforce
+the signed document kind (release vs advisory), and never raise on
+malformed input; revocation binds to key material, not just the key
+id alias; the signing API derives the public key from the seed;
+the advisory no-apply check captures state before the call; the
+stale test covers a strictly older release; the guide gained the
+real upgrade CLI and the restore prerequisites (`.image`
+measurement, fence activation). Noted, not fixed: the vendored
+Ed25519 scalar multiplication is not constant-time (low) — signing
+happens offline with a custodian key, never on a tenant VM in this
+design, and constant-time pure Python is not achievable; recorded
+here as an accepted limitation for the test-key stage.
+
 ## Remaining (stage 3)
 
 `tenant/install_acceptance.py` (clean-install harness from the guide
