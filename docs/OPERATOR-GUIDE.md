@@ -14,6 +14,16 @@ cannot be followed literally, the guide is wrong, not the reader.
 - The install bundle from the release custodian: `platform.zip`,
   `install.py`, and the bundle's SHA-256 digest, supplied through a
   channel separate from the bundle itself.
+- For the provisioning exercise: QEMU (`qemu-system-x86_64`) and a
+  drill kernel. Extract one from your distribution's kernel package
+  (for example `linux-image-*-generic`) and point the exercise at it:
+
+  ```sh
+  export IPAAS_DRILL_KERNEL=/path/to/vmlinuz
+  ```
+
+  Without it the controller exercise stops with
+  "Set IPAAS_DRILL_KERNEL to the B-03 drill kernel".
 
 ## Install
 
