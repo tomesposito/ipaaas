@@ -32,8 +32,10 @@ Operator CLI mode:
 Applies one verified release to the persisted state, or refuses.
 Synthetic/local only; no network, no live credentials.
 """
+import fcntl
 import hashlib
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -46,6 +48,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "packaging"))
 import ed25519  # noqa: E402
 import release as rel  # noqa: E402
+from install import MARKER, install  # noqa: E402
 
 FAILURES = []
 
@@ -65,7 +68,8 @@ def make_bundle(path, version):
 
 def manifest_for(version, digest, seed, key_id, min_version=0):
     m = {"kind": "release", "version": version, "bundle_digest": digest,
-         "issued_at": "2026-12-06T00:00:00Z", "min_version": min_version}
+         "issued_at": "2026-12-06T00:00:00Z", "min_version": min_version,
+         "security_fix": True}
     return rel.sign_manifest(m, seed.hex(), key_id)
 
 
@@ -74,49 +78,79 @@ def load_state(path):
 
 
 def save_state(path, state):
-    Path(path).write_text(json.dumps(state, indent=2) + "\n")
+    with tempfile.NamedTemporaryFile(mode="w", dir=Path(path).parent, delete=False) as staged:
+        json.dump(state, staged, indent=2)
+        staged.write("\n")
+    os.replace(staged.name, path)
 
 
-def apply_upgrade(state_path, manifest, bundle, trusted, revoked,
-                  crash=False):
-    """Verify, authenticate the bundle, stage fresh, smoke, switch."""
+def apply_upgrade(state_path, manifest, bundle, trusted, revoked, crash=False):
+    with Path(state_path).with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return stage(state_path, manifest, bundle, trusted, revoked, crash)
+
+
+def stage(state_path, manifest, bundle, trusted, revoked, crash):
     state = load_state(state_path)
-    ok, reason = rel.verify_manifest(
-        manifest, trusted, revoked, state["version"])
+    ok, reason = rel.verify_manifest(manifest, trusted, revoked, state["version"])
     if not ok:
         return False, reason
-    actual = hashlib.sha256(Path(bundle).read_bytes()).hexdigest()
-    if actual.lower() != manifest["bundle_digest"].lower():
-        return False, "bundle digest does not match signed manifest"
-    new_root = Path(state["base"]) / f"root-v{manifest['version']}"
-    if new_root.exists():
-        shutil.rmtree(new_root)  # fresh root: no leftovers survive
-    new_root.mkdir(parents=True)
-    with zipfile.ZipFile(bundle) as z:
-        z.extractall(new_root)
+    if manifest["version"] <= state.get("highest_version", state["version"]):
+        return False, "release is stale after rollback"
+    base = Path(state["base"])
+    new_root = base / f"root-v{manifest['version']}"
+    if str(new_root) in [state["current_root"], *state.get("retained_roots", [])]:
+        return False, "release root already in use"
+    with tempfile.TemporaryDirectory(dir=base) as scratch:
+        staged = Path(scratch) / "platform"
+        try:
+            install(bundle, manifest["bundle_digest"], staged)
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            return False, str(exc)
+        smoke = subprocess.run(
+            [sys.executable, "-B", staged / "tenant/smoke.py"], capture_output=True, text=True)
+        if smoke.returncode or smoke.stdout.strip() != "smoke-ok":
+            return False, "smoke check failed"
+        # A terminated apply can leave an unpublished directory at this slot.
+        if new_root.exists():
+            shutil.rmtree(new_root)
+        staged.rename(new_root)
     if crash:
         return False, "interrupted mid-apply (simulated kill)"
-    smoke = subprocess.run(
-        [sys.executable, str(new_root / "tenant" / "smoke.py")],
-        capture_output=True, text=True)
-    if smoke.returncode != 0 or "smoke-ok" not in smoke.stdout:
-        return False, "smoke check failed"
     state["previous_root"] = state["current_root"]
+    state["previous_version"] = state["version"]
+    state.setdefault("retained_roots", []).insert(0, state["current_root"])
     state["current_root"] = str(new_root)
-    state["version"] = manifest["version"]
+    state["version"] = state["highest_version"] = manifest["version"]
     save_state(state_path, state)
     return True, "upgraded"
 
 
 def rollback(state_path):
+    with Path(state_path).with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state(state_path)
+        if not state.get("previous_root") or "previous_version" not in state:
+            return False, "no recorded rollback version"
+        state["current_root"], state["previous_root"] = state["previous_root"], state["current_root"]
+        state["version"], state["previous_version"] = state["previous_version"], state["version"]
+        save_state(state_path, state)
+        return True, "rolled back"
+
+
+def launch(state_path, service, tenant, options):
+    """Select a retained installation that verifies this tenant's registered pins."""
     state = load_state(state_path)
-    if not state.get("previous_root"):
-        return False, "no previous root"
-    state["current_root"], state["previous_root"] = (
-        state["previous_root"], state["current_root"])
-    state["version"] -= 1
-    save_state(state_path, state)
-    return True, "rolled back"
+    roots = [state["current_root"], *state.get("retained_roots", [])]
+    for root in dict.fromkeys(roots):
+        modules = Path(root) / "tenant"
+        probe = subprocess.run([sys.executable, "-B", modules / "smoke.py", tenant],
+                               capture_output=True, text=True)
+        if probe.returncode == 0 and probe.stdout.strip() == "smoke-ok":
+            print(f"Verified tenant pins with {root}", flush=True)
+            os.execv(sys.executable, [sys.executable, "-B", str(modules / "app.py"),
+                                      service, tenant, *options])
+    raise ValueError("no retained platform verifies the registered pins")
 
 
 def main():
@@ -217,6 +251,27 @@ def main():
 
 
 def cli(argv):
+    if len(argv) == 5 and argv[1] == "init":
+        path, root, version = Path(argv[2]), Path(argv[3]).resolve(), int(argv[4])
+        if version < 1 or not (root / MARKER).is_file():
+            raise ValueError("expected a digest-verified installation and positive version")
+        base = path.resolve().parent / "releases"
+        state = dict(base=str(base), version=version, current_root=str(root), previous_root=None)
+        if path.exists():
+            if state != load_state(path):
+                raise ValueError("refusing to overwrite existing release state")
+        else:
+            base.mkdir(exist_ok=True)
+            with path.open("x") as handle:
+                json.dump(state, handle)
+        return 0
+    if len(argv) == 4 and argv[1] == "advisory":
+        advisory, trust = (load_state(path) for path in argv[2:])
+        ok, reason = rel.verify_advisory(advisory, trust["trusted"], set(trust["revoked"]))
+        print(f"Signed security release {advisory['security_release']}" if ok else reason)
+        return 0 if ok else 1
+    if len(argv) >= 5 and argv[1] == "launch" and argv[3] in {"serve", "watchdog"}:
+        launch(argv[2], argv[3], argv[4], argv[5:])
     if len(argv) == 6 and argv[1] == "upgrade":
         state_path, manifest_path, bundle, trust_path = argv[2:6]
         manifest = json.loads(Path(manifest_path).read_text())

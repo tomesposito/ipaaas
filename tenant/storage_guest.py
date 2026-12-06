@@ -102,3 +102,10 @@ def storage_evidence():
             return match[1]
 
     return json.loads(boot(base64.b64decode(boot(),validate=True)))
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("Run with Python assertions enabled")
+    os.umask(0o077)
+    print("RESTORE_RESULT " + json.dumps(storage_evidence()), flush=True)

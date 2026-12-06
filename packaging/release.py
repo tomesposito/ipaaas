@@ -81,6 +81,8 @@ def verify_manifest(manifest, trusted, revoked, installed_version):
         return False, "version must be an integer"
     if not _is_int(manifest.get("min_version", 0)):
         return False, "min_version must be an integer"
+    if "security_fix" in manifest and type(manifest["security_fix"]) is not bool:
+        return False, "security_fix must be boolean"
     digest = manifest["bundle_digest"]
     if not (isinstance(digest, str) and len(digest) == 64
             and all(c in "0123456789abcdef" for c in digest.lower())):
