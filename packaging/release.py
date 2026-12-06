@@ -31,48 +31,75 @@ def canonical(manifest):
 
 def sign_manifest(manifest, seed_hex, key_id):
     seed = bytes.fromhex(seed_hex)
-    pk = ed25519.publickey(seed)
     out = dict(manifest)
     out["key_id"] = key_id
-    out["signature"] = ed25519.signature(canonical(out), seed, pk).hex()
+    out["signature"] = ed25519.signature(canonical(out), seed).hex()
     return out
 
 
-def verify_manifest(manifest, trusted, revoked, installed_version):
-    """trusted: {key_id: public_key_hex}; revoked: set of key_id.
-    Returns (ok, reason)."""
-    key_id = manifest.get("key_id")
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _signer_check(doc, trusted, revoked):
+    """Shared signer validation. Revocation binds to key MATERIAL:
+    if any trusted alias of the signer's public key is revoked, the
+    signer is revoked. Always returns (ok, reason); never raises."""
+    if not isinstance(doc, dict):
+        return False, "document is not an object"
+    key_id = doc.get("key_id")
+    if not isinstance(key_id, str):
+        return False, "key_id missing or not a string"
     if key_id in revoked:
         return False, "signer key revoked"
     if key_id not in trusted:
         return False, "signer key not trusted"
+    signer_pk = trusted[key_id]
+    for alias in revoked:
+        if trusted.get(alias) == signer_pk and alias != key_id:
+            return False, "signer key revoked (alias of revoked key)"
     try:
-        sig = bytes.fromhex(manifest.get("signature", ""))
-        pk = bytes.fromhex(trusted[key_id])
-        ok = ed25519.checkvalid(sig, canonical(manifest), pk)
+        sig = bytes.fromhex(doc.get("signature", ""))
+        pk = bytes.fromhex(signer_pk)
+        ok = ed25519.checkvalid(sig, canonical(doc), pk)
     except Exception as exc:  # malformed signature/key material
         return False, f"signature malformed: {exc}"
     if not ok:
         return False, "signature does not verify"
-    if int(manifest["version"]) <= int(installed_version):
+    return True, "ok"
+
+
+def verify_manifest(manifest, trusted, revoked, installed_version):
+    """trusted: {key_id: public_key_hex}; revoked: set of key_id.
+    Returns (ok, reason); never raises on malformed input."""
+    if not isinstance(manifest, dict) or manifest.get("kind") != "release":
+        return False, "not a release manifest (kind must be 'release')"
+    for field in ("version", "bundle_digest", "issued_at"):
+        if field not in manifest:
+            return False, f"manifest missing required field: {field}"
+    if not _is_int(manifest["version"]):
+        return False, "version must be an integer"
+    if not _is_int(manifest.get("min_version", 0)):
+        return False, "min_version must be an integer"
+    digest = manifest["bundle_digest"]
+    if not (isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest.lower())):
+        return False, "bundle_digest must be a sha256 hex string"
+    ok, reason = _signer_check(manifest, trusted, revoked)
+    if not ok:
+        return False, reason
+    if manifest["version"] <= int(installed_version):
         return False, "release is not newer than installed version (stale)"
-    if int(installed_version) < int(manifest.get("min_version", 0)):
+    if int(installed_version) < manifest.get("min_version", 0):
         return False, "installed version below signed minimum floor"
     return True, "ok"
 
 
 def verify_advisory(advisory, trusted, revoked):
     """A signed advisory flags security releases; checking it never
-    applies anything. Returns (ok, reason)."""
-    key_id = advisory.get("key_id")
-    if key_id in revoked:
-        return False, "signer key revoked"
-    if key_id not in trusted:
-        return False, "signer key not trusted"
-    try:
-        sig = bytes.fromhex(advisory.get("signature", ""))
-        pk = bytes.fromhex(trusted[key_id])
-        ok = ed25519.checkvalid(sig, canonical(advisory), pk)
-    except Exception as exc:
-        return False, f"signature malformed: {exc}"
-    return (ok, "ok" if ok else "signature does not verify")
+    applies anything. Returns (ok, reason); never raises."""
+    if not isinstance(advisory, dict) or advisory.get("kind") != "advisory":
+        return False, "not an advisory (kind must be 'advisory')"
+    if not _is_int(advisory.get("security_release")):
+        return False, "advisory missing integer security_release"
+    return _signer_check(advisory, trusted, revoked)

@@ -98,7 +98,8 @@ def _Hint(m):
     return sum(2 ** i * _bit(h, i) for i in range(2 * _B))
 
 
-def signature(message, seed32, pk):
+def signature(message, seed32):
+    pk = publickey(seed32)
     h = _H(seed32)
     a = 2 ** (_B - 2) + sum(2 ** i * _bit(h, i) for i in range(3, _B - 2))
     r = _Hint(h[_B // 8:_B // 4] + message)
@@ -113,7 +114,11 @@ def _decodeint(s):
 
 def _decodepoint(s):
     y = sum(2 ** i * _bit(s, i) for i in range(_B - 1))
+    if y >= _Q:
+        raise ValueError("non-canonical y encoding")
     x = _xrecover(y)
+    if x == 0 and _bit(s, _B - 1):
+        raise ValueError("sign bit set for x == 0")
     if x & 1 != _bit(s, _B - 1):
         x = _Q - x
     P = [x, y]
@@ -134,6 +139,8 @@ def checkvalid(sig, message, pk):
         raise ValueError("bad public key length")
     R = _decodepoint(sig[:32])
     A = _decodepoint(pk)
+    if A == [0, 1] or _scalarmult(A, _L) != [0, 1]:
+        return False  # identity / small-order / non-subgroup key
     S = _decodeint(sig[32:])
     if S >= _L:
         return False
