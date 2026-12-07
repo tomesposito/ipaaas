@@ -91,7 +91,7 @@ class Guest:
             activate(self.root, authority)
             self.workspace = tenant_server(self.root, authority, 0, vm_identity=self.proof)
             threading.Thread(target=self.workspace.serve_forever, daemon=True).start()
-            self.worker = subprocess.Popen([sys.executable, "-c",
+            self.worker = subprocess.Popen([sys.executable, "-B", "-c",
                 "from pathlib import Path; from watchdog import supervise; import sys; supervise(*map(Path,sys.argv[1:]))",
                 self.root, authority], cwd=Path(__file__).parent, start_new_session=True,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
