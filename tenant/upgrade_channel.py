@@ -298,6 +298,62 @@ def main():
           ok and adv["security_release"] == 2, reason)
     check("advisory check applies nothing", before == after)
 
+    # 7 launch(): fall back to a retained root that verifies the pins.
+    # Current root's runtime legitimately cannot verify v1 pins (its
+    # smoke fails); the retained root's can. launch() must authenticate
+    # each root's tree digest BEFORE probing it, tolerate derived
+    # __pycache__ bytecode written by earlier platform subprocesses,
+    # and still refuse a retained root whose source bytes changed.
+    ltmp = tmp / "launch"
+    tenant_dir = ltmp / "tenant-data"
+    tenant_dir.mkdir(parents=True)
+    (tenant_dir / "runtime.txt").write_text("v1")
+    def launch_root(name, smoke_src):
+        r = ltmp / name
+        (r / "tenant").mkdir(parents=True)
+        (r / "tenant" / "smoke.py").write_text(smoke_src)
+        (r / "tenant" / "pinned_service.py").write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "print(f\"PINNED_SERVICE runtime={Path(sys.argv[1]).parent.name} "
+            "service={sys.argv[3]}\")\n")
+        (r / MARKER).write_text(json.dumps({"digest": "0" * 64}) + "\n")
+        return r
+    v1 = launch_root("root-v1",
+                     "import sys\nfrom pathlib import Path\n"
+                     "ok = len(sys.argv) > 1 and Path(sys.argv[1], 'runtime.txt')"
+                     ".read_text().strip() == 'v1'\n"
+                     "print('smoke-ok' if ok else 'bad')\n"
+                     "raise SystemExit(0 if ok else 1)\n")
+    v2 = launch_root("root-v2", "print('bad')\nraise SystemExit(1)\n")
+    lstate = ltmp / "state.json"
+    save_state(lstate, {"base": str(ltmp), "version": 2,
+                        "current_root": str(v2), "previous_root": str(v1),
+                        "retained_roots": [str(v1)],
+                        "root_digests": {str(v1): tree_digest(v1),
+                                         str(v2): tree_digest(v2)}})
+    def run_launch():
+        return subprocess.run([sys.executable, "-B", Path(__file__).resolve(),
+                               "launch", lstate, "serve", tenant_dir],
+                              capture_output=True, text=True)
+    # Derived bytecode appearing inside the retained root (written by a
+    # platform subprocess launched without -B) must not invalidate it.
+    cache = v1 / "tenant" / "__pycache__"
+    cache.mkdir()
+    (cache / "smoke.cpython-312.pyc").write_bytes(b"derived bytecode")
+    got = run_launch()
+    check("launch falls back to retained root verifying the pins",
+          got.returncode == 0 and "PINNED_SERVICE runtime=root-v1" in got.stdout
+          and "with verified runtime" in got.stdout,
+          (got.stdout + got.stderr).strip()[:200])
+    # A genuinely tampered retained root is still refused, never probed.
+    (v1 / "tenant" / "smoke.py").write_text(
+        (v1 / "tenant" / "smoke.py").read_text() + "# tampered\n")
+    got = run_launch()
+    check("launch refuses a tampered retained root",
+          got.returncode != 0
+          and "no retained platform verifies" in (got.stdout + got.stderr),
+          (got.stdout + got.stderr).strip()[:200])
+
     print(f"UPGRADE_CHANNEL_RESULT: {'FAIL ' + str(FAILURES) if FAILURES else 'all checks passed'}")
     return 1 if FAILURES else 0
 
