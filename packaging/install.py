@@ -36,23 +36,59 @@ def assemble(repo_root, out_path):
     return 0
 
 
+def _tree_matches(root, staged):
+    """True only if root's tree (minus the marker) is exactly the
+    staged verified tree: same relative paths, same bytes, no
+    symlinks, no extra files."""
+    def snapshot(base):
+        out = {}
+        for path in sorted(base.rglob("*")):
+            rel = path.relative_to(base).as_posix()
+            if rel == MARKER:
+                continue
+            if path.is_symlink() or not path.is_file():
+                return None
+            out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return out
+    existing, fresh = snapshot(root), snapshot(staged)
+    return existing is not None and existing == fresh
+
+
 def install(bundle, expected, root):
     root = Path(root).absolute()
     if root.is_symlink():
         raise ValueError("install root is a symlink")
-    with open(bundle, "rb") as handle:
-        actual = hashlib.file_digest(handle, "sha256").hexdigest()
+    # Copy the bundle into a private file while hashing it, then work
+    # only from that copy: an in-place write to the caller's path
+    # between hashing and extraction cannot change what gets installed
+    # under the verified digest.
+    with open(bundle, "rb") as source, \
+            tempfile.NamedTemporaryFile(delete=False) as copy:
+        verified = Path(copy.name)
+        digest = hashlib.sha256()
+        while chunk := source.read(1 << 20):
+            digest.update(chunk)
+            copy.write(chunk)
+    try:
+        actual = digest.hexdigest()
         if actual != expected.lower():
             raise ValueError(f"digest mismatch: expected {expected}, got {actual}")
         marker = root / MARKER
         if marker.is_file() and not marker.is_symlink():
-            if json.loads(marker.read_text())["digest"] == actual:
-                return root
-            raise ValueError("install root already holds a different bundle digest")
+            if json.loads(marker.read_text())["digest"] != actual:
+                raise ValueError("install root already holds a different bundle digest")
+            # A matching marker is not proof of integrity: re-verify
+            # the installed tree against the authenticated bundle.
+            with zipfile.ZipFile(verified) as archive, \
+                    tempfile.TemporaryDirectory() as scratch:
+                archive.extractall(scratch)
+                if not _tree_matches(root, Path(scratch)):
+                    raise ValueError("installed tree does not match the verified bundle")
+            return root
         root.mkdir(parents=True, exist_ok=True)
         if any(root.iterdir()):
             raise ValueError("install root must be empty")
-        with zipfile.ZipFile(handle) as archive:
+        with zipfile.ZipFile(verified) as archive:
             for info in archive.infolist():
                 path = PurePosixPath(info.filename)
                 if (path.is_absolute() or not path.parts or ".." in path.parts
@@ -66,7 +102,9 @@ def install(bundle, expected, root):
                 for child in staged.iterdir():
                     child.rename(root / child.name)
         marker.write_text(json.dumps({"digest": actual}) + "\n")
-    return root
+        return root
+    finally:
+        verified.unlink(missing_ok=True)
 
 
 def main(argv):

@@ -73,6 +73,26 @@ def manifest_for(version, digest, seed, key_id, min_version=0):
     return rel.sign_manifest(m, seed.hex(), key_id)
 
 
+def tree_digest(root):
+    """Digest of an installed tree (minus the install marker), used to
+    authenticate a retained root against the operator-owned state file
+    before any code from that root is executed. Symlinks or unreadable
+    entries make the tree unauthenticated."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel == MARKER:
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"unauthenticated entry in release root: {rel}")
+        digest.update(rel.encode())
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def load_state(path):
     return json.loads(Path(path).read_text())
 
@@ -125,6 +145,7 @@ def stage(state_path, manifest, bundle, trusted, revoked, crash):
     state.setdefault("retained_roots", []).insert(0, state["current_root"])
     state["current_root"] = str(new_root)
     state["version"] = state["highest_version"] = manifest["version"]
+    state.setdefault("root_digests", {})[str(new_root)] = tree_digest(new_root)
     save_state(state_path, state)
     return True, "upgraded"
 
@@ -145,7 +166,17 @@ def launch(state_path, service, tenant, options):
     """Select a retained installation that verifies this tenant's registered pins."""
     state = load_state(state_path)
     roots = [state["current_root"], *state.get("retained_roots", [])]
+    recorded = state.get("root_digests", {})
     for root in dict.fromkeys(roots):
+        # Authenticate the root against the operator-owned state file
+        # BEFORE executing any code from it against tenant data: a
+        # retained root whose tree no longer matches the digest
+        # recorded when it was installed/upgraded is never probed.
+        try:
+            if recorded.get(str(root)) != tree_digest(root):
+                continue
+        except (OSError, ValueError):
+            continue
         modules = Path(root) / "tenant"
         probe = subprocess.run([sys.executable, "-B", modules / "smoke.py", tenant],
                                capture_output=True, text=True)
@@ -196,6 +227,11 @@ def main():
     alias = manifest_for(2, d2, seed, "k1-alias")
     ok, reason = rel.verify_manifest(alias, trusted, {"k1"}, 1)
     check("revocation refusal (alias)", not ok and "revoked" in reason, reason)
+    # Same key material, different hex capitalization, revoked under
+    # the other spelling: revocation compares decoded key bytes.
+    case_trusted = {"k1": pk.hex(), "k1-case": pk.hex().upper()}
+    ok, reason = rel.verify_manifest(good2, case_trusted, {"k1-case"}, 1)
+    check("revocation refusal (case-variant alias)", not ok and "revoked" in reason, reason)
 
     # 3 stale (equal + strictly older) and floor
     stale = manifest_for(1, d1, seed, "k1")
@@ -260,7 +296,8 @@ def cli(argv):
         if version < 1 or not (root / MARKER).is_file():
             raise ValueError("expected a digest-verified installation and positive version")
         base = path.resolve().parent / "releases"
-        state = dict(base=str(base), version=version, current_root=str(root), previous_root=None)
+        state = dict(base=str(base), version=version, current_root=str(root), previous_root=None,
+                     root_digests={str(root): tree_digest(root)})
         if path.exists():
             if state != load_state(path):
                 raise ValueError("refusing to overwrite existing release state")
@@ -271,6 +308,11 @@ def cli(argv):
         return 0
     if len(argv) == 4 and argv[1] == "advisory":
         advisory, trust = (load_state(path) for path in argv[2:])
+        if not isinstance(trust.get("trusted"), dict) \
+                or not isinstance(trust.get("revoked"), list):
+            print("trust document must carry a 'trusted' object and an explicit 'revoked' list",
+                  file=sys.stderr)
+            return 1
         ok, reason = rel.verify_advisory(advisory, trust["trusted"], set(trust["revoked"]))
         print(f"Signed security release {advisory['security_release']}" if ok else reason)
         return 0 if ok else 1
@@ -280,9 +322,14 @@ def cli(argv):
         state_path, manifest_path, bundle, trust_path = argv[2:6]
         manifest = json.loads(Path(manifest_path).read_text())
         trust = json.loads(Path(trust_path).read_text())
+        if not isinstance(trust.get("trusted"), dict) \
+                or not isinstance(trust.get("revoked"), list):
+            print("trust document must carry a 'trusted' object and an explicit 'revoked' list",
+                  file=sys.stderr)
+            return 1
         ok, reason = apply_upgrade(
             state_path, manifest, bundle,
-            trust.get("trusted", {}), set(trust.get("revoked", [])))
+            trust["trusted"], set(trust["revoked"]))
         print(reason)
         return 0 if ok else 1
     print(__doc__, file=sys.stderr)

@@ -54,15 +54,30 @@ def _signer_check(doc, trusted, revoked):
         return False, "signer key revoked"
     if key_id not in trusted:
         return False, "signer key not trusted"
-    signer_pk = trusted[key_id]
+    # Revocation binds to key MATERIAL, compared as decoded bytes:
+    # the same key written with different hex capitalization is the
+    # same key, for trust, signature checks, and revocation alike.
+    try:
+        pk = bytes.fromhex(trusted[key_id])
+    except Exception as exc:
+        return False, f"trusted key malformed: {exc}"
+    if len(pk) != 32:
+        return False, "trusted key malformed: not an Ed25519 public key"
     for alias in revoked:
-        if trusted.get(alias) == signer_pk and alias != key_id:
-            return False, "signer key revoked (alias of revoked key)"
+        if alias == key_id:
+            continue
+        alias_pk = trusted.get(alias)
+        if not isinstance(alias_pk, str):
+            continue
+        try:
+            if bytes.fromhex(alias_pk) == pk:
+                return False, "signer key revoked (alias of revoked key)"
+        except Exception:
+            continue
     try:
         sig = bytes.fromhex(doc.get("signature", ""))
-        pk = bytes.fromhex(signer_pk)
         ok = ed25519.checkvalid(sig, canonical(doc), pk)
-    except Exception as exc:  # malformed signature/key material
+    except Exception as exc:  # malformed signature
         return False, f"signature malformed: {exc}"
     if not ok:
         return False, "signature does not verify"
