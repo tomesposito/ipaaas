@@ -114,7 +114,7 @@ class Machines:
         self.verify(vm)
         custody = self.external/run
         mailbox = self.mail/json.loads((custody/"recipient").read_text())
-        proc = subprocess.Popen([sys.executable, "-E", "-s", vm/"image/claim_guest.py", vm, custody, mailbox],
+        proc = subprocess.Popen([sys.executable, "-B", "-E", "-s", vm/"image/claim_guest.py", vm, custody, mailbox],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         if not proc.stdout.readline().strip().isdigit():
             proc.wait()
