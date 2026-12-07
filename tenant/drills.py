@@ -55,7 +55,7 @@ def ui(root, authority):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    proc = subprocess.Popen([sys.executable, APP, "serve", root, "--authority",
+    proc = subprocess.Popen([sys.executable, "-B", APP, "serve", root, "--authority",
                              authority, "--synthetic-directory", "--offline", "--port", str(port)],
                             stderr=subprocess.DEVNULL)
     owner = secrets.token_urlsafe()
