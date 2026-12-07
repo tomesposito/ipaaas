@@ -133,3 +133,42 @@ The launch brief recorded remote main at `04176ca0`. This checkout has
 no configured Git remote. An anonymous read of the specified GitHub main
 tip returned HTTP 403, so its current revision is unverified. The sweep's
 independent clean install is the decision point for the 90-day clock.
+
+## Postscript — cold-review fixes and the sweep's independent pass (Dec 7, 2026)
+
+A cold Codex review of the stage-3 diff (critical 0, high 4, medium 5,
+low 1) was fixed pre-publish: byte-wise revocation comparison,
+verified-copy install with installed-tree re-verification, explicit
+trust documents, and authenticated retained roots in `launch()` (a
+per-root tree digest recorded in the operator-owned state). The first
+sweep re-run of this harness on the post-fix tree then failed at
+"Verify the resumed run": `launch()` reported that no retained platform
+verified the registered pins. Reproduction showed the digest-skip
+branch, not a probe failure — an internal platform subprocess launched
+without `-B` (for example the app server started by the acceptance
+harness) wrote `tenant/__pycache__/*.pyc` into the installed root, the
+recorded digest no longer matched, and the root was silently skipped.
+
+The fix excludes derived `__pycache__` bytecode from both tree checks
+(`upgrade_channel.tree_digest` and `install._tree_matches` — the `.py`
+sources it derives from are still digested, and a tampered source still
+fails), adds `-B` at the six internal subprocess launch points, and adds
+`launch()` regression coverage to the upgrade harness: fallback to a
+retained root that verifies the pins, tolerance of derived bytecode in
+that root, and refusal of a genuinely tampered retained root. The
+upgrade harness passes 21/21 checks.
+
+The sweep then re-ran the full verification independently from a clean
+clone of the fixed tree (Go 1.23.4 on PATH, persisted drill kernel):
+`tenant/install_acceptance.py` exited 0 with
+`INSTALL_ACCEPTANCE_RESULT all guide steps passed (394.2 s)` — the
+resumed run started from the current root with the verified retained
+runtime and completed the suspended invoice on its original pin — and
+`acceptance.py`, `reference_suite.py`, `connector_conformance.py`,
+`controller_acceptance.py` and `drills.py` (7/7) all exited 0 from the
+same clone. On this pass the install path is declared ready and the
+90-day second-operator clock starts on the publish date; recruiting the
+outside installer is the operator's step. Remaining review mediums
+(pin-aware restore activation, the storage fixture's key channel, two
+harness coverage gaps) are recorded in the sweep state as follow-ups,
+not blockers for the synthetic-data Gate 1 package.
