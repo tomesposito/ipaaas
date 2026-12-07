@@ -84,12 +84,17 @@ def tree_digest(root):
         rel = path.relative_to(root).as_posix()
         if rel == MARKER:
             continue
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink():
             raise ValueError(f"unauthenticated entry in release root: {rel}")
         digest.update(rel.encode())
         digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
+        if path.is_dir():
+            digest.update(b"dir\0")
+        elif path.is_file():
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+        else:
+            raise ValueError(f"unauthenticated entry in release root: {rel}")
     return digest.hexdigest()
 
 

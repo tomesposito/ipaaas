@@ -46,9 +46,14 @@ def _tree_matches(root, staged):
             rel = path.relative_to(base).as_posix()
             if rel == MARKER:
                 continue
-            if path.is_symlink() or not path.is_file():
+            if path.is_symlink():
                 return None
-            out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+            if path.is_dir():
+                out[rel] = "dir"
+            elif path.is_file():
+                out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                return None
         return out
     existing, fresh = snapshot(root), snapshot(staged)
     return existing is not None and existing == fresh
