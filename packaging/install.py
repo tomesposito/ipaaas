@@ -46,6 +46,11 @@ def _tree_matches(root, staged):
             rel = path.relative_to(base).as_posix()
             if rel == MARKER:
                 continue
+            if "__pycache__" in path.relative_to(base).parts:
+                # Same rule as upgrade_channel.tree_digest: derived
+                # bytecode created by running the installed platform is
+                # not part of the authenticated tree; the .py sources are.
+                continue
             if path.is_symlink():
                 return None
             if path.is_dir():
