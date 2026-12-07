@@ -84,6 +84,13 @@ def tree_digest(root):
         rel = path.relative_to(root).as_posix()
         if rel == MARKER:
             continue
+        if "__pycache__" in path.relative_to(root).parts:
+            # Derived bytecode, not source: platform subprocesses can
+            # create it inside an installed root, and its presence must
+            # not invalidate an otherwise byte-identical tree. The .py
+            # sources it derives from are still digested above/below.
+            # packaging/install.py applies the same rule.
+            continue
         if path.is_symlink():
             raise ValueError(f"unauthenticated entry in release root: {rel}")
         digest.update(rel.encode())
