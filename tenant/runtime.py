@@ -68,7 +68,7 @@ def build(root, patch, progress, workload="contacts"):
         (work / "tmp").mkdir()
         env["TMPDIR"] = str(work / "tmp")
         progress("compiling")
-        subprocess.run([sys.executable, HERE / "build_sandbox.py", go, "build", "-trimpath", "-buildvcs=false", "-o", "job.wasm", "."],
+        subprocess.run([sys.executable, "-B", HERE / "build_sandbox.py", go, "build", "-trimpath", "-buildvcs=false", "-o", "job.wasm", "."],
                        cwd=work, env=env, check=True, timeout=180)
         return {"artifact": save(root, (work / "job.wasm").read_bytes()),
                 "source": save(root, src.encode()), "dependencies": save(root, mod),
