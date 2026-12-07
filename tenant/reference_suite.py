@@ -142,7 +142,7 @@ def polling(e, authority, m, pin, *, check_contacts=verify_contacts):
         children = Path(f"/proc/{supervisor.pid}/task/{supervisor.pid}/children").read_text().split()
         return int(children[0]) if children else None
     due(e.root,1)
-    proc = subprocess.Popen([sys.executable,APP,"watchdog",e.root,"--authority",authority,"--synthetic-directory"])
+    proc = subprocess.Popen([sys.executable,"-B",APP,"watchdog",e.root,"--authority",authority,"--synthetic-directory"])
     try:
         until(lambda: len(checkpoints()) == 1)
         assert checkpoints()[0][0] == 2 and sql(e.root,"SELECT watermark FROM jobs") == [(2,)]
