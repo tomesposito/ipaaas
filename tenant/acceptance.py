@@ -68,7 +68,7 @@ def drill(base):
     url = f"http://127.0.0.1:{port}"
 
     def start(cmd, path=root, extra=()):
-        proc = subprocess.Popen([sys.executable, APP, cmd, path, "--authority", authority,
+        proc = subprocess.Popen([sys.executable, "-B", APP, cmd, path, "--authority", authority,
                                  "--synthetic-directory","--port", str(port), *extra], stdout=subprocess.DEVNULL)
         children.append(proc)
         return proc
