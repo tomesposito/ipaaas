@@ -56,4 +56,4 @@ A naming pass on the Lexicon/Placek lines: a short candidate list with reasoning
 ## Parked / out of queue
 
 - Hosted controller, any paid layer — ruled out for v1 (D-07). Not a build item.
-- Marketing surface — none until there is something an outside installer can run.
+- Marketing surface — parked until there was something an outside installer could run; that condition was met Dec 7, 2026. Site design + exact copy v2 approved by Tom Dec 9, 2026; the single static page is built at `docs/index.html` and published. Serving it on GitHub Pages (main, /docs) is a repo-Settings step for Tom — the repo token cannot enable Pages.
