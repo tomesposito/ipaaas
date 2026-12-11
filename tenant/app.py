@@ -11,18 +11,40 @@ from database import connection
 import subprocess
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from identity import authenticated, enroll, redeem
 from broker import HOSTS
 from engine import ASK, Engine, init
 from watchdog import activate, eligible, supervise
 
-STYLE = """body{margin:3rem auto;padding:0 1.5rem;max-width:58rem;background:#f6f6f1;color:#182d26;font:17px/1.5 system-ui}
-nav{display:flex;gap:2rem;border-bottom:2px solid #295649;padding-bottom:1rem}a{color:#12614a}section,details,aside{
-background:white;border:1px solid #cbd6cd;padding:1rem;margin:1rem 0;border-radius:8px}button,input{font:inherit;padding:.5rem}
-button{color:white;background:#205744;border:0;border-radius:4px;margin:.3rem}input[type=text]{width:min(94%,34rem)}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.87rem}summary{cursor:pointer}aside{background:#fff1c3}"""
+# Brand foundation (B-09): tokens and type stacks are the values in
+# docs/brand/tokens/brand.css, inlined so the app renders correctly offline
+# with no webfont fetch; the named stacks fall back to system fonts.
+STYLE = """:root{--errand-cobalt:#344BD4;--errand-midnight:#18223B;--errand-canvas:#EEF0F5;--errand-steel:#A6B3D5;
+--errand-white:#FFFFFF;--errand-muted:#526078;--errand-border:#D5DBE8;--errand-success:#087A55;--errand-warning:#925500;
+--errand-danger:#B42336;--errand-focus:#344BD4;--font-display:Manrope,Inter,system-ui,sans-serif;
+--font-body:Inter,system-ui,sans-serif;--font-mono:"IBM Plex Mono",ui-monospace,monospace}
+body{margin:3rem auto;padding:0 1.5rem;max-width:58rem;background:var(--errand-canvas);color:var(--errand-midnight);
+font:17px/1.5 var(--font-body)}h1,h2,h3{font-family:var(--font-display)}
+header.brand{display:flex;align-items:center;margin-bottom:1rem}header.brand svg{height:2.75rem;width:auto}
+nav{display:flex;gap:2rem;border-bottom:2px solid var(--errand-cobalt);padding-bottom:1rem}
+a{color:var(--errand-cobalt)}section,details,aside{background:var(--errand-white);border:1px solid var(--errand-border);
+padding:1rem;margin:1rem 0;border-radius:8px}aside{border-left:4px solid var(--errand-steel)}
+button,input{font:inherit;padding:.5rem;box-sizing:border-box}
+button{color:var(--errand-white);background:var(--errand-cobalt);border:0;border-radius:4px;margin:.3rem;min-height:40px}
+input{min-height:40px;border:1px solid var(--errand-border);border-radius:4px;background:var(--errand-white);
+color:var(--errand-midnight)}input[type=text],input[type=password]{width:min(94%,34rem)}label{display:block;margin:.5rem 0}
+:focus-visible{outline:2px solid var(--errand-focus);outline-offset:2px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:.87rem}summary{cursor:pointer}"""
+
+# Primary logo lockup, verbatim from docs/brand/logos/errand-primary.svg.
+LOGO = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 406 88" width="406" height="88" role="img" aria-label="Errand"><g transform="translate(4 9)"><path fill="#344BD4" d="M0 8H20L47 35 20 62H0L27 35ZM39 8H59L86 35 59 62H39L66 35Z"/><rect x="81" y="53" width="45" height="12" rx="4" fill="#18223B"/></g><g fill="#18223B" transform="translate(148 68) scale(0.0419921875 -0.0419921875)"><path transform="translate(0 0)" d="M586 -24C842 -24 1046 122 1085 332H816C789 250 710 197 595 197C440 197 350 298 345 454H1096V533C1096 855 887 1080 576 1080C273 1080 58 849 58 527C58 206 266 -24 586 -24ZM347 642C363 774 450 856 582 856C715 856 803 774 818 642Z"/><path transform="translate(1105 0)" d="M104 0H399V572C399 731 488 815 609 815C659 815 714 811 736 810V1061C712 1062 683 1063 649 1063C510 1063 430 1003 391 876H388V1056H104Z"/><path transform="translate(1824 0)" d="M104 0H399V572C399 731 488 815 609 815C659 815 714 811 736 810V1061C712 1062 683 1063 649 1063C510 1063 430 1003 391 876H388V1056H104Z"/><path transform="translate(2543 0)" d="M427 -18C589 -18 680 46 736 149H740V0H1028V716C1028 942 862 1078 573 1078C283 1078 111 940 98 722H375C382 803 454 859 564 859C672 859 737 805 737 727V720C737 652 669 643 476 624C256 604 64 536 64 298C64 87 216 -18 427 -18ZM509 187C410 187 346 231 346 306C346 390 426 429 527 444C622 459 705 473 739 492V386C739 272 651 187 509 187Z"/><path transform="translate(3630 0)" d="M399 587C399 751 484 824 606 824C729 824 800 749 800 607V0H1094V661C1094 928 949 1078 724 1078C572 1078 465 1010 394 890V1056H104V0H399Z"/><path transform="translate(4784 0)" d="M515 -22C654 -22 767 39 828 162H829V0H1119V1490H825V910H824C756 1024 650 1078 513 1078C243 1078 58 853 58 529C58 198 239 -22 515 -22ZM591 218C448 218 355 331 355 529C355 727 448 840 591 840C740 840 839 717 839 529C839 340 740 218 591 218Z"/></g></svg>"""
+
+# App tile, verbatim from docs/brand/icons/app-cobalt.svg, served as the
+# favicon via a data URI so it works offline and from the installed bundle.
+APP_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><rect width="256" height="256" rx="52" fill="#344BD4"/><g transform="translate(34 78) scale(1.5)"><path fill="#FFFFFF" d="M0 8H20L47 35 20 62H0L27 35ZM39 8H59L86 35 59 62H39L66 35Z"/><rect x="81" y="53" width="45" height="12" rx="4" fill="#FFFFFF"/></g></svg>"""
+FAVICON = "data:image/svg+xml," + quote(APP_ICON, safe="")
 
 
 def pre(value):
@@ -56,12 +78,13 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
 
         def display(self, body, status=200):
             page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
-                    '<title>Tenant workspace</title><style>'+STYLE+'</style><nav><a href="/">Chat</a>'
+                    '<title>Errand — Tenant workspace</title><link rel="icon" type="image/svg+xml" href="'
+                    +FAVICON+'"><style>'+STYLE+'</style><header class="brand">'+LOGO+'</header><nav><a href="/">Chat</a>'
                     '<a href="/jobs">Jobs</a><a href="/keys">Keys</a></nav>'+body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(page)
 
