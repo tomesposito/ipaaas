@@ -44,9 +44,19 @@ color:var(--errand-cobalt);font-weight:600}
 @media (max-width:640px){.layout{flex-direction:column}.sidebar{flex:none;width:100%;box-sizing:border-box;position:static}
 .sidebar nav{flex-direction:row;flex-wrap:wrap}.sidebar nav a{flex:1;text-align:center}}
 a{color:var(--errand-cobalt)}section,details,aside{background:var(--errand-white);border:1px solid var(--errand-border);
-padding:1rem;margin:1rem 0;border-radius:8px}aside{border-left:4px solid var(--errand-steel)}
+padding:1.25rem;margin:1rem 0;border-radius:12px}aside{border-left:4px solid var(--errand-steel)}
+.card h3{margin:1rem 0 .4rem}.card ul{margin:.3rem 0;padding-left:1.2rem}
+.status{display:inline-block;padding:.3rem .6rem;border-radius:8px;border:1px solid;font-weight:600;margin:.3rem 0}
+.status-waiting{color:var(--errand-warning);border-color:var(--errand-warning)}
+.status-approved{color:var(--errand-success);border-color:var(--errand-success)}
+.status-denied{color:var(--errand-danger);border-color:var(--errand-danger);background:var(--errand-canvas)}
+.status-failure{color:var(--errand-danger);border-color:var(--errand-danger)}
+.status-unknown{color:var(--errand-warning);border-color:var(--errand-warning);border-style:dashed;background:var(--errand-canvas)}
+.mono{font-family:var(--font-mono);font-size:.87rem;overflow-wrap:anywhere}
 button,input{font:inherit;padding:.5rem;box-sizing:border-box}
 button{color:var(--errand-white);background:var(--errand-cobalt);border:0;border-radius:4px;margin:.3rem;min-height:40px}
+button.secondary{background:var(--errand-white);color:var(--errand-cobalt);border:1px solid var(--errand-cobalt)}
+button.danger{background:var(--errand-white);color:var(--errand-danger);border:1px solid var(--errand-danger)}
 input{min-height:40px;border:1px solid var(--errand-border);border-radius:4px;background:var(--errand-white);
 color:var(--errand-midnight)}input[type=text],input[type=password]{width:min(94%,34rem)}label{display:block;margin:.5rem 0}
 :focus-visible{outline:2px solid var(--errand-focus);outline-offset:2px}
@@ -63,6 +73,30 @@ FAVICON = "data:image/svg+xml," + quote(APP_ICON, safe="")
 
 def pre(value):
     return "<pre>" + escape(json.dumps(value, indent=2, ensure_ascii=False)) + "</pre>"
+
+
+# B-11: status is always a labeled badge — an icon glyph plus text, with the
+# guide's status color as a third signal, never color alone. Denied (owner or
+# broker refused the operation), effect-unknown (the effect may have happened;
+# outcome unconfirmed), and ordinary failure are three distinct renderings.
+STATUS_BADGES = {
+    "waiting": ("waiting", "◷", "Awaiting approval"),
+    "approved": ("approved", "✓", "Approved"),
+    "denied": ("denied", "⊘", "Denied — operation denied"),
+    "rejected": ("denied", "✕", "Rejected"),
+    "failure": ("failure", "✕", "Failed"),
+    "unknown": ("unknown", "?", "Effect unknown — outcome not confirmed"),
+    "expired": ("failure", "✕", "Expired"),
+}
+
+
+def badge(kind):
+    cls, icon, label = STATUS_BADGES[kind]
+    return f'<p class="status status-{cls}"><span aria-hidden="true">{icon}</span> {label}</p>'
+
+
+def counts_line(counts):
+    return ", ".join(f"{escape(str(k))} {escape(str(v))}" for k, v in counts.items())
 
 
 def tenant_server(root, authority, port, offline=False, vm_identity=None):
@@ -172,7 +206,13 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                          any(j["state"]=="build queued" for j in jobs)):
                         body += '<meta http-equiv="refresh" content="2"><p>Building and testing your draft…</p>'
                     if alerts:
-                        body += "<aside>"+escape(" / ".join(alerts))+"</aside>"
+                        rendered = []
+                        for j in jobs:
+                            if not j["incident"]:
+                                continue
+                            kind = "unknown" if j["incident"] == "effect unknown" else "failure"
+                            rendered.append(badge(kind) + f'<p>Job {j["id"]} · {escape(j["incident"])}</p>')
+                        body += "<aside>" + "".join(rendered) + "</aside>"
                     if route == "/keys":
                         body += "<h1>Keys</h1>"
                         if vm_identity:
@@ -203,37 +243,71 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                             body += "<p>Describe the CRM sync to create your first job. I’ll ask for test connections when needed.</p>"
                         body += self.form("ask",f'<input type="text" name="ask" aria-label="Job request" value="{ASK}"><button>Plan job</button>')
                         for c in cards:
-                            body += f'<section><h2>Job {c["job"]} · {escape(c["step"])}</h2>'
+                            body += f'<section class="card" data-step="{escape(c["step"])}" data-state="{escape(c["state"])}"><h2>Job {c["job"]} · {escape(c["step"])}</h2>'
+                            # B-11: labeled status badge on every card state.
+                            if c["state"] == "waiting" and c["expiry"] > time.time():
+                                body += badge("waiting")
+                            elif c["state"] == "approve":
+                                body += badge("approved")
+                            elif c["state"] == "reject":
+                                body += badge("denied" if c["step"] == "effect" else "rejected")
+                            elif c["state"] == "waiting":
+                                body += badge("expired")
+                            else:
+                                body += f'<p>{escape(c["state"])}</p>'
                             if c["step"] in {"patch", "pin"} and c["state"]=="approve":
                                 body += '<p>Version pinned. <a href="/jobs">View schedule and runs</a></p>'
                             data = json.loads(c["checkpoint"])
                             if c["step"] == "plan":
                                 data["connections"] = {n:n in engine.broker.connected() for n in HOSTS}
-                            if c["step"] in {"patch", "pin", "test"}:
+                                body += "<h3>Plan</h3><ul>"
+                                for key in ("reads", "writes", "transform", "trigger", "language", "write approval"):
+                                    if key in data:
+                                        body += f"<li>{escape(key)}: {escape(str(data[key]))}</li>"
+                                body += "</ul>"
+                                if data.get("unclassified"):
+                                    body += badge("failure") + pre(data["unclassified"])
+                                body += ("<h3>Grants</h3><ul>" + "".join(
+                                    f"<li>{escape(str(e))}</li>" for e in data.get("effects", [])) + "</ul>"
+                                    f'<p>Estimated cost ${escape(str(data.get("estimated cost", 0)))}</p>')
+                            elif c["step"] in {"patch", "pin", "test"}:
                                 m = data["manifest"]
-                                body += (f'<p>{escape(m["name"])} · {escape(m["schedule"])} · '
-                                         f'{escape(m["language"])} · Artifact {escape(data["artifact_short"])}</p>'
-                                         f'<p>{escape(", ".join(m["grants"]))} · Estimated cost $0</p>'
-                                         f'<p>{escape(m["completeness"])}</p>'
-                                         +pre(m["test_evidence"]))
+                                body += (f'<h3>Plan</h3><p>{escape(m["name"])} · {escape(m["schedule"])} · '
+                                         f'{escape(m["language"])} · Artifact <span class="mono">{escape(data["artifact_short"])}</span></p>'
+                                         f'<p>{escape(m["completeness"])}</p>')
+                                body += ("<h3>Grants</h3><ul>" + "".join(
+                                    f"<li>{escape(g)}</li>" for g in m["grants"]) + "</ul>"
+                                    "<p>Estimated cost $0</p>")
+                                body += "<h3>Sample input/output</h3>"
+                                for label, evidence in m["test_evidence"].items():
+                                    body += (f"<h4>{escape(label)}</h4><p>Input</p>" + pre(evidence["input"])
+                                             + "<p>Output</p>" + pre(evidence["output"]))
+                                body += "<h3>Reconciled counts</h3>" + "".join(
+                                    f"<p>{escape(label)}: {counts_line(evidence['counts'])}</p>"
+                                    for label, evidence in m["test_evidence"].items())
                                 if c["step"] == "patch":
                                     body += "<h3>Manifest changes</h3>"+pre(data["delta"])
-                                body += "<details><summary>Approved closure and version history</summary>"+pre(data)+"</details>"
+                                body += (f'<h3>Exact manifest</h3><p class="mono">Manifest digest {escape(data["digest"])}</p>'
+                                         + pre(m))
+                                body += "<details><summary>Review code</summary>"+pre(data)+"</details>"
+                            elif c["step"] == "effect":
+                                body += (f'<h3>Plan</h3><p>Operation <span class="mono">{escape(str(data.get("operation", "")))}</span></p>'
+                                         "<h3>Sample input/output</h3>" + pre(data.get("rows", []))
+                                         + "<h3>Reconciled counts</h3><p>" + counts_line(data.get("counts", {})) + "</p>")
                             else:
                                 body += pre(data)
                             if c["state"]=="waiting" and c["expiry"]>time.time():
                                 if c["step"]=="first use" and set(engine.broker.connected())!=set(HOSTS):
                                     body += '<a href="/keys">Connect missing test keys</a>'
                                 else:
+                                    primary = "Approve & pin" if c["step"] in {"test", "patch", "pin"} else "Approve"
                                     body += self.form("resolve",f'<input type="hidden" name="id" value="{c["id"]}">'
-                                        '<button name="action" value="approve">Approve</button>'
-                                        '<button name="action" value="reject">Reject</button>')
+                                        f'<button name="action" value="approve">{primary}</button>'
+                                        '<button class="danger" name="action" value="reject">Reject</button>')
                                 if c["step"] in {"plan", "test"}:
                                     body += self.form("resolve", f'<input type="hidden" name="id" value="{c["id"]}">'
                                         f'<input type="text" aria-label="Revised request" name="revision" value="{ASK}">'
-                                        '<button name="action" value="change">Change plan</button>')
-                            else:
-                                body += escape(c["state"] if c["state"]!="waiting" else "expired")
+                                        '<button class="secondary" name="action" value="change">Change plan</button>')
                             body += "</section>"
                 self.display(body, route=route, health=health)
             except Exception:
