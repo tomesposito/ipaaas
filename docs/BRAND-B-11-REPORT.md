@@ -21,7 +21,11 @@ changed.
   manifest. Plan cards render the same structure for what they carry:
   Plan fields, Grants (the requested effects), and estimated cost.
   Effect (point-of-effect) cards render operation, sample rows, and
-  counts in the same order.
+  counts in the same order. The sample/counts rendering accepts both
+  recorded test-evidence shapes — the author's per-batch map and the
+  reference suite's single batch — which the first clean-clone
+  verification caught (the suite's shape had degraded the page to a
+  503); fixed and re-verified before publish.
 - Actions: the primary button on test / patch / pin cards is labeled
   exactly **Approve & pin**; the full card data (approved closure and
   version history) sits behind a **Review code** disclosure; **Reject**
