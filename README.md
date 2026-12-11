@@ -130,6 +130,10 @@ All v1 design decisions were ruled on Dec 3, 2026 (D-01..D-09, S-01..S-03, in `d
 
 Developed under the working name *ipaaas*; renamed Errand on Dec 5, 2026.
 
+## Brand assets
+
+The [brand package](docs/brand/README.md) contains the brand guides, logos, app icons, social images, design tokens, and original concept reference.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

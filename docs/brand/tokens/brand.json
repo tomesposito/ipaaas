@@ -1,0 +1,40 @@
+{
+  "color": {
+    "cobalt": "#344BD4",
+    "midnight": "#18223B",
+    "canvas": "#EEF0F5",
+    "steel": "#A6B3D5",
+    "white": "#FFFFFF",
+    "muted": "#526078",
+    "border": "#D5DBE8",
+    "success": "#087A55",
+    "warning": "#925500",
+    "danger": "#B42336",
+    "focus": "#344BD4",
+    "dark-surface": "#222E48",
+    "dark-text": "#F4F6FC",
+    "dark-accent": "#A9B6FF"
+  },
+  "font": {
+    "display": "Manrope",
+    "body": "Inter",
+    "mono": "IBM Plex Mono"
+  },
+  "spacing": [
+    4,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48,
+    64,
+    96
+  ],
+  "radius": [
+    4,
+    8,
+    12,
+    16
+  ]
+}
