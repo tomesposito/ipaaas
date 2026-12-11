@@ -53,6 +53,38 @@ A naming pass on the Lexicon/Placek lines: a short candidate list with reasoning
 *Acceptance:* candidate list presented to Tom with collision checks; on his pick, rename executed and published.
 *RULED Dec 5, 2026:* Tom picked **Errand**. Path there, for the record: the first-pass recommendation was Orrery; Tom picked it, a deeper screen found it crowded by live AI products (an AI-model platform, SuperNova Leap's "Orrery Platform," 2389 Research's Orrery), and Tom switched to Errand with the known collision in front of him — Runta's Errand (runta-dev/errand, "persistent AI teammates with their own cloud computers," a live open-source product) is a premise neighbor; Tom confirmed "rename anyway" on Dec 5. Brand adopted in the README and docs Dec 5, 2026. The GitHub repo rename itself needs Tom's web-UI step (the fine-grained PAT has no Administration permission — API rename returns 403): repo Settings → rename tomesposito/ipaaas → tomesposito/errand. Local directory names (~/workspace/ipaaas/, ~/workspace/projects/ipaaas/) stay as-is; they are internal.
 
+## Phase 3 — Full-product brand compliance (directed by Tom, Dec 11, 2026)
+
+The brand package Tom merged in PR #1 (`docs/brand/`, guide v1.0) is the design of record for this phase: its Product design section prescribes the app surfaces, and Tom directed Dec 11, 2026 that the full product follow the branding — the site and README were rebranded Dec 11, the app was not. Each item carries a matching GitHub issue labeled `sweep`. Acceptance for every item includes the full regression set green (acceptance, reference suite, connector conformance, controller acceptance, drills 7/7) and fresh screenshots of every changed screen, before and after.
+
+### B-09 — Brand foundation in the tenant app
+Bring the tenant UI onto the brand tokens: CSS variables from `docs/brand/tokens/brand.css` (cobalt #344BD4, midnight, canvas, steel, muted, border, success/warning/danger), the guide's type stacks (Manrope display, Inter body, IBM Plex Mono for hashes, counts, and code — named stacks with system fallbacks; the app must render correctly offline with no webfont fetch), the primary logo lockup and favicon/app tile on every screen including Claim and Sign in, 40px minimum buttons, and the 2px focus ring with 2px offset.
+*Acceptance:* every tenant screen (Claim, Sign in, Chat, Jobs, Keys) renders on the tokens with no leftover pre-brand palette; status colors always paired with a text label; screenshots filed.
+
+### B-10 — Navigation: quiet sidebar + health indicator
+Replace the top link row with the guide's navigation: a quiet sidebar holding Chat, Jobs, and Keys with an active cobalt tint, plus an instance health indicator fed by the existing status-strip data (agent state, paused incidents, expiring approvals, dispatcher state). The status strip's information survives — it moves, it is not dropped (S-03). Sidebar collapses on narrow screens without losing any destination.
+*Acceptance:* all three destinations reachable in one click at desktop and mobile widths; health indicator reflects a forced dispatcher-offline state in a drill run; screenshots filed.
+
+### B-11 — Chat and approvals to brand spec
+Rebuild the card presentation per the guide: plan, grants, sample input/output, reconciled counts, and the exact manifest shown before pinning, with manifest and hashes in Plex Mono; primary action labeled "Approve & pin," secondary "Review code," reject and change-plan always accessible. Approval, failure, and effect-unknown states use the guide's status colors with labels and icons, never color alone.
+*Acceptance:* the full J1–J6 flow runs end to end on the new cards in the acceptance harness; a denied operation and an effect-unknown state render distinctly; screenshots filed.
+
+### B-12 — Jobs and Keys as tables
+Jobs becomes a dense, readable table: status, version/digest, schedule, last run, and receipts per job, with runs inside the job as today (S-02). Keys shows destination, scope, and rotation/revocation controls per connection; secrets are never rendered, as today.
+*Acceptance:* both screens render the same underlying data as the current lists (verified against the registry in a drill run); rotation and revocation still work end to end; screenshots filed.
+
+### B-13 — Dark mode for the tenant app
+Apply the guide's dark scheme: midnight base #18223B, cards #222E48, borders #43516E, text #F4F6FC, pale cobalt #A9B6FF for links and focus, cobalt buttons with white labels. Follow the system preference; no in-app toggle required for v1.
+*Acceptance:* every tenant screen legible in dark mode with AA contrast on body text; screenshots in both modes filed.
+
+### B-14 — Fleet console branding
+Bring the controller's fleet console (`tenant/fleet_ui.py`) onto the same system: logo lockup, tokens, table presentation for the fleet list, and lifecycle states labeled with the status colors. The D-04 boundary is untouched — the console still shows lifecycle metadata only.
+*Acceptance:* console renders on brand with the same lifecycle data as today, verified in the controller acceptance run; screenshots filed.
+
+### B-15 — Brand compliance audit
+Walk every branded surface (tenant app light + dark, fleet console, site, README) against the guide's release checklist: contrast, small-size legibility, keyboard focus order, reduced motion, logo clear space and minimum sizes, and every marketing claim against current evidence. File each miss as its own issue labeled `sweep` (or fix in place when the fix is a token value).
+*Acceptance:* a written audit report in `docs/` with a pass/fail line per checklist item per surface; no surface ships a known AA failure unfiled.
+
 ## Parked / out of queue
 
 - Hosted controller, any paid layer — ruled out for v1 (D-07). Not a build item.
