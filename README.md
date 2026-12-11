@@ -1,17 +1,64 @@
 # Errand
 
-**Errand** is an open source integration platform as an agentic service: iPaaS, with an agent for the errands. (Developed under the working name *ipaaas*; renamed Errand on Dec 5, 2026.)
+**Your agent builds the integration. Boring code runs it.**
 
-## What it is
+Errand is an open source integration platform as an agentic service — iPaaS, with an agent for the errands. You describe the job you want in chat. The agent on your machine builds it, shows you the plan and a test run with real sample output, and pins the exact version you approved. From then on the job runs on schedule as compiled code, with no model in the loop. The agent wakes only for a new ask, an exception the job cannot handle, and a drift signal.
 
-An open source platform that other people can take and run themselves:
+Each tenant gets its own virtual machine. The controller that provisions it can start it, stop it, and roll out versions — and cannot see into it. Jobs, data, keys, and logs never leave the tenant's machine.
 
-- A **controller** that provisions one sovereign VM per tenant — and then cannot see into it. The controller handles VM lifecycle only (create, start, stop, destroy, version rollout) and sees lifecycle metadata only: running or stopped, agent/image version, a heartbeat, and resource usage.
-- On each tenant VM, a **thinned integration agent** whose whole job is integrations. It compiles a plain-language ask in chat into a real, pinned job — code, dependencies, connector versions, and schedule bound to an approved manifest.
-- **Boring code runs the jobs.** A recurring job runs as a pinned artifact with no model in the loop. The agent wakes only for three things: a new ask, an exception its jobs cannot handle, and a drift signal.
-- The tenant UI is three things, served from the tenant VM itself: **Chat** (the landing screen, with a status strip), **Jobs** (each job with its runs inside it), and **Keys** (connect, rotate, and revoke credentials, which live only in that VM's vault).
+Apache-2.0 · No hosted version · No paid layer in v1 · [Operator guide](docs/OPERATOR-GUIDE.md) · [Install report](https://github.com/tomesposito/ipaaas/issues/new)
 
-Jobs are registered through the VM's local scheduler API. Everything a tenant does — jobs, data, keys, logs, memory — stays on the tenant's VM, except for the disclosed model and memory services described in the solution design.
+> **Status, Dec 2026:** the build queue is complete and the Gate 1 install path is verified — a clean install run from the operator guide alone, ending with the reference suite green on the fresh install. Errand has one operator today, its builder. We are looking for the second: install it, run the suite, and [file an install report](https://github.com/tomesposito/ipaaas/issues/new) with what passed or where you got stuck.
+
+![The test card in Chat: sample input and output, counts reconciled — 4 fetched, 2 accepted, 1 rejected, 1 duplicate, 2 committed — with the plan and first-use approvals below it](docs/images/chat-test.png)
+
+*The whole flow happens in Chat. The test card shows sample input and output with reconciled counts before anything is pinned. No visible sample, no pin.*
+
+## How an errand runs
+
+1. **Ask in chat.** "Sync CRM leads to the warehouse, dedupe on email." Chat is the landing screen. There is no visual builder.
+2. **Review the plan.** The agent writes the job and runs it against test connections first. You see the plan — reads, writes, transform, trigger, language — and the grants it asks for.
+3. **Approve the pin.** You approve a manifest, not a description: code, dependencies, connector versions, schedule, and grants, bound to a digest. Money-adjacent effects ask again at the point of effect, against the exact amount and payee.
+4. **It runs itself.** The pinned job runs as a Go artifact compiled to WASM under a capability host. A fix for drift or an exception is tested, approved, and pinned as a new version — never edited live.
+
+![The plan card: reads, writes, transform, trigger, language, effects, and estimated cost, with Approve, Reject, and Change plan](docs/images/chat-plan.png)
+
+## One machine per tenant
+
+![Architecture: an owner, a lifecycle-only controller, one sovereign tenant VM holding the agent, scheduler, vault, and connector broker, and the source and destination systems](docs/images/architecture.svg)
+
+Errand is not multi-tenanted. The controller manages many machines and is blind to all of them: it sees running or stopped, the platform version, a heartbeat, and resource use. There is nothing in its store to grant or withhold — jobs, credentials, and run logs are not there.
+
+Inside the VM, three screens are the whole tenant UI: **Chat** to build, **Jobs** to manage, **Keys** to connect, rotate, and revoke credentials. Keys live in the VM's vault and nowhere else; the agent works with stand-in references, never the secret. Backups are an encrypted volume under a key the owner holds outside the disk. Lose that key and the backup is unrecoverable — stated plainly, because it is the price of the arrangement.
+
+Updates work the same way. The tenant pulls signed releases and verifies the signature, the signer, and the version before applying anything. A revoked signer is refused. An older release is refused. Nobody pushes code into a sovereign VM.
+
+![Keys: each connection is confirmed by destination before a test key is created; credentials live only in the VM vault](docs/images/keys.png)
+
+![Jobs: the pinned manifest — artifact digest, runtime hashes, grants, schedule, test evidence — and a completed run with counts and cost](docs/images/jobs.png)
+
+## What passed
+
+Errand's claims are the ones its harnesses have passed, on synthetic data and test destinations. The evidence reports sit in [docs](docs/) next to the code that produced them.
+
+| Check | Result |
+| --- | --- |
+| Seven pre-live-credentials drills: handover, denied operation, lost acknowledgement, reboot, restore, model off, workload envelope | 7 of 7 passed |
+| Four reference workloads — scheduled sync, webhook, polling with checkpoints, money-adjacent approval — each on two vendor fixture pairs | 4 of 4, on both pairs |
+| Connector conformance: generic REST/webhook, a SaaS directory, a money-adjacent test-mode connector | 5 cases passed across 3 connectors |
+| Clean install from the operator guide alone, including a signed upgrade applied while an invoice waited for approval | Passed — the invoice resumed and completed on its original pin |
+
+The first connectors were verified against local recording doubles and sandbox fixtures, not live vendor accounts. Vendor interoperability is still untested, and this page will say so until it isn't.
+
+## Run it
+
+From the repository root:
+
+```sh
+python3 tenant/reference_suite.py
+```
+
+Expect eight `PASS` lines and exit 0. To install the platform the way an operator would, follow the [operator guide](docs/OPERATOR-GUIDE.md) — it installs from a digest-verified bundle, provisions and hands over a tenant, applies a signed upgrade, and restores an encrypted backup. The detailed runbooks are below.
 
 ## What it is not
 
@@ -20,9 +67,7 @@ Jobs are registered through the VM's local scheduler API. Everything a tenant do
 - Not a visual integration builder. Building happens in chat; managing happens in the Jobs and Keys lists.
 - Not built for one tenant, one vendor pair, or one job. Specific integrations live in connectors and reference workloads, which are examples and conformance tests, not the product.
 
-## Status
-
-B-02 implements the single-VM tenant skeleton for reference workload #1. The local author handles the synthetic CRM sync and a known schema change. The scheduler executes pinned Go/WASM artifacts independently. Design and scope are in [docs](docs/).
+## Runbooks
 
 ### Run the four reference workloads
 
@@ -67,6 +112,12 @@ Run `python3 tenant/acceptance.py` for the HTTP create flow, offline schedule, d
 
 Run `python3 tenant/drills.py` for the seven B-03 gates. The storage and Unix permissions probes use a disposable guest with FUSE. On a FUSE-less x86-64 host the runner uses QEMU TCG, busybox-static, cpio, gocryptfs, fusermount3 and a distro kernel with built-in FUSE and devtmpfs. Set `IPAAS_DRILL_KERNEL` to its vmlinuz path or install the test kernel at `/usr/local/share/ipaaas/drill-vmlinuz`. The two emulated boots have loopback only and receive no host filesystem mounts. The remaining drills use temporary synthetic directories and test destinations.
 
+### Run the synthetic fleet controller (B-05)
+
+Run `python3 tenant/controller_acceptance.py` from the repository root. The drill provisions two local tenant instances, submits the C1–C5 forms, claims each through its own synthetic mailbox, and checks the operator permissions against the running guests and an offline disk copy. A passing run prints `B05_RESULT` with provisioning and claim times in seconds and the inspected fleet record. The drill uses the B-03 guest prerequisites above, plus Node on the guest image builder's PATH. On a native Linux test host with root and FUSE, set `IPAAS_SCAN_ADDRESS` to an assigned non-loopback IPv4 address. The QEMU fallback provisions its own test address with networking disabled.
+
+On a native FUSE test host as root, `python3 tenant/fleet_ui.py --help` describes the standalone loopback console. Supply a private synthetic operator bearer credential file, the host's scan address, and a private fixture mail directory containing a separate recipient directory for each synthetic owner. The trusted launcher owns these directories and runs the console under UID 65534. Only the fleet store is writable by that UID. The operator opens the printed loopback URL and signs in as `operator` with the fixture credential. Scripted clients can use the same credential in an Authorization bearer header. Each owner receives the local claim URL and expected fingerprint through their own mailbox. The launcher keeps the local guest unlock key and fence outside the snapshotted disk. For a controlled shutdown, interrupt the launcher. The disks and fleet records persist for its next start.
+
 ## Decisions of record
 
 All v1 design decisions were ruled on Dec 3, 2026 (D-01..D-09, S-01..S-03, in `docs/AGENTIC-IPAAS-RULING-SHEET-v1.md`), including:
@@ -77,12 +128,8 @@ All v1 design decisions were ruled on Dec 3, 2026 (D-01..D-09, S-01..S-03, in `d
 - Tenant VMs pull updates; nobody pushes code into a sovereign VM, with a signed security channel (D-05)
 - Backups are a guest-encrypted volume under a tenant-held external key; a lost key means backups are unrecoverable, stated plainly (D-08)
 
+Developed under the working name *ipaaas*; renamed Errand on Dec 5, 2026.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
-
-## B-05 synthetic fleet controller
-
-Run `python3 tenant/controller_acceptance.py` from the repository root. The drill provisions two local tenant instances, submits the C1–C5 forms, claims each through its own synthetic mailbox, and checks the operator permissions against the running guests and an offline disk copy. A passing run prints `B05_RESULT` with provisioning and claim times in seconds and the inspected fleet record. The drill uses the B-03 guest prerequisites above, plus Node on the guest image builder's PATH. On a native Linux test host with root and FUSE, set `IPAAS_SCAN_ADDRESS` to an assigned non-loopback IPv4 address. The QEMU fallback provisions its own test address with networking disabled.
-
-On a native FUSE test host as root, `python3 tenant/fleet_ui.py --help` describes the standalone loopback console. Supply a private synthetic operator bearer credential file, the host's scan address, and a private fixture mail directory containing a separate recipient directory for each synthetic owner. The trusted launcher owns these directories and runs the console under UID 65534. Only the fleet store is writable by that UID. The operator opens the printed loopback URL and signs in as `operator` with the fixture credential. Scripted clients can use the same credential in an Authorization bearer header. Each owner receives the local claim URL and expected fingerprint through their own mailbox. The launcher keeps the local guest unlock key and fence outside the snapshotted disk. For a controlled shutdown, interrupt the launcher. The disks and fleet records persist for its next start.
