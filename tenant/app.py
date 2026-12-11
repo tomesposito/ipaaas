@@ -99,6 +99,17 @@ def counts_line(counts):
     return ", ".join(f"{escape(str(k))} {escape(str(v))}" for k, v in counts.items())
 
 
+def evidence_items(evidence):
+    # Two recorded shapes: the author's per-batch map {label: {input,
+    # output, counts}} and the reference suite's single batch
+    # {source, output, counts}. Normalize to (label, {input, output, counts}).
+    if isinstance(evidence, dict) and "counts" in evidence and "output" in evidence:
+        return [("test", {"input": evidence.get("source", evidence.get("input", [])),
+                          "output": evidence["output"], "counts": evidence["counts"]})]
+    return [(label, entry) for label, entry in evidence.items()
+            if isinstance(entry, dict) and "output" in entry and "counts" in entry]
+
+
 def tenant_server(root, authority, port, offline=False, vm_identity=None):
     engine = Engine(root)
     token = secrets.token_urlsafe(24)
@@ -279,12 +290,12 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                     f"<li>{escape(g)}</li>" for g in m["grants"]) + "</ul>"
                                     "<p>Estimated cost $0</p>")
                                 body += "<h3>Sample input/output</h3>"
-                                for label, evidence in m["test_evidence"].items():
+                                for label, evidence in evidence_items(m["test_evidence"]):
                                     body += (f"<h4>{escape(label)}</h4><p>Input</p>" + pre(evidence["input"])
                                              + "<p>Output</p>" + pre(evidence["output"]))
                                 body += "<h3>Reconciled counts</h3>" + "".join(
                                     f"<p>{escape(label)}: {counts_line(evidence['counts'])}</p>"
-                                    for label, evidence in m["test_evidence"].items())
+                                    for label, evidence in evidence_items(m["test_evidence"]))
                                 if c["step"] == "patch":
                                     body += "<h3>Manifest changes</h3>"+pre(data["delta"])
                                 body += (f'<h3>Exact manifest</h3><p class="mono">Manifest digest {escape(data["digest"])}</p>'
@@ -292,7 +303,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                 body += "<details><summary>Review code</summary>"+pre(data)+"</details>"
                             elif c["step"] == "effect":
                                 body += (f'<h3>Plan</h3><p>Operation <span class="mono">{escape(str(data.get("operation", "")))}</span></p>'
-                                         "<h3>Sample input/output</h3>" + pre(data.get("rows", []))
+                                         "<h3>Sample input/output</h3>" + pre(data)
                                          + "<h3>Reconciled counts</h3><p>" + counts_line(data.get("counts", {})) + "</p>")
                             else:
                                 body += pre(data)
