@@ -25,10 +25,24 @@ STYLE = """:root{--errand-cobalt:#344BD4;--errand-midnight:#18223B;--errand-canv
 --errand-white:#FFFFFF;--errand-muted:#526078;--errand-border:#D5DBE8;--errand-success:#087A55;--errand-warning:#925500;
 --errand-danger:#B42336;--errand-focus:#344BD4;--font-display:Manrope,Inter,system-ui,sans-serif;
 --font-body:Inter,system-ui,sans-serif;--font-mono:"IBM Plex Mono",ui-monospace,monospace}
-body{margin:3rem auto;padding:0 1.5rem;max-width:58rem;background:var(--errand-canvas);color:var(--errand-midnight);
+body{margin:3rem auto;padding:0 1.5rem;max-width:72rem;background:var(--errand-canvas);color:var(--errand-midnight);
 font:17px/1.5 var(--font-body)}h1,h2,h3{font-family:var(--font-display)}
 header.brand{display:flex;align-items:center;margin-bottom:1rem}header.brand svg{height:2.75rem;width:auto}
-nav{display:flex;gap:2rem;border-bottom:2px solid var(--errand-cobalt);padding-bottom:1rem}
+.layout{display:flex;gap:1.5rem;align-items:flex-start}main{flex:1;min-width:0}main>:first-child{margin-top:0}
+.sidebar{flex:0 0 13rem;background:var(--errand-white);border:1px solid var(--errand-border);border-radius:12px;
+padding:1rem;position:sticky;top:1rem}
+.sidebar nav{display:flex;flex-direction:column;gap:.25rem}
+.sidebar nav a{display:block;padding:.55rem .75rem;border-radius:8px;color:var(--errand-midnight);
+text-decoration:none;font-weight:500;min-height:40px;box-sizing:border-box}
+.sidebar nav a:hover{background:var(--errand-canvas)}
+.sidebar nav a.active{background:color-mix(in srgb,var(--errand-cobalt) 14%,var(--errand-white));
+color:var(--errand-cobalt);font-weight:600}
+.health{border-top:1px solid var(--errand-border);margin-top:1rem;padding-top:1rem;font-size:.92rem}
+.health p{margin:.35rem 0}.health .dot{display:inline-block;width:.65rem;height:.65rem;border-radius:50%;margin-right:.45rem}
+.health .dot.ok{background:var(--errand-success)}.health .dot.warn{background:var(--errand-warning)}
+.health .dot.bad{background:var(--errand-danger)}
+@media (max-width:640px){.layout{flex-direction:column}.sidebar{flex:none;width:100%;box-sizing:border-box;position:static}
+.sidebar nav{flex-direction:row;flex-wrap:wrap}.sidebar nav a{flex:1;text-align:center}}
 a{color:var(--errand-cobalt)}section,details,aside{background:var(--errand-white);border:1px solid var(--errand-border);
 padding:1rem;margin:1rem 0;border-radius:8px}aside{border-left:4px solid var(--errand-steel)}
 button,input{font:inherit;padding:.5rem;box-sizing:border-box}
@@ -76,11 +90,35 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
             return (f'<form method="post" action="/{route}"><input type="hidden" name="csrf" '
                     f'value="{login_csrf if route in {"login","claim"} else token}">{content}</form>')
 
-        def display(self, body, status=200):
+        def display(self, body, status=200, route=None, health=None):
+            # B-10: owner screens get the quiet sidebar (Chat/Jobs/Keys, active
+            # destination tinted) plus the instance health indicator, which
+            # carries the old status strip's information (S-03: it moves, it
+            # is not dropped). Claim/Sign in keep the header alone.
+            content = body
+            if route in {"/", "/jobs", "/keys"} and health is not None:
+                links = ""
+                for href, label in (("/", "Chat"), ("/jobs", "Jobs"), ("/keys", "Keys")):
+                    current = ' class="active" aria-current="page"' if href == route else ""
+                    links += f'<a href="{href}"{current}>{label}</a>'
+                if health["state"] == "offline":
+                    summary, dot = "Agent offline", "bad"
+                elif not health["active"]:
+                    summary, dot = "Dispatcher offline", "bad"
+                elif health["incidents"] or health["waits"]:
+                    summary, dot = "Attention needed", "warn"
+                else:
+                    summary, dot = "Healthy", "ok"
+                panel = (f'<div class="health"><p><span class="dot {dot}"></span>'
+                         f'<strong>Health: {escape(summary)}</strong></p>'
+                         f'<p>Agent {escape(health["state"])} · {health["incidents"]} paused incidents · '
+                         f'{health["waits"]} approvals expiring within an hour · '
+                         f'{"dispatcher online" if health["active"] else "dispatch inhibited or stale"}</p></div>')
+                content = (f'<div class="layout"><div class="sidebar"><nav>{links}</nav>{panel}</div>'
+                           f'<main>{body}</main></div>')
             page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
                     '<title>Errand — Tenant workspace</title><link rel="icon" type="image/svg+xml" href="'
-                    +FAVICON+'"><style>'+STYLE+'</style><header class="brand">'+LOGO+'</header><nav><a href="/">Chat</a>'
-                    '<a href="/jobs">Jobs</a><a href="/keys">Keys</a></nav>'+body).encode()
+                    +FAVICON+'"><style>'+STYLE+'</style><header class="brand">'+LOGO+'</header>'+content).encode()
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -128,9 +166,8 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                     except OSError:
                         active = False
                     state = "offline" if offline else db.execute("SELECT agent FROM tenant").fetchone()[0]
-                    body = (f'<aside>Agent {escape(state)} · {len(alerts)} paused incidents · '
-                            f'{waits} approvals expiring within an hour · '
-                            f'{"dispatcher online" if active else "dispatch inhibited or stale"}</aside>')
+                    health = {"state": state, "incidents": len(alerts), "waits": waits, "active": active}
+                    body = ""
                     if route == "/" and (state in {"writing","compiling","test run"} or
                                          any(j["state"]=="build queued" for j in jobs)):
                         body += '<meta http-equiv="refresh" content="2"><p>Building and testing your draft…</p>'
@@ -198,7 +235,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                             else:
                                 body += escape(c["state"] if c["state"]!="waiting" else "expired")
                             body += "</section>"
-                self.display(body)
+                self.display(body, route=route, health=health)
             except Exception:
                 self.display("<aside>Degraded · Registry or artifact unavailable. Dispatch requires validation.</aside>",503)
 
