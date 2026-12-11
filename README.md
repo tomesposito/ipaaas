@@ -1,6 +1,6 @@
-# Errand
+<img src="docs/brand/logos/errand-primary.svg" alt="Errand" width="260">
 
-**Your agent builds the integration. Boring code runs it.**
+**Intelligent setup. Predictable execution.** Your agent builds the integration. Boring code runs it.
 
 Errand is an open source integration platform as an agentic service — iPaaS, with an agent for the errands. You describe the job you want in chat. The agent on your machine builds it, shows you the plan and a test run with real sample output, and pins the exact version you approved. From then on the job runs on schedule as compiled code, with no model in the loop. The agent wakes only for a new ask, an exception the job cannot handle, and a drift signal.
 

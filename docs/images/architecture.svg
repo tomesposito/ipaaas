@@ -1,64 +1,64 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 470" font-family="Georgia, 'Times New Roman', serif">
-  <rect x="0" y="0" width="920" height="470" fill="#FAF7F1"/>
-  <text x="30" y="42" font-size="21" fill="#1D2430" font-weight="bold">One tenant, one machine. The controller stays outside.</text>
+  <rect x="0" y="0" width="920" height="470" fill="#EEF0F5"/>
+  <text x="30" y="42" font-size="21" fill="#18223B" font-weight="bold">One tenant, one machine. The controller stays outside.</text>
 
   <!-- Owner -->
-  <rect x="30" y="90" width="150" height="86" rx="8" fill="#FFFFFF" stroke="#1D2430" stroke-width="1.5"/>
-  <text x="105" y="126" font-size="17" fill="#1D2430" text-anchor="middle" font-weight="bold">Owner</text>
-  <text x="105" y="150" font-size="12.5" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">asks in chat,</text>
-  <text x="105" y="167" font-size="12.5" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">approves the pin</text>
+  <rect x="30" y="90" width="150" height="86" rx="8" fill="#FFFFFF" stroke="#18223B" stroke-width="1.5"/>
+  <text x="105" y="126" font-size="17" fill="#18223B" text-anchor="middle" font-weight="bold">Owner</text>
+  <text x="105" y="150" font-size="12.5" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">asks in chat,</text>
+  <text x="105" y="167" font-size="12.5" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">approves the pin</text>
 
   <!-- Controller -->
-  <rect x="30" y="250" width="150" height="134" rx="8" fill="#FFFFFF" stroke="#943C20" stroke-width="1.5" stroke-dasharray="6 4"/>
-  <text x="105" y="284" font-size="17" fill="#943C20" text-anchor="middle" font-weight="bold">Controller</text>
-  <text x="105" y="308" font-size="12.5" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">create · start · stop</text>
-  <text x="105" y="326" font-size="12.5" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">destroy · rollout</text>
-  <text x="105" y="350" font-size="12.5" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">sees state, version,</text>
-  <text x="105" y="366" font-size="12.5" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">heartbeat, resources only</text>
+  <rect x="30" y="250" width="150" height="134" rx="8" fill="#FFFFFF" stroke="#344BD4" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="105" y="284" font-size="17" fill="#344BD4" text-anchor="middle" font-weight="bold">Controller</text>
+  <text x="105" y="308" font-size="12.5" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">create · start · stop</text>
+  <text x="105" y="326" font-size="12.5" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">destroy · rollout</text>
+  <text x="105" y="350" font-size="12.5" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">sees state, version,</text>
+  <text x="105" y="366" font-size="12.5" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">heartbeat, resources only</text>
 
   <!-- Tenant VM -->
-  <rect x="280" y="70" width="400" height="330" rx="10" fill="#FFFFFF" stroke="#1D2430" stroke-width="2"/>
-  <text x="480" y="102" font-size="18" fill="#1D2430" text-anchor="middle" font-weight="bold">Tenant VM — sovereign</text>
+  <rect x="280" y="70" width="400" height="330" rx="10" fill="#FFFFFF" stroke="#18223B" stroke-width="2"/>
+  <text x="480" y="102" font-size="18" fill="#18223B" text-anchor="middle" font-weight="bold">Tenant VM — sovereign</text>
 
-  <rect x="305" y="122" width="160" height="70" rx="6" fill="#FAF7F1" stroke="#1D2430"/>
-  <text x="385" y="150" font-size="15" fill="#1D2430" text-anchor="middle" font-weight="bold">Agent</text>
-  <text x="385" y="172" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">builds, tests, proposes</text>
+  <rect x="305" y="122" width="160" height="70" rx="6" fill="#EEF0F5" stroke="#18223B"/>
+  <text x="385" y="150" font-size="15" fill="#18223B" text-anchor="middle" font-weight="bold">Agent</text>
+  <text x="385" y="172" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">builds, tests, proposes</text>
 
-  <rect x="495" y="122" width="160" height="70" rx="6" fill="#FAF7F1" stroke="#1D2430"/>
-  <text x="575" y="150" font-size="15" fill="#1D2430" text-anchor="middle" font-weight="bold">Chat · Jobs · Keys</text>
-  <text x="575" y="172" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">the whole tenant UI</text>
+  <rect x="495" y="122" width="160" height="70" rx="6" fill="#EEF0F5" stroke="#18223B"/>
+  <text x="575" y="150" font-size="15" fill="#18223B" text-anchor="middle" font-weight="bold">Chat · Jobs · Keys</text>
+  <text x="575" y="172" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">the whole tenant UI</text>
 
-  <rect x="305" y="212" width="350" height="80" rx="6" fill="#FAF7F1" stroke="#1D2430"/>
-  <text x="480" y="240" font-size="15" fill="#1D2430" text-anchor="middle" font-weight="bold">Scheduler + pinned jobs (Go → WASM)</text>
-  <text x="480" y="262" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">boring code runs the schedule — no model in the loop</text>
-  <text x="480" y="280" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">every run journaled, every effect receipted</text>
+  <rect x="305" y="212" width="350" height="80" rx="6" fill="#EEF0F5" stroke="#18223B"/>
+  <text x="480" y="240" font-size="15" fill="#18223B" text-anchor="middle" font-weight="bold">Scheduler + pinned jobs (Go → WASM)</text>
+  <text x="480" y="262" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">boring code runs the schedule — no model in the loop</text>
+  <text x="480" y="280" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">every run journaled, every effect receipted</text>
 
-  <rect x="305" y="312" width="160" height="64" rx="6" fill="#FAF7F1" stroke="#1D2430"/>
-  <text x="385" y="338" font-size="15" fill="#1D2430" text-anchor="middle" font-weight="bold">Vault</text>
-  <text x="385" y="358" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">keys live here only</text>
+  <rect x="305" y="312" width="160" height="64" rx="6" fill="#EEF0F5" stroke="#18223B"/>
+  <text x="385" y="338" font-size="15" fill="#18223B" text-anchor="middle" font-weight="bold">Vault</text>
+  <text x="385" y="358" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">keys live here only</text>
 
-  <rect x="495" y="312" width="160" height="64" rx="6" fill="#FAF7F1" stroke="#1D2430"/>
-  <text x="575" y="338" font-size="15" fill="#1D2430" text-anchor="middle" font-weight="bold">Connector broker</text>
-  <text x="575" y="358" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">grants enforced at the effect</text>
+  <rect x="495" y="312" width="160" height="64" rx="6" fill="#EEF0F5" stroke="#18223B"/>
+  <text x="575" y="338" font-size="15" fill="#18223B" text-anchor="middle" font-weight="bold">Connector broker</text>
+  <text x="575" y="358" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">grants enforced at the effect</text>
 
   <!-- Systems -->
-  <rect x="760" y="122" width="140" height="70" rx="8" fill="#FFFFFF" stroke="#1D2430" stroke-width="1.5"/>
-  <text x="830" y="150" font-size="15" fill="#1D2430" text-anchor="middle" font-weight="bold">Source</text>
-  <text x="830" y="172" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">reads, within grants</text>
-  <rect x="760" y="240" width="140" height="70" rx="8" fill="#FFFFFF" stroke="#1D2430" stroke-width="1.5"/>
-  <text x="830" y="268" font-size="15" fill="#1D2430" text-anchor="middle" font-weight="bold">Destination</text>
-  <text x="830" y="290" font-size="12" fill="#39424F" text-anchor="middle" font-family="system-ui, sans-serif">writes, receipted</text>
+  <rect x="760" y="122" width="140" height="70" rx="8" fill="#FFFFFF" stroke="#18223B" stroke-width="1.5"/>
+  <text x="830" y="150" font-size="15" fill="#18223B" text-anchor="middle" font-weight="bold">Source</text>
+  <text x="830" y="172" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">reads, within grants</text>
+  <rect x="760" y="240" width="140" height="70" rx="8" fill="#FFFFFF" stroke="#18223B" stroke-width="1.5"/>
+  <text x="830" y="268" font-size="15" fill="#18223B" text-anchor="middle" font-weight="bold">Destination</text>
+  <text x="830" y="290" font-size="12" fill="#526078" text-anchor="middle" font-family="system-ui, sans-serif">writes, receipted</text>
 
   <!-- Arrows -->
-  <line x1="180" y1="133" x2="276" y2="150" stroke="#943C20" stroke-width="2"/>
-  <polygon points="276,150 264,144 264,156" fill="#943C20"/>
-  <line x1="180" y1="300" x2="276" y2="270" stroke="#943C20" stroke-width="1.5" stroke-dasharray="6 4"/>
-  <polygon points="276,270 263,268 267,280" fill="#943C20"/>
-  <text x="228" y="238" font-size="12" fill="#943C20" text-anchor="middle" font-family="system-ui, sans-serif">lifecycle only</text>
-  <line x1="655" y1="330" x2="756" y2="290" stroke="#1D2430" stroke-width="1.5"/>
-  <polygon points="756,290 743,289 747,300" fill="#1D2430"/>
-  <line x1="655" y1="250" x2="756" y2="180" stroke="#1D2430" stroke-width="1.5"/>
-  <polygon points="756,180 743,181 747,192" fill="#1D2430"/>
+  <line x1="180" y1="133" x2="276" y2="150" stroke="#344BD4" stroke-width="2"/>
+  <polygon points="276,150 264,144 264,156" fill="#344BD4"/>
+  <line x1="180" y1="300" x2="276" y2="270" stroke="#344BD4" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <polygon points="276,270 263,268 267,280" fill="#344BD4"/>
+  <text x="228" y="238" font-size="12" fill="#344BD4" text-anchor="middle" font-family="system-ui, sans-serif">lifecycle only</text>
+  <line x1="655" y1="330" x2="756" y2="290" stroke="#18223B" stroke-width="1.5"/>
+  <polygon points="756,290 743,289 747,300" fill="#18223B"/>
+  <line x1="655" y1="250" x2="756" y2="180" stroke="#18223B" stroke-width="1.5"/>
+  <polygon points="756,180 743,181 747,192" fill="#18223B"/>
 
-  <text x="30" y="440" font-size="13" fill="#39424F" font-family="system-ui, sans-serif">Jobs, data, keys and logs never leave the tenant VM. Updates are pulled by the tenant and verified against a signed release.</text>
+  <text x="30" y="440" font-size="13" fill="#526078" font-family="system-ui, sans-serif">Jobs, data, keys and logs never leave the tenant VM. Updates are pulled by the tenant and verified against a signed release.</text>
 </svg>

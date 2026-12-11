@@ -3,97 +3,153 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Errand — Install Errand on your machine</title>
+<title>Errand — Intelligent setup. Predictable execution.</title>
+<meta name="description" content="Errand is an open source integration platform. Your agent builds the integration. Boring code runs it.">
+<meta property="og:title" content="Errand — Intelligent setup. Predictable execution.">
+<meta property="og:description" content="Your agent builds the integration. Boring code runs it. An open source integration platform: one sovereign VM per tenant, pinned jobs, no model in the loop.">
+<meta property="og:image" content="https://tomesposito.github.io/ipaaas/brand/social/open-graph-1200.png">
+<link rel="icon" href="brand/icons/favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Manrope:wght@700;800&display=swap" rel="stylesheet">
 <style>
-  :root { --paper:#FAF7F1; --ink:#1D2430; --rust:#943C20; --rule:#DDD3C2; }
-  * { box-sizing: border-box; }
-  body { background:var(--paper); color:var(--ink); margin:0;
-         font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-         font-size:17px; line-height:1.55; }
-  main, header.site, footer.site { max-width: 68ch; margin: 0 auto; padding: 0 1rem; }
-  header.site { padding-top: 1.2rem; padding-bottom: .8rem; border-bottom: 1px solid var(--rule);
-                display:flex; flex-wrap:wrap; gap:.4rem 1rem; align-items:baseline; }
-  header.site .brand { font-family: Georgia, "Times New Roman", serif; font-weight:bold; font-size:1.25rem; margin-right:auto; }
-  h1, h2 { font-family: Georgia, "Times New Roman", serif; line-height:1.2; }
-  h1 { font-size: 2rem; margin: 1.6rem 0 .8rem; }
-  h2 { font-size: 1.4rem; margin: 2.4rem 0 .6rem; }
-  a { color: var(--rust); text-decoration: underline; }
-  a:focus-visible { outline: 2px solid var(--rust); outline-offset: 2px; }
-  a.install { display:inline-block; background: var(--rust); color: #FFF8F0; text-decoration:none;
-              padding:.55rem 1rem; border-radius:6px; margin:.6rem 0 1.2rem; }
-  a.install:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-  figure { margin: 1rem 0 0; border-top: 2px solid var(--ink); border-bottom: 1px solid var(--rule); padding: .7rem 0 .9rem; }
-  figcaption { font-style: italic; margin-bottom:.6rem; }
-  table { border-collapse: collapse; width: 100%; font-size:.95rem; }
-  th, td { text-align:left; vertical-align:top; padding:.45rem .6rem .45rem 0; border-top: 1px solid var(--rule); }
-  th { font-family: Georgia, "Times New Roman", serif; }
-  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  pre { background:#F1EADD; border:1px solid var(--rule); border-radius:6px; padding:.7rem .9rem; overflow-x:auto; font-size:.92rem; }
-  ol li, ul li { margin:.55rem 0; }
-  footer.site { border-top: 1px solid var(--rule); margin-top: 3rem; padding-top: 1rem; padding-bottom: 2rem; }
-  @media print {
-    a { color: var(--ink); }
-    a::after { content: " (" attr(href) ")"; font-size: .85em; }
-    a.install { background: none; color: var(--ink); border:1px solid var(--ink); }
+  :root{
+    --cobalt:#344BD4; --midnight:#18223B; --canvas:#EEF0F5; --steel:#A6B3D5;
+    --white:#FFFFFF; --muted:#526078; --border:#D5DBE8;
+    --success:#087A55; --warning:#925500; --danger:#B42336;
+    --bg:var(--canvas); --card:var(--white); --ink:var(--midnight); --link:var(--cobalt);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#18223B; --card:#222E48; --ink:#F4F6FC; --muted:#B8C3DA; --border:#43516E; --link:#A9B6FF; --cobalt:#A9B6FF; }
+  }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--ink);
+        font-family:Inter, system-ui, -apple-system, "Segoe UI", sans-serif; font-size:16px; line-height:1.5; }
+  h1,h2{ font-family:Manrope, Inter, system-ui, sans-serif; letter-spacing:-0.03em; color:var(--ink); }
+  h1{ font-size:2.5rem; line-height:1.1; font-weight:800; margin:.4rem 0 .8rem; }
+  h2{ font-size:1.75rem; line-height:1.17; font-weight:700; margin:2.8rem 0 .7rem; }
+  p{ max-width:65ch; }
+  a{ color:var(--link); text-decoration:underline; }
+  a:focus-visible{ outline:2px solid var(--cobalt); outline-offset:2px; border-radius:2px; }
+  code, pre, .mono{ font-family:"IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace; }
+  .wrap{ max-width:1200px; margin:0 auto; padding:0 24px; }
+  .col{ max-width:760px; }
+  header.site{ border-bottom:1px solid var(--border); background:var(--card); }
+  header.site .wrap{ display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1.4rem; padding-top:14px; padding-bottom:14px; }
+  header.site img.logo{ height:30px; width:auto; }
+  header.site nav{ margin-left:auto; font-size:.95rem; font-weight:500; }
+  header.site nav a{ margin-left:1.1rem; }
+  .btn{ display:inline-block; text-decoration:none; font-weight:600; border-radius:8px; padding:.65rem 1.15rem; min-height:40px; }
+  .btn-primary{ background:#344BD4; color:#FFFFFF; }
+  .btn-ghost{ border:1.5px solid var(--cobalt); color:var(--link); background:transparent; }
+  .hero{ padding:3.2rem 0 2.6rem; }
+  .hero .sig{ font-size:1.3rem; font-weight:600; max-width:34ch; }
+  .hero .invite{ color:var(--muted); max-width:58ch; }
+  .hero .ctas{ margin:1.4rem 0 2rem; display:flex; gap:.8rem; flex-wrap:wrap; }
+  figure.test{ margin:0; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px 20px; max-width:760px; }
+  figure.test figcaption{ font-style:italic; color:var(--muted); margin-bottom:.6rem; }
+  figure.test table{ border-collapse:collapse; width:100%; font-size:.95rem; }
+  figure.test th, figure.test td{ text-align:left; vertical-align:top; padding:.5rem .7rem .5rem 0; border-top:1px solid var(--border); }
+  figure.test th{ font-family:Manrope, Inter, sans-serif; }
+  .steps{ display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:16px; margin:1.2rem 0 0; padding:0; list-style:none; }
+  .steps li{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px 18px; }
+  .steps .n{ font-family:"IBM Plex Mono", monospace; color:var(--cobalt); font-weight:500; }
+  .steps h3{ font-family:Manrope, Inter, sans-serif; font-size:1.1rem; margin:.35rem 0 .4rem; letter-spacing:-0.02em; }
+  .steps p{ font-size:.95rem; color:var(--muted); margin:0; }
+  img.arch{ width:100%; max-width:920px; height:auto; border:1px solid var(--border); border-radius:12px; background:#EEF0F5; }
+  pre{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:.8rem 1rem; overflow-x:auto; font-size:.9rem; max-width:760px; }
+  ol.install li, ul.report li{ margin:.55rem 0; max-width:65ch; }
+  footer.site{ background:#18223B; color:#F4F6FC; margin-top:3.5rem; }
+  footer.site .wrap{ padding-top:28px; padding-bottom:32px; display:flex; flex-wrap:wrap; gap:.6rem 1.4rem; align-items:center; }
+  footer.site img.logo{ height:26px; width:auto; }
+  footer.site a{ color:#A9B6FF; }
+  @media (max-width:640px){ h1{ font-size:2rem; line-height:1.15; } .hero{ padding:2.2rem 0 1.8rem; } }
+  @media print{
+    body{ background:#fff; }
+    a{ color:#18223B; }
+    a::after{ content:" (" attr(href) ")"; font-size:.85em; }
+    header.site nav, .hero .ctas{ display:none; }
   }
 </style>
 </head>
 <body>
 <header class="site">
-  <span class="brand">Errand</span>
-  <nav><a href="#what-passed">What passed</a> · <a href="#install-and-run-the-suite">Install</a> · <a href="#file-an-install-report">Report</a></nav>
+  <div class="wrap">
+    <img class="logo" src="brand/logos/errand-primary.svg" alt="Errand">
+    <nav><a href="#what-passed">What passed</a><a href="#install-and-run-the-suite">Install</a><a href="#file-an-install-report">Report</a><a href="https://github.com/tomesposito/ipaaas">GitHub</a></nav>
+  </div>
 </header>
-<main>
-  <h1>Install Errand on your machine</h1>
-  <p>Errand is an open source integration platform. You review a job in chat. Once you approve a version, the scheduler can run that code again without calling a model.</p>
-  <p>Errand has one operator today, its builder. Be the second. Follow the install guide, run the tests and tell us where you got stuck or what passed.</p>
-  <p><a class="install" href="#install-and-run-the-suite">Read the install steps</a></p>
-  <figure>
-    <figcaption>From the local contact-sync test</figcaption>
-    <table>
-      <tr><th>What the source returned</th><th>What the job did</th></tr>
-      <tr><td>Four contacts</td><td>Sent two updates. Dropped one duplicate and one contact with a blank email.</td></tr>
-      <tr><td>Four contacts in a batch that promised five</td><td>Paused. Kept the previous checkpoint and left the destination at two updates.</td></tr>
-    </table>
-  </figure>
+<main class="wrap">
+  <section class="hero">
+    <h1>Intelligent setup. Predictable execution.</h1>
+    <p class="sig">Your agent builds the integration. Boring code runs it.</p>
+    <p class="invite">Errand is an open source integration platform. You review a job in chat. Once you approve a version, the scheduler can run that code again without calling a model. Errand has one operator today, its builder. Be the second. Follow the install guide, run the tests and tell us where you got stuck or what passed.</p>
+    <div class="ctas">
+      <a class="btn btn-primary" href="#install-and-run-the-suite">Install Errand</a>
+      <a class="btn btn-ghost" href="https://github.com/tomesposito/ipaaas">View on GitHub</a>
+    </div>
+    <figure class="test">
+      <figcaption>From the local contact-sync test</figcaption>
+      <table>
+        <tr><th>What the source returned</th><th>What the job did</th></tr>
+        <tr><td>Four contacts</td><td>Sent two updates. Dropped one duplicate and one contact with a blank email.</td></tr>
+        <tr><td>Four contacts in a batch that promised five</td><td>Paused. Kept the previous checkpoint and left the destination at two updates.</td></tr>
+      </table>
+    </figure>
+  </section>
 
-  <h2>What you approve</h2>
-  <p>Try the contact sync in Chat. The local author handles this example and a known change to its source schema. Review the plan, confirm the test connections in Keys and inspect the sample output. Approving the pin fixes the code, connector versions, schedule and permissions for that version. The tenant’s scheduler runs the pinned job.</p>
+  <section class="col">
+    <h2>Ask. Review. Pin. Run.</h2>
+    <ol class="steps" style="max-width:1200px;">
+      <li><span class="n">» 1</span><h3>Ask</h3><p>Describe the job in chat. Chat is the landing screen. There is no visual builder.</p></li>
+      <li><span class="n">» 2</span><h3>Review</h3><p>The local author handles the contact sync and a known change to its source schema. Review the plan, confirm the test connections in Keys and inspect the sample output.</p></li>
+      <li><span class="n">» 3</span><h3>Pin</h3><p>Approving the pin fixes the code, connector versions, schedule and permissions for that version.</p></li>
+      <li><span class="n">» 4</span><h3>Run</h3><p>The tenant’s scheduler runs the pinned job — compiled code, no model in the loop.</p></li>
+    </ol>
+  </section>
 
-  <h2>Where the job runs</h2>
-  <p>Each tenant has its own virtual machine. The controller manages those machines. Its operator sees machine state, version, heartbeat and resource use. Jobs, credentials and run logs stay outside that controller view.</p>
-  <p>The owner applies signed updates on the tenant machine. The backup holds an encrypted volume. Keep the unlock key outside the backed-up disk. If you lose that key, you cannot recover the backup.</p>
+  <section class="col">
+    <h2>Where the job runs</h2>
+    <p>Each tenant has its own virtual machine. The controller manages those machines. Its operator sees machine state, version, heartbeat and resource use. Jobs, credentials and run logs stay outside that controller view.</p>
+    <p>The owner applies signed updates on the tenant machine. The backup holds an encrypted volume. Keep the unlock key outside the backed-up disk. If you lose that key, you cannot recover the backup.</p>
+  </section>
+  <img class="arch" src="images/architecture.svg" alt="Architecture: an owner, a lifecycle-only controller, one sovereign tenant VM holding the agent, scheduler, vault and connector broker, and the source and destination systems">
 
-  <h2 id="what-passed">What passed</h2>
-  <p>The installed reference suite ran four workloads against two sets of local fixtures each. It checked a scheduled contact sync, a signed webhook, a poll that resumed after a worker stopped, and an invoice draft that needed the owner’s approval.</p>
-  <p>In the install rehearsal, an invoice was waiting for approval when the operator applied a signed update. After restart, the owner approved it. The same run finished on its original pin and produced one USD 27.50 draft in the test ledger. <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/INSTALL-B-07-REPORT.md">Read the install report</a></p>
+  <section class="col">
+    <h2 id="what-passed">What passed</h2>
+    <p>The installed reference suite ran four workloads against two sets of local fixtures each. It checked a scheduled contact sync, a signed webhook, a poll that resumed after a worker stopped, and an invoice draft that needed the owner’s approval.</p>
+    <p>In the install rehearsal, an invoice was waiting for approval when the operator applied a signed update. After restart, the owner approved it. The same run finished on its original pin and produced one USD 27.50 draft in the test ledger. <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/INSTALL-B-07-REPORT.md">Read the install report</a></p>
 
-  <h2>What you can test today</h2>
-  <p>Five connector checks passed across three adapters. They used local recording doubles for REST and webhooks, a directory, and invoice items. Nobody tested these connectors against live vendor accounts. Vendor interoperability is still unverified. The suite uses synthetic credentials and needs no model account. <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/CONNECTORS-B-06-REPORT.md">Connector results</a> · <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/CONNECTOR-CONTRACT.md">Tested operations</a></p>
-  <p>You run Errand yourself. There is no hosted version or paid layer in v1.</p>
+    <h2>What you can test today</h2>
+    <p>Five connector checks passed across three adapters. They used local recording doubles for REST and webhooks, a directory, and invoice items. Nobody tested these connectors against live vendor accounts. Vendor interoperability is still unverified. The suite uses synthetic credentials and needs no model account. <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/CONNECTORS-B-06-REPORT.md">Connector results</a> · <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/CONNECTOR-CONTRACT.md">Tested operations</a></p>
+    <p>You run Errand yourself. There is no hosted version or paid layer in v1.</p>
 
-  <h2 id="install-and-run-the-suite">Install and run the suite</h2>
-  <ol>
-    <li><strong>Check the host.</strong> For the full guide, use x86-64 Linux, Python 3.12, Go 1.23 on PATH and Node 24. You need loopback sockets, OpenSSL, libseccomp, Landlock ABI 3 and at least 1 GiB of free temporary space. Check the guide’s QEMU, guest tools and kernel requirements before starting. <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Open the operator guide</a></li>
-    <li><strong>Get the test kit.</strong> For a local rehearsal, the guide’s <code>prepare-kit</code> command builds the delivery directory from a clean checkout. For a handoff, get the trusted installer, trust file, release number and expected SHA-256 from the custodian separately from the candidate ZIP.</li>
-    <li><strong>Install from the kit.</strong> Start in the delivery directory. Follow the guide through installation and provisioning. Keep that shell open. The install step sets <code>PLATFORM</code> to the installed release.</li>
-    <li><strong>Run the installed suite.</strong> In that shell, run the guide’s reference-suite command.</li>
-  </ol>
-  <pre><code>python3 -B "$PLATFORM/tenant/reference_suite.py"</code></pre>
-  <p>Expect eight <code>PASS</code> lines and exit 0. Each line identifies the workload and fixture pair. If a step fails, keep the first error for your report.</p>
+    <h2 id="install-and-run-the-suite">Install and run the suite</h2>
+    <ol class="install">
+      <li><strong>Check the host.</strong> For the full guide, use x86-64 Linux, Python 3.12, Go 1.23 on PATH and Node 24. You need loopback sockets, OpenSSL, libseccomp, Landlock ABI 3 and at least 1 GiB of free temporary space. Check the guide’s QEMU, guest tools and kernel requirements before starting. <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Open the operator guide</a></li>
+      <li><strong>Get the test kit.</strong> For a local rehearsal, the guide’s <code>prepare-kit</code> command builds the delivery directory from a clean checkout. For a handoff, get the trusted installer, trust file, release number and expected SHA-256 from the custodian separately from the candidate ZIP.</li>
+      <li><strong>Install from the kit.</strong> Start in the delivery directory. Follow the guide through installation and provisioning. Keep that shell open. The install step sets <code>PLATFORM</code> to the installed release.</li>
+      <li><strong>Run the installed suite.</strong> In that shell, run the guide’s reference-suite command.</li>
+    </ol>
+    <pre><code>python3 -B "$PLATFORM/tenant/reference_suite.py"</code></pre>
+    <p>Expect eight <code>PASS</code> lines and exit 0. Each line identifies the workload and fixture pair. If a step fails, keep the first error for your report.</p>
 
-  <h2 id="file-an-install-report">File an install report</h2>
-  <p>Open a GitHub issue even if you stopped before the suite ran. Title it “Install report” and include these four lines.</p>
-  <ul>
-    <li><strong>Build</strong> — release number or checkout revision used to prepare the kit.</li>
-    <li><strong>Host</strong> — Linux distribution, architecture and tool versions.</li>
-    <li><strong>Result</strong> — number of PASS lines and exit status, or the first step you could not finish.</li>
-    <li><strong>Guide</strong> — the instruction you followed, the first error if there was one, and anything you had to work out yourself.</li>
-  </ul>
-  <p>Omit credentials, keys and private host details. <a href="https://github.com/tomesposito/ipaaas/issues/new">File an install report</a></p>
+    <h2 id="file-an-install-report">File an install report</h2>
+    <p>Open a GitHub issue even if you stopped before the suite ran. Title it “Install report” and include these four lines.</p>
+    <ul class="report">
+      <li><strong>Build</strong> — release number or checkout revision used to prepare the kit.</li>
+      <li><strong>Host</strong> — Linux distribution, architecture and tool versions.</li>
+      <li><strong>Result</strong> — number of PASS lines and exit status, or the first step you could not finish.</li>
+      <li><strong>Guide</strong> — the instruction you followed, the first error if there was one, and anything you had to work out yourself.</li>
+    </ul>
+    <p>Omit credentials, keys and private host details. <a href="https://github.com/tomesposito/ipaaas/issues/new">File an install report</a></p>
+  </section>
 </main>
 <footer class="site">
-  <p><strong>Errand</strong> · <a href="https://github.com/tomesposito/ipaaas/blob/main/LICENSE">Apache-2.0</a> · <a href="https://github.com/tomesposito/ipaaas">Source code</a></p>
+  <div class="wrap">
+    <img class="logo" src="brand/logos/errand-reverse.svg" alt="Errand">
+    <span>· <a href="https://github.com/tomesposito/ipaaas/blob/main/LICENSE">Apache-2.0</a> · <a href="https://github.com/tomesposito/ipaaas">Source code</a></span>
+  </div>
 </footer>
 </body>
 </html>
