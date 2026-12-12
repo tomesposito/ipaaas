@@ -106,19 +106,6 @@ class Broker:
             raise ValueError("Unknown reference fixture")
         self._enroll(host)
 
-    def rotate(self, name):
-        if name not in HOSTS:
-            raise ValueError("Unknown connection")
-        self._enroll(name, rotate=True)
-
-    def revoke(self, name):
-        if name not in HOSTS:
-            raise ValueError("Unknown connection")
-        with connection(self.vault) as db:
-            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            db.execute("DELETE FROM keys WHERE name=?", (name,))
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (name,))
-
     def rotate_slack(self):
         self._enroll(sandbox.SLACK, rotate=True)
 

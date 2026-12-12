@@ -239,10 +239,10 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                         body += "<aside>" + "".join(rendered) + "</aside>"
                     if route == "/keys":
                         # B-12: Keys as a table — connection, destination,
-                        # scope, status, and the connect / rotate / revoke
-                        # controls per connection. Secret values, prefixes,
-                        # and hashes are never rendered (the vault is not
-                        # read for display; status comes from connected()).
+                        # scope, status, and the connect control per
+                        # connection. Secret values, prefixes, and hashes
+                        # are never rendered (the vault is not read for
+                        # display; status comes from connected()).
                         body += "<h1>Keys</h1>"
                         if vm_identity:
                             body += "<p>Store the recovery key outside this machine. Losing it makes backups unrecoverable.</p>"
@@ -253,11 +253,13 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                             status = ('<span class="status status-approved">✓ Connected</span>' if connected
                                       else '<span class="status status-waiting">◷ Not connected</span>')
                             if connected:
-                                controls = (
-                                    self.form("rotate", f'<input type="hidden" name="name" value="{name}">'
-                                              '<button class="secondary">Rotate key</button>')
-                                    + self.form("revoke", f'<input type="hidden" name="name" value="{name}">'
-                                                '<button class="danger">Revoke</button>'))
+                                # No rotate/revoke control exists for the
+                                # fixture connections today: exposing one
+                                # needs a broker change, and broker.py sits
+                                # inside the pinned execution closure
+                                # (runtime.environment()), so it is a
+                                # follow-up item, not a presentation change.
+                                controls = "—"
                             else:
                                 controls = self.form("connect",
                                     f'<input type="hidden" name="name" value="{name}"><label><input type="checkbox" '
@@ -437,16 +439,6 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                 elif self.path == "/connect":
                     engine.services()
                     engine.broker.connect(data["name"],data["host"])
-                elif self.path == "/rotate":
-                    if set(data) != {"name","csrf"}:
-                        return self.send_error(400)
-                    engine.services()
-                    engine.broker.rotate(data["name"])
-                elif self.path == "/revoke":
-                    if set(data) != {"name","csrf"}:
-                        return self.send_error(400)
-                    engine.services()
-                    engine.broker.revoke(data["name"])
                 elif self.path == "/ask" and not offline:
                     engine.ask(data["ask"])
                 elif self.path == "/resolve":
@@ -454,7 +446,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                 else:
                     return self.send_error(400)
                 self.send_response(303)
-                self.send_header("Location","/keys" if self.path in {"/connect","/rotate","/revoke"} else "/")
+                self.send_header("Location","/keys" if self.path == "/connect" else "/")
                 self.end_headers()
             except (ValueError, KeyError, PermissionError) as exc:
                 self.display("<aside>"+escape(str(exc))+"</aside>",409)
