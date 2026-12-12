@@ -56,7 +56,7 @@ def shell_open(title):
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f"<title>{escape(title)} · Errand fleet</title>"
-            '<link rel="icon" href="' + FAVICON + '"><style>' + STYLE + "</style></head>"
+            '<link rel="icon" href="' + FAVICON + '"><style>' + STYLE.replace("\n", " ") + "</style></head>"
             '<body><header class="brand">' + LOGO + "</header><main>")
 
 
