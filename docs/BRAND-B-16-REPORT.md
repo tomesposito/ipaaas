@@ -49,7 +49,10 @@ stored field are unchanged.
 - Full regression from a clean clone of the published tree (acceptance,
   reference suite 4/4 x 2 vendor pairs, connector conformance,
   controller acceptance, drills 7/7): all exit 0. Logs in the sweep's
-  hidden files (`b16-verify-*.log`).
+  hidden files (`b16-verify-*.log`). First controller/drills attempts
+  failed on /tmp disk exhaustion (512 MB tmpfs at 90%, initramfs staging
+  copies) — an environment fault, not a code failure; after cleaning
+  temp clones both passed on re-run (`b16-verify2-*.log`, drills 7/7).
 - Screenshots in `docs/brand-b16-screenshots/` (before/ from the B-15
   tree, after/ from this tree, same seeded flow): `before-chat.png` (the
   wall of JSON Tom flagged), `after-chat.png` (summary view),
