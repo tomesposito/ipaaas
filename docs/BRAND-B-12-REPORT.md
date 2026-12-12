@@ -63,6 +63,13 @@ test + pin approval, then a watchdog-dispatched scheduled run) in
 `docs/brand-b12-screenshots/`: `before/` and `after/` each hold `jobs.png`,
 `keys.png`, `jobs-mobile.png`, and `keys-mobile.png` (390px).
 
+One fix came out of verification: runs are inserted as `claimed` with NULL
+counts/duration and filled in on completion, and the first runs-table
+rendering threw on those rows — which the drills' workload-envelope gate
+catches because it serves /jobs during concurrent dispatch. In-flight runs
+now render with "—" placeholders for counts and duration; the dedicated
+drill below covers the case explicitly.
+
 ## Acceptance evidence
 
 Recorded in the sweep state (`sweep-state.json`, B-12) after an
