@@ -170,7 +170,7 @@ def effect_summary(data):
     return out
 
 
-def details(value):
+def details_block(value):
     return "<details><summary>Details</summary>" + pre(value) + "</details>"
 
 
@@ -378,7 +378,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                     + manifest_summary(m)
                                     + self.form("manual", f'<input type="hidden" name="job" value="{j["id"]}">'
                                                 '<button>Run job</button>')
-                                    + details(m) + "<h3>Runs</h3>"
+                                    + details_block(m) + "<h3>Runs</h3>"
                                     + ('<div class="tblwrap"><table class="tbl"><thead><tr><th>Occurrence</th>'
                                        '<th>Status</th><th>Counts</th><th>Duration</th><th>Cost</th><th>Receipts</th>'
                                        f'</tr></thead><tbody>{run_rows}</tbody></table></div>'
@@ -421,7 +421,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                         body += f"<li>{escape(key)}: {escape(str(data[key]))}</li>"
                                 body += "</ul>"
                                 if data.get("unclassified"):
-                                    body += badge("failure") + details(data["unclassified"])
+                                    body += badge("failure") + details_block(data["unclassified"])
                                 body += ("<h3>Grants</h3><ul>" + "".join(
                                     f"<li>{escape(str(e))}</li>" for e in data.get("effects", [])) + "</ul>"
                                     f'<p>Estimated cost ${escape(str(data.get("estimated cost", 0)))}</p>')
@@ -467,9 +467,9 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                 hosts = data.get("confirm use of test connections", {})
                                 body += ("<p>This step asks you to confirm the test connections before the job is built: "
                                          + ", ".join(f"{escape(str(n))} ({escape(str(h))})" for n, h in hosts.items())
-                                         + ".</p>" + details(data))
+                                         + ".</p>" + details_block(data))
                             else:
-                                body += details(data)
+                                body += details_block(data)
                             if c["state"]=="waiting" and c["expiry"]>time.time():
                                 if c["step"]=="first use" and set(engine.broker.connected())!=set(HOSTS):
                                     body += '<a href="/keys">Connect missing test keys</a>'
