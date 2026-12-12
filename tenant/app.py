@@ -300,12 +300,18 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                          f'<td>{total_receipts} recorded</td></tr>')
                                 run_rows = ""
                                 for r in runs:
+                                    # Runs are inserted as 'claimed' with NULL
+                                    # counts/duration and filled in on
+                                    # completion — render in-flight runs
+                                    # with placeholders, never fail the page.
                                     run_receipts = receipts.get(r["occurrence"])
+                                    run_counts = counts_line(json.loads(r["counts"])) if r["counts"] else "—"
+                                    run_duration = f'{r["duration"]:.3f} s' if r["duration"] is not None else "—"
                                     run_rows += (
                                         f'<tr><td>{time.ctime(r["occurrence"])} UTC</td>'
                                         f'<td>{escape(r["status"])}</td>'
-                                        f'<td>{counts_line(json.loads(r["counts"]))}</td>'
-                                        f'<td>{r["duration"]:.3f} s</td><td>${escape(str(r["cost"]))}</td>'
+                                        f'<td>{run_counts}</td>'
+                                        f'<td>{run_duration}</td><td>${escape(str(r["cost"]))}</td>'
                                         f'<td class="mono">{escape(run_receipts) if run_receipts else "—"}</td></tr>')
                                 details += (
                                     f'<details><summary>#{j["id"]} {escape(m["name"])} · {escape(j["state"])} · '
