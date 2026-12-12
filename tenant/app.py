@@ -122,6 +122,58 @@ def evidence_items(evidence):
             if isinstance(entry, dict) and "output" in entry and "counts" in entry]
 
 
+# B-16: plain-language summaries, rendered by template from the card's own
+# structured fields — no model prose at render time and no new stored
+# fields, so a summary cannot drift from the artifact it describes. Every
+# grant, schedule, and count named here is copied verbatim from the
+# underlying JSON; the JSON itself stays one tap away behind a Details
+# disclosure (the Review code pattern), byte-identical via pre().
+def schedule_sentence(schedule):
+    if schedule == "webhook":
+        return "It runs when a webhook arrives."
+    if schedule == "daily 07:00 UTC":
+        return "It runs every day at 07:00 UTC."
+    if isinstance(schedule, str) and schedule.startswith("every "):
+        return f"It runs {schedule}."
+    return f"It runs on this schedule: {schedule}."
+
+
+def grants_sentence(grants):
+    if not grants:
+        return "It has no permissions yet."
+    return "It may use these permissions: " + "; ".join(str(g) for g in grants) + "."
+
+
+def manifest_summary(m):
+    out = f'<p>This job is {escape(str(m["name"]))}. {escape(schedule_sentence(m["schedule"]))}</p>'
+    if m.get("input") and m.get("output"):
+        out += f'<p>It moves {escape(str(m["input"]))} to {escape(str(m["output"]))}.</p>'
+    out += f'<p>{escape(grants_sentence(m["grants"]))}</p>'
+    if m.get("completeness"):
+        out += f'<p>Before anything is saved, it checks: {escape(str(m["completeness"]))}</p>'
+    evidence = evidence_items(m.get("test_evidence", {}))
+    if evidence:
+        out += "<p>What the test did:</p><ul>" + "".join(
+            f"<li>{escape(label)}: {counts_line(entry['counts'])}</li>"
+            for label, entry in evidence) + "</ul>"
+    return out
+
+
+def effect_summary(data):
+    out = (f'<p>This step needs your approval before it runs. Operation '
+           f'<span class="mono">{escape(str(data.get("operation", "")))}</span>.</p>')
+    rows = data.get("rows")
+    if isinstance(rows, list):
+        out += f'<p>It will send {len(rows)} row{"s" if len(rows) != 1 else ""}. The full rows are under Details below.</p>'
+    if data.get("counts"):
+        out += f'<p>Counts so far: {counts_line(data["counts"])}</p>'
+    return out
+
+
+def details(value):
+    return "<details><summary>Details</summary>" + pre(value) + "</details>"
+
+
 # B-12: the Keys table's scope column is the broker's own operation string
 # for each fixture connection (broker.request's operations map) — the one
 # effect the connection's key can perform. Display only; grants are still
@@ -323,9 +375,10 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                 details += (
                                     f'<details><summary>#{j["id"]} {escape(m["name"])} · {escape(j["state"])} · '
                                     f'{j["pin"][:12]}</summary><p>{escape(m["schedule"])}{upcoming}</p>'
+                                    + manifest_summary(m)
                                     + self.form("manual", f'<input type="hidden" name="job" value="{j["id"]}">'
                                                 '<button>Run job</button>')
-                                    + pre(m) + "<h3>Runs</h3>"
+                                    + details(m) + "<h3>Runs</h3>"
                                     + ('<div class="tblwrap"><table class="tbl"><thead><tr><th>Occurrence</th>'
                                        '<th>Status</th><th>Counts</th><th>Duration</th><th>Cost</th><th>Receipts</th>'
                                        f'</tr></thead><tbody>{run_rows}</tbody></table></div>'
@@ -357,42 +410,66 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                             data = json.loads(c["checkpoint"])
                             if c["step"] == "plan":
                                 data["connections"] = {n:n in engine.broker.connected() for n in HOSTS}
+                                if data.get("reads") and data.get("writes"):
+                                    body += (f'<p>This job will read {escape(str(data["reads"]))} and write '
+                                             f'{escape(str(data["writes"]))}. How it combines records: '
+                                             f'{escape(str(data.get("transform", "")))}. '
+                                             f'It runs {escape(str(data.get("trigger", "")))}.</p>')
                                 body += "<h3>Plan</h3><ul>"
                                 for key in ("reads", "writes", "transform", "trigger", "language", "write approval"):
                                     if key in data:
                                         body += f"<li>{escape(key)}: {escape(str(data[key]))}</li>"
                                 body += "</ul>"
                                 if data.get("unclassified"):
-                                    body += badge("failure") + pre(data["unclassified"])
+                                    body += badge("failure") + details(data["unclassified"])
                                 body += ("<h3>Grants</h3><ul>" + "".join(
                                     f"<li>{escape(str(e))}</li>" for e in data.get("effects", [])) + "</ul>"
                                     f'<p>Estimated cost ${escape(str(data.get("estimated cost", 0)))}</p>')
                             elif c["step"] in {"patch", "pin", "test"}:
                                 m = data["manifest"]
-                                body += (f'<h3>Plan</h3><p>{escape(m["name"])} · {escape(m["schedule"])} · '
+                                # B-16: plain-language summary is the default
+                                # view; the digest stays visible here because
+                                # approving binds exactly that digest. All of
+                                # the B-11 detail blocks move, unchanged,
+                                # behind the Details disclosure.
+                                body += "<h3>Summary</h3>" + manifest_summary(m)
+                                body += f'<p class="mono">Manifest digest {escape(data["digest"])}</p>'
+                                detail = (f'<h3>Plan</h3><p>{escape(m["name"])} · {escape(m["schedule"])} · '
                                          f'{escape(m["language"])} · Artifact <span class="mono">{escape(data["artifact_short"])}</span></p>'
                                          f'<p>{escape(m["completeness"])}</p>')
-                                body += ("<h3>Grants</h3><ul>" + "".join(
+                                detail += ("<h3>Grants</h3><ul>" + "".join(
                                     f"<li>{escape(g)}</li>" for g in m["grants"]) + "</ul>"
                                     "<p>Estimated cost $0</p>")
-                                body += "<h3>Sample input/output</h3>"
+                                detail += "<h3>Sample input/output</h3>"
                                 for label, evidence in evidence_items(m["test_evidence"]):
-                                    body += (f"<h4>{escape(label)}</h4><p>Input</p>" + pre(evidence["input"])
+                                    detail += (f"<h4>{escape(label)}</h4><p>Input</p>" + pre(evidence["input"])
                                              + "<p>Output</p>" + pre(evidence["output"]))
-                                body += "<h3>Reconciled counts</h3>" + "".join(
+                                detail += "<h3>Reconciled counts</h3>" + "".join(
                                     f"<p>{escape(label)}: {counts_line(evidence['counts'])}</p>"
                                     for label, evidence in evidence_items(m["test_evidence"]))
                                 if c["step"] == "patch":
-                                    body += "<h3>Manifest changes</h3>"+pre(data["delta"])
-                                body += (f'<h3>Exact manifest</h3><p class="mono">Manifest digest {escape(data["digest"])}</p>'
+                                    detail += "<h3>Manifest changes</h3>"+pre(data["delta"])
+                                detail += (f'<h3>Exact manifest</h3><p class="mono">Manifest digest {escape(data["digest"])}</p>'
                                          + pre(m))
+                                body += "<details><summary>Details</summary>" + detail + "</details>"
                                 body += "<details><summary>Review code</summary>"+pre(data)+"</details>"
                             elif c["step"] == "effect":
-                                body += (f'<h3>Plan</h3><p>Operation <span class="mono">{escape(str(data.get("operation", "")))}</span></p>'
+                                # B-16: summary first (no <pre> before the
+                                # Details pre — the suites read the effect
+                                # rows from the first <pre> in the card).
+                                body += "<h3>Summary</h3>" + effect_summary(data)
+                                body += ("<details><summary>Details</summary>"
+                                         f'<h3>Plan</h3><p>Operation <span class="mono">{escape(str(data.get("operation", "")))}</span></p>'
                                          "<h3>Sample input/output</h3>" + pre(data)
-                                         + "<h3>Reconciled counts</h3><p>" + counts_line(data.get("counts", {})) + "</p>")
+                                         + "<h3>Reconciled counts</h3><p>" + counts_line(data.get("counts", {})) + "</p>"
+                                         + "</details>")
+                            elif c["step"] == "first use":
+                                hosts = data.get("confirm use of test connections", {})
+                                body += ("<p>This step asks you to confirm the test connections before the job is built: "
+                                         + ", ".join(f"{escape(str(n))} ({escape(str(h))})" for n, h in hosts.items())
+                                         + ".</p>" + details(data))
                             else:
-                                body += pre(data)
+                                body += details(data)
                             if c["state"]=="waiting" and c["expiry"]>time.time():
                                 if c["step"]=="first use" and set(engine.broker.connected())!=set(HOSTS):
                                     body += '<a href="/keys">Connect missing test keys</a>'
