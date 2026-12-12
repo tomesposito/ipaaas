@@ -54,7 +54,7 @@ padding:1.25rem;margin:1rem 0;border-radius:12px}aside{border-left:4px solid var
 .status-unknown{color:var(--errand-warning);border-color:var(--errand-warning);border-style:dashed;background:var(--errand-canvas)}
 .mono{font-family:var(--font-mono);font-size:.87rem;overflow-wrap:anywhere}
 button,input{font:inherit;padding:.5rem;box-sizing:border-box}
-button{color:var(--errand-white);background:var(--errand-cobalt);border:0;border-radius:4px;margin:.3rem;min-height:40px}
+button{color:#FFFFFF;background:var(--errand-cobalt);border:0;border-radius:4px;margin:.3rem;min-height:40px}
 button.secondary{background:var(--errand-white);color:var(--errand-cobalt);border:1px solid var(--errand-cobalt)}
 button.danger{background:var(--errand-white);color:var(--errand-danger);border:1px solid var(--errand-danger)}
 input{min-height:40px;border:1px solid var(--errand-border);border-radius:4px;background:var(--errand-white);
