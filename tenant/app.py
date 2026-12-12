@@ -60,7 +60,12 @@ button.danger{background:var(--errand-white);color:var(--errand-danger);border:1
 input{min-height:40px;border:1px solid var(--errand-border);border-radius:4px;background:var(--errand-white);
 color:var(--errand-midnight)}input[type=text],input[type=password]{width:min(94%,34rem)}label{display:block;margin:.5rem 0}
 :focus-visible{outline:2px solid var(--errand-focus);outline-offset:2px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:.87rem}summary{cursor:pointer}"""
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:.87rem}summary{cursor:pointer}
+.tblwrap{overflow-x:auto}table.tbl{border-collapse:collapse;width:100%;background:var(--errand-white);
+border:1px solid var(--errand-border);border-radius:12px;margin:1rem 0}
+.tbl th,.tbl td{padding:.5rem .75rem;border-bottom:1px solid var(--errand-border);text-align:left;vertical-align:top}
+.tbl th{font-family:var(--font-display);white-space:nowrap}.tbl td .status{margin:0}
+.tbl form{display:inline-block}"""
 
 # Primary logo lockup, verbatim from docs/brand/logos/errand-primary.svg.
 LOGO = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 406 88" width="406" height="88" role="img" aria-label="Errand"><g transform="translate(4 9)"><path fill="#344BD4" d="M0 8H20L47 35 20 62H0L27 35ZM39 8H59L86 35 59 62H39L66 35Z"/><rect x="81" y="53" width="45" height="12" rx="4" fill="#18223B"/></g><g fill="#18223B" transform="translate(148 68) scale(0.0419921875 -0.0419921875)"><path transform="translate(0 0)" d="M586 -24C842 -24 1046 122 1085 332H816C789 250 710 197 595 197C440 197 350 298 345 454H1096V533C1096 855 887 1080 576 1080C273 1080 58 849 58 527C58 206 266 -24 586 -24ZM347 642C363 774 450 856 582 856C715 856 803 774 818 642Z"/><path transform="translate(1105 0)" d="M104 0H399V572C399 731 488 815 609 815C659 815 714 811 736 810V1061C712 1062 683 1063 649 1063C510 1063 430 1003 391 876H388V1056H104Z"/><path transform="translate(1824 0)" d="M104 0H399V572C399 731 488 815 609 815C659 815 714 811 736 810V1061C712 1062 683 1063 649 1063C510 1063 430 1003 391 876H388V1056H104Z"/><path transform="translate(2543 0)" d="M427 -18C589 -18 680 46 736 149H740V0H1028V716C1028 942 862 1078 573 1078C283 1078 111 940 98 722H375C382 803 454 859 564 859C672 859 737 805 737 727V720C737 652 669 643 476 624C256 604 64 536 64 298C64 87 216 -18 427 -18ZM509 187C410 187 346 231 346 306C346 390 426 429 527 444C622 459 705 473 739 492V386C739 272 651 187 509 187Z"/><path transform="translate(3630 0)" d="M399 587C399 751 484 824 606 824C729 824 800 749 800 607V0H1094V661C1094 928 949 1078 724 1078C572 1078 465 1010 394 890V1056H104V0H399Z"/><path transform="translate(4784 0)" d="M515 -22C654 -22 767 39 828 162H829V0H1119V1490H825V910H824C756 1024 650 1078 513 1078C243 1078 58 853 58 529C58 198 239 -22 515 -22ZM591 218C448 218 355 331 355 529C355 727 448 840 591 840C740 840 839 717 839 529C839 340 740 218 591 218Z"/></g></svg>"""
@@ -108,6 +113,14 @@ def evidence_items(evidence):
                           "output": evidence["output"], "counts": evidence["counts"]})]
     return [(label, entry) for label, entry in evidence.items()
             if isinstance(entry, dict) and "output" in entry and "counts" in entry]
+
+
+# B-12: the Keys table's scope column is the broker's own operation string
+# for each fixture connection (broker.request's operations map) — the one
+# effect the connection's key can perform. Display only; grants are still
+# enforced by the broker per execution.
+KEY_SCOPES = {"crm": f"read {HOSTS['crm']}/leads",
+              "warehouse": f"upsert {HOSTS['warehouse']}/leads"}
 
 
 def tenant_server(root, authority, port, offline=False, vm_identity=None):
@@ -225,29 +238,87 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                             rendered.append(badge(kind) + f'<p>Job {j["id"]} · {escape(j["incident"])}</p>')
                         body += "<aside>" + "".join(rendered) + "</aside>"
                     if route == "/keys":
+                        # B-12: Keys as a table — connection, destination,
+                        # scope, status, and the connect / rotate / revoke
+                        # controls per connection. Secret values, prefixes,
+                        # and hashes are never rendered (the vault is not
+                        # read for display; status comes from connected()).
                         body += "<h1>Keys</h1>"
                         if vm_identity:
                             body += "<p>Store the recovery key outside this machine. Losing it makes backups unrecoverable.</p>"
+                        connected_names = engine.broker.connected()
+                        rows = ""
                         for name, host in HOSTS.items():
-                            connected = name in engine.broker.connected()
-                            body += f"<section><h2>{name}</h2>{host} · "
-                            body += "Connected" if connected else self.form("connect",
-                                f'<input type="hidden" name="name" value="{name}"><label><input type="checkbox" '
-                                f'name="host" value="{host}" required> Confirm {host}</label>'
-                                '<button>Create synthetic test key</button>')
-                            body += "</section>"
+                            connected = name in connected_names
+                            status = ('<span class="status status-approved">✓ Connected</span>' if connected
+                                      else '<span class="status status-waiting">◷ Not connected</span>')
+                            if connected:
+                                controls = (
+                                    self.form("rotate", f'<input type="hidden" name="name" value="{name}">'
+                                              '<button class="secondary">Rotate key</button>')
+                                    + self.form("revoke", f'<input type="hidden" name="name" value="{name}">'
+                                                '<button class="danger">Revoke</button>'))
+                            else:
+                                controls = self.form("connect",
+                                    f'<input type="hidden" name="name" value="{name}"><label><input type="checkbox" '
+                                    f'name="host" value="{host}" required> Confirm {host}</label>'
+                                    '<button>Create synthetic test key</button>')
+                            rows += (f'<tr><td>{escape(name)}</td><td class="mono">{escape(host)}</td>'
+                                     f'<td class="mono">{escape(KEY_SCOPES[name])}</td><td>{status}</td>'
+                                     f'<td>{controls}</td></tr>')
+                        body += ('<div class="tblwrap"><table class="tbl"><thead><tr><th>Connection</th>'
+                                 '<th>Destination</th><th>Scope</th><th>Status</th><th>Controls</th></tr></thead>'
+                                 f'<tbody>{rows}</tbody></table></div>')
                     elif route == "/jobs":
+                        # B-12: Jobs as a dense table (status, version/digest,
+                        # schedule, last run, receipts per job); runs stay
+                        # inside the job (S-02) as a table in its details.
                         body += "<h1>Jobs</h1>"
-                        for j in jobs:
-                            if not j["pin"]:
-                                continue
-                            body += self.form("manual", f'<input type="hidden" name="job" value="{j["id"]}"><button>Run job</button>')
-                            m = engine.manifest(db, j["pin"])
-                            runs = db.execute("SELECT * FROM runs WHERE job=? ORDER BY occurrence DESC",(j["id"],))
-                            upcoming = f' · Next {time.ctime(j["next"])} UTC' if j["next"] is not None else ""
-                            body += (f'<details><summary>#{j["id"]} {escape(m["name"])} · {escape(j["state"])} · '
-                                     f'{j["pin"][:12]}</summary><p>{escape(m["schedule"])}{upcoming}</p>'+pre(m)+"<h3>Runs</h3>"+
-                                     "".join(pre(dict(r)) for r in runs)+"</details>")
+                        pinned = [j for j in jobs if j["pin"]]
+                        if pinned:
+                            rows = ""
+                            details = ""
+                            for j in pinned:
+                                m = engine.manifest(db, j["pin"])
+                                runs = db.execute("SELECT * FROM runs WHERE job=? ORDER BY occurrence DESC",
+                                                  (j["id"],)).fetchall()
+                                receipts = {r["occurrence"]: r["receipts"] for r in db.execute(
+                                    "SELECT * FROM run_receipts WHERE job=?", (j["id"],)).fetchall()}
+                                total_receipts = sum(len(json.loads(v)) for v in receipts.values())
+                                last = runs[0] if runs else None
+                                last_run = (f'{time.ctime(last["occurrence"])} UTC · {escape(last["status"])}'
+                                            if last else "No runs yet")
+                                state = escape(j["state"])
+                                if j["incident"]:
+                                    state += f' · incident: {escape(j["incident"])}'
+                                upcoming = f' · Next {time.ctime(j["next"])} UTC' if j["next"] is not None else ""
+                                rows += (f'<tr><td>#{j["id"]} {escape(m["name"])}</td><td>{state}</td>'
+                                         f'<td class="mono">{escape(j["pin"][:12])}</td>'
+                                         f'<td>{escape(m["schedule"])}</td><td>{last_run}</td>'
+                                         f'<td>{total_receipts} recorded</td></tr>')
+                                run_rows = ""
+                                for r in runs:
+                                    run_receipts = receipts.get(r["occurrence"])
+                                    run_rows += (
+                                        f'<tr><td>{time.ctime(r["occurrence"])} UTC</td>'
+                                        f'<td>{escape(r["status"])}</td>'
+                                        f'<td>{counts_line(json.loads(r["counts"]))}</td>'
+                                        f'<td>{r["duration"]:.3f} s</td><td>${escape(str(r["cost"]))}</td>'
+                                        f'<td class="mono">{escape(run_receipts) if run_receipts else "—"}</td></tr>')
+                                details += (
+                                    f'<details><summary>#{j["id"]} {escape(m["name"])} · {escape(j["state"])} · '
+                                    f'{j["pin"][:12]}</summary><p>{escape(m["schedule"])}{upcoming}</p>'
+                                    + self.form("manual", f'<input type="hidden" name="job" value="{j["id"]}">'
+                                                '<button>Run job</button>')
+                                    + pre(m) + "<h3>Runs</h3>"
+                                    + ('<div class="tblwrap"><table class="tbl"><thead><tr><th>Occurrence</th>'
+                                       '<th>Status</th><th>Counts</th><th>Duration</th><th>Cost</th><th>Receipts</th>'
+                                       f'</tr></thead><tbody>{run_rows}</tbody></table></div>'
+                                       if run_rows else "<p>No runs yet</p>")
+                                    + "</details>")
+                            body += ('<div class="tblwrap"><table class="tbl"><thead><tr><th>Job</th><th>Status</th>'
+                                     '<th>Version / digest</th><th>Schedule</th><th>Last run</th><th>Receipts</th>'
+                                     f'</tr></thead><tbody>{rows}</tbody></table></div>' + details)
                     else:
                         body += "<h1>Chat</h1>"
                         if not jobs:
@@ -366,6 +437,16 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                 elif self.path == "/connect":
                     engine.services()
                     engine.broker.connect(data["name"],data["host"])
+                elif self.path == "/rotate":
+                    if set(data) != {"name","csrf"}:
+                        return self.send_error(400)
+                    engine.services()
+                    engine.broker.rotate(data["name"])
+                elif self.path == "/revoke":
+                    if set(data) != {"name","csrf"}:
+                        return self.send_error(400)
+                    engine.services()
+                    engine.broker.revoke(data["name"])
                 elif self.path == "/ask" and not offline:
                     engine.ask(data["ask"])
                 elif self.path == "/resolve":
@@ -373,7 +454,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                 else:
                     return self.send_error(400)
                 self.send_response(303)
-                self.send_header("Location","/")
+                self.send_header("Location","/keys" if self.path in {"/connect","/rotate","/revoke"} else "/")
                 self.end_headers()
             except (ValueError, KeyError, PermissionError) as exc:
                 self.display("<aside>"+escape(str(exc))+"</aside>",409)
