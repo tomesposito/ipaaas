@@ -300,8 +300,8 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                         # B-12: Keys as a table — connection, destination,
                         # scope, status, and the connect control per
                         # connection. Secret values, prefixes, and hashes
-                        # are never rendered (the vault is not read for
-                        # display; status comes from connected()).
+                        # are never rendered (connected() reads only the
+                        # connection names from the vault, never secrets).
                         body += "<h1>Keys</h1>"
                         if vm_identity:
                             body += "<p>Store the recovery key outside this machine. Losing it makes backups unrecoverable.</p>"
@@ -311,13 +311,17 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                             connected = name in connected_names
                             status = ('<span class="status status-approved">✓ Connected</span>' if connected
                                       else '<span class="status status-waiting">◷ Not connected</span>')
-                            if connected:
+                            if connected and callable(getattr(engine.broker, "rotate", None)):
                                 # Issue #10: rotate/revoke controls for the
                                 # fixture connections. broker.py sits inside
                                 # the pinned execution closure, so this
                                 # arrived as its own build; existing pins
                                 # keep running on the retained old root via
-                                # the B-07 signed upgrade channel.
+                                # the B-07 signed upgrade channel. Under a
+                                # retained runtime (pinned_service) the
+                                # loaded broker predates these methods, so
+                                # the controls render only when the running
+                                # broker actually supports them.
                                 controls = (
                                     self.form("rotate",
                                         f'<input type="hidden" name="name" value="{name}">'
@@ -325,6 +329,8 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                     + self.form("revoke",
                                         f'<input type="hidden" name="name" value="{name}">'
                                         '<button class="danger">Revoke key</button>'))
+                            elif connected:
+                                controls = "—"
                             else:
                                 controls = self.form("connect",
                                     f'<input type="hidden" name="name" value="{name}"><label><input type="checkbox" '
@@ -537,9 +543,13 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                     engine.broker.connect(data["name"],data["host"])
                 elif self.path == "/rotate":
                     engine.services()
+                    if not callable(getattr(engine.broker, "rotate", None)):
+                        raise ValueError("Key rotation is not available on this tenant's current runtime")
                     engine.broker.rotate(data["name"])
                 elif self.path == "/revoke":
                     engine.services()
+                    if not callable(getattr(engine.broker, "revoke", None)):
+                        raise ValueError("Key revocation is not available on this tenant's current runtime")
                     engine.broker.revoke(data["name"])
                 elif self.path == "/ask" and not offline:
                     engine.ask(data["ask"])
