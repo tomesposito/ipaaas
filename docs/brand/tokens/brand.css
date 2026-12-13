@@ -17,4 +17,10 @@
   --font-body: Inter, sans-serif;
   --font-mono: "IBM Plex Mono", monospace;
 }
-[data-theme="dark"] { color-scheme: dark; --errand-canvas: #18223B; --errand-white: #222E48; --errand-midnight: #F4F6FC; --errand-muted: #B8C3DA; --errand-border: #43516E; --errand-focus: #A9B6FF; }
+/* Dark-mode status palette, versioned here to match what the apps ship.
+   The tenant app and fleet console apply dark mode via the
+   prefers-color-scheme media query; this [data-theme="dark"] block is the
+   versioned record of the same palette. The dark status values are
+   load-bearing: the light status tokens fail WCAG AA on the dark card
+   color #222E48 (B-15 brand compliance audit). */
+[data-theme="dark"] { color-scheme: dark; --errand-canvas: #18223B; --errand-white: #222E48; --errand-midnight: #F4F6FC; --errand-muted: #B8C3DA; --errand-border: #43516E; --errand-success: #4ADE80; --errand-warning: #FBBF24; --errand-danger: #F87171; --errand-focus: #A9B6FF; }

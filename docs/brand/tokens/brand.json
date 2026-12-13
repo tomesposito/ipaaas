@@ -13,7 +13,13 @@
     "focus": "#344BD4",
     "dark-surface": "#222E48",
     "dark-text": "#F4F6FC",
-    "dark-accent": "#A9B6FF"
+    "dark-accent": "#A9B6FF",
+    "dark-success": "#4ADE80",
+    "dark-warning": "#FBBF24",
+    "dark-danger": "#F87171"
+  },
+  "notes": {
+    "dark-mode": "The tenant app and fleet console apply dark mode via the prefers-color-scheme media query. The dark-* keys here (mirrored in the [data-theme=dark] block of brand.css) are the versioned record of the palette the apps ship. The dark status values are load-bearing: the light status tokens fail WCAG AA on the dark card color #222E48 (B-15 brand compliance audit)."
   },
   "font": {
     "display": "Manrope",
