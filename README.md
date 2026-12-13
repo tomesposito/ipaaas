@@ -8,7 +8,7 @@ Each tenant gets its own virtual machine. The controller that provisions it can 
 
 Apache-2.0 · No hosted version · No paid layer in v1 · [Operator guide](docs/OPERATOR-GUIDE.md) · [Install report](https://github.com/tomesposito/ipaaas/issues/new)
 
-> **Status, Dec 2026:** the build queue is complete and the Gate 1 install path is verified — a clean install run from the operator guide alone, ending with the reference suite green on the fresh install. Errand has one operator today, its builder. We are looking for the second: install it, run the suite, and [file an install report](https://github.com/tomesposito/ipaaas/issues/new) with what passed or where you got stuck.
+> **Status, Dec 2026:** the build queue (B-00 through B-16) is complete, the B-15 brand compliance audit follow-ups are closed, and the Gate 1 install path is verified — a clean install run from the operator guide alone, ending with the reference suite green on the fresh install. Errand has one operator today, its builder. We are looking for the second: install it, run the suite, and [file an install report](https://github.com/tomesposito/ipaaas/issues/new) with what passed or where you got stuck.
 
 ![The test card in Chat: sample input and output, counts reconciled — 4 fetched, 2 accepted, 1 rejected, 1 duplicate, 2 committed — with the plan and first-use approvals below it](docs/images/chat-test.png)
 
