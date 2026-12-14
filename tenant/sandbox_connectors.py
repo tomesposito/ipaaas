@@ -138,10 +138,12 @@ def slack_send(send, method, path, *args):
 
 def find_slack_marker(send, channel, marker):
     """Stream the channel's history page by page (conversations.history,
-    cursor pagination) and return the message carrying the marker, or None.
-    Pages are examined as they arrive, so a replay resolves on the page
-    that holds its marker however long the history grows; a history past
-    the traversal cap fails closed instead of silently missing a marker."""
+    cursor pagination) looking for the marker. Returns (message, capped):
+    the message carrying the marker, or None when the channel was fully
+    searched; capped says the history reached the traversal limit, in
+    which case absence was not proven. Pages are examined as they arrive,
+    so a replay resolves on the page that holds its marker however long
+    the history grows."""
     cursor, seen, count = "", set(), 0
     while True:
         query = {"channel": channel, "limit": PAGE_SIZE}
@@ -168,18 +170,12 @@ def find_slack_marker(send, channel, marker):
                 raise ValueError("Invalid Slack history page")
             count += 1
             if count > SLACK_HISTORY_LIMIT:
-                raise ValueError("Slack history at traversal capacity")
+                return None, True
             if message["text"].endswith(marker):
-                return message
+                return message, False
         cursor = metadata["next_cursor"]
         if cursor == "":
-            # A history at the traversal cap cannot prove a new key absent
-            # while keeping every existing effect replayable, so a new
-            # write fails closed here instead of committing an effect
-            # whose replay would exceed the cap.
-            if count >= SLACK_HISTORY_LIMIT:
-                raise ValueError("Slack history at traversal capacity")
-            return None
+            return None, count >= SLACK_HISTORY_LIMIT
         if cursor in seen or len(seen) >= 1024:
             raise ValueError("Invalid Slack continuation")
         seen.add(cursor)
@@ -195,12 +191,21 @@ def write_slack(row, send):
     # search every known channel's history for the marker before posting.
     # A replay finds its own message and never re-posts; the key found in
     # any other channel, or with a changed text, is a conflict.
+    capped = False
     for channel in sorted(SLACK_CHANNELS):
-        found = find_slack_marker(send, channel, marker)
+        found, at_cap = find_slack_marker(send, channel, marker)
+        capped = capped or at_cap
         if found is not None:
             if channel != row["channel"] or found["text"] != text:
                 raise ValueError("Conflicting sandbox effect")
             return receipt
+    if capped:
+        # Some channel's history is at the traversal cap, so the key's
+        # absence was not proven everywhere. A new write fails closed
+        # instead of committing an effect whose replay might exceed the
+        # cap — but only after every channel was searched, so an existing
+        # effect in any channel stays replayable.
+        raise ValueError("Slack history at traversal capacity")
     body = json.dumps({"channel": row["channel"], "text": text})
     reply = slack_send(send, "POST", "/api/chat.postMessage", body, "application/json", key)
     if reply.get("ok") is not True:
