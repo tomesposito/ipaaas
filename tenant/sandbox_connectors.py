@@ -35,6 +35,7 @@ GITHUB_REPO = "/repos/errand-fixture/demo"
 GITHUB_STATES = {"open", "closed"}
 ORIGINS = {host for _, host, _, _ in OPERATIONS}
 SLACK_SCOPES = {"users:read", "users:read.email", "chat:write", "channels:history"}
+SLACK_DIRECTORY_SCOPES = {"users:read", "users:read.email"}
 SLACK_POST_SCOPES = {"chat:write"}
 SLACK_HISTORY_SCOPES = {"channels:history"}
 SLACK_CHANNELS = {"C-GENERAL", "C-OTHER", "C-RATE", "C-FLOOD"}
@@ -88,7 +89,7 @@ def read_slack(send):
         query = {"limit": PAGE_SIZE}
         if cursor:
             query["cursor"] = cursor
-        page = send("GET", "/api/users.list?" + urlencode(query))
+        page = slack_send(send, "GET", "/api/users.list?" + urlencode(query))
         if page.get("ok") is not True:
             if page.get("error") in {"invalid_auth", "token_expired", "missing_scope"}:
                 raise PermissionError("Slack fixture authorization refused")
@@ -172,6 +173,12 @@ def find_slack_marker(send, channel, marker):
                 return message
         cursor = metadata["next_cursor"]
         if cursor == "":
+            # A history at the traversal cap cannot prove a new key absent
+            # while keeping every existing effect replayable, so a new
+            # write fails closed here instead of committing an effect
+            # whose replay would exceed the cap.
+            if count >= SLACK_HISTORY_LIMIT:
+                raise ValueError("Slack history at traversal capacity")
             return None
         if cursor in seen or len(seen) >= 1024:
             raise ValueError("Invalid Slack continuation")
@@ -366,12 +373,11 @@ def request(host, method, resource, rows, after, send):
         # business key with different payloads are a conflict, refused
         # before the first row can commit (in preview and dispatch alike);
         # identical duplicates collapse to one write.
-        unique, by_key = [], {}
+        unique = []
         for row in rows:
-            prior = by_key.setdefault(row["key"], row)
-            if prior != row:
+            if any(u["key"] == row["key"] and u != row for u in unique):
                 raise ValueError("Conflicting sandbox effect")
-            if prior is row:
+            if all(u != row for u in unique):
                 unique.append(row)
         receipts = [write_slack(row, send) for row in unique]
         return {"committed": len(receipts), "receipts": receipts}

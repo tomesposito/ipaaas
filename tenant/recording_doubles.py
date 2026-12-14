@@ -7,8 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 from database import connection
 import reference_connectors as reference
 from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SLACK, STRIPE, SLACK_CHANNELS,
-                                SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS, SLACK_POST_SCOPES,
-                                SLACK_SCOPES, valid_contact, wire_key)
+                                SLACK_DIRECTORY_SCOPES, SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS,
+                                SLACK_POST_SCOPES, valid_contact, wire_key)
 
 MARKER = re.compile(r"\n<!-- errand-effect:([0-9a-f]{64}) -->$")
 
@@ -33,7 +33,7 @@ def page(db, host, path, query):
         scopes, expires = db.execute("SELECT scopes,expires FROM slack_access WHERE origin=?", (host,)).fetchone()
         if expires <= time.time():
             return {"ok": False, "error": "token_expired"}, 200
-        if not SLACK_SCOPES <= set(scopes.split()):
+        if not SLACK_DIRECTORY_SCOPES <= set(scopes.split()):
             return {"ok": False, "error": "missing_scope"}, 200
         if query.get("limit") != [str(reference.PAGE_SIZE)]:
             return {}, 400
