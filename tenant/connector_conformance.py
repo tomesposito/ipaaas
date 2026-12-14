@@ -18,7 +18,7 @@ from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
-from sandbox_connectors import GITHUB, REST, SLACK, STRIPE
+from sandbox_connectors import GITHUB, REST, SLACK, STRIPE, Throttled
 from watchdog import activate
 
 
@@ -383,6 +383,124 @@ def github_connector(e):
     return "5 issues over 3 pages reconciled, preview wrote zero, repeated create/comment one durable effect each, changed payload refused, rotation/revocation and drift rejection verified"
 
 
+def slack_connector(e):
+    grants = ["read slack.test/contacts", "post slack.test/messages"]
+    members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
+    e.broker.connect_reference("crm", SLACK)
+    e.broker.connect_reference("warehouse", SLACK)
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(SLACK, "contacts", i, json.dumps(seed_source(SLACK, row)))
+                        for i, row in enumerate(members, 1)])
+
+    def call(lane, grant_set, ref, method, rows=None, resource="contacts"):
+        with e.broker.session(lane, 1, "c02", grant_set) as (identity, refs):
+            return e.broker.request(identity, refs[ref], SLACK, method, rows, resource=resource)
+
+    batch = call("dispatch", grants, "crm", "GET")
+    assert batch["expected"] == 5 and [r["id"] for r in batch["rows"]] == ["1", "2", "3", "4", "5"]
+    assert destination(e, "SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0 AND path LIKE '/api/users.list%' ORDER BY rowid",
+                       (SLACK,)) == [("/api/users.list?limit=2",), ("/api/users.list?limit=2&cursor=page%3A2",),
+                                     ("/api/users.list?limit=2&cursor=page%3A4",)]
+    msg = {"key": "standup-1", "channel": "C-GENERAL", "text": "Standup notes are in"}
+    with refused():
+        call("dispatch", grants, "crm", "POST", [msg], resource="messages")
+    with refused():
+        call("dispatch", grants, "warehouse", "GET")
+    with refused():
+        call("dispatch", ["read slack.test/contacts"], "warehouse", "POST", [msg], resource="messages")
+    with refused():
+        call("dispatch", ["post slack.test/messages"], "crm", "GET")
+
+    assert call("build", grants, "warehouse", "POST", [msg], resource="messages")["committed"] == 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (SLACK,)) == [(0,)]
+    first = call("dispatch", grants, "warehouse", "POST", [msg], resource="messages")
+    assert call("dispatch", grants, "warehouse", "POST", [msg], resource="messages") == first
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(1,)]
+    # The adapter's history search owns the dedupe: the replay never reaches
+    # the double as a second POST.
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path='/api/chat.postMessage'""", (SLACK,)) == [(1,)]
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(msg, text="Changed text")], resource="messages")
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Changed Slack payload acknowledged")
+    for channel, error in (("C-NOPE", "channel_not_found"), ("C-OTHER", "not_in_channel")):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": f"bad-{channel}", "channel": channel, "text": "hello"}], resource="messages")
+        except ValueError as err:
+            assert error in str(err)
+        else:
+            raise AssertionError(f"Slack {error} not classified")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(1,)]
+
+    rated = {"key": "rate-1", "channel": "C-RATE", "text": "Deploy finished"}
+    assert call("dispatch", grants, "warehouse", "POST", [rated], resource="messages") == \
+        {"committed": 1, "receipts": ['["slack.test","messages","rate-1"]']}
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path='/api/chat.postMessage' AND body LIKE '%C-RATE%'""", (SLACK,)) == [(3,)]
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "flood-1", "channel": "C-FLOOD", "text": "hello"}], resource="messages")
+    except Throttled as err:
+        assert err.retry_after == 1
+    else:
+        raise AssertionError("Unbounded Slack throttling not surfaced as throttling")
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path='/api/chat.postMessage' AND body LIKE '%C-FLOOD%'""", (SLACK,)) == [(3,)]
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(2,)]
+
+    def bearer():
+        [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (SLACK,), "vault.db")
+        assert token.startswith("Bearer fixture-test-")
+        return token
+
+    def stale_bearer(token):
+        conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
+        try:
+            conn.request("GET", "/api/users.list?limit=2", headers={"Host": SLACK, "Authorization": token})
+            assert conn.getresponse().status == 403
+        finally:
+            conn.close()
+
+    first_token = bearer()
+    e.broker.rotate_slack()
+    assert bearer() != first_token and call("dispatch", grants, "crm", "GET")["expected"] == 5
+    stale_bearer(first_token)
+    current = bearer()
+    e.broker.revoke_slack()
+    with refused():
+        call("dispatch", grants, "crm", "GET")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST", [msg], resource="messages")
+    stale_bearer(current)
+    e.broker.connect_reference("crm", SLACK)
+    e.broker.connect_reference("warehouse", SLACK)
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    stale_bearer(current)
+
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+    def drifted(handler, value, code=200):
+        if handler.path.startswith("/api/users.list") and isinstance(value, dict) and value.get("members"):
+            value = dict(value, members=[dict(value["members"][0], updated="soon"), *value["members"][1:]])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", drifted):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Drifted Slack member accepted")
+    with connection(e.broker.fixture) as db:
+        recording = "\n".join(db.iterdump())
+    assert first_token not in recording and current not in recording and bearer() not in recording
+    return "5 members over 3 cursor pages reconciled, preview wrote zero, repeated post one durable effect with one wire POST, changed payload refused, channel_not_found/not_in_channel classified, tiered throttling retried then surfaced, rotation/revocation and drift rejection verified"
+
+
 CASES = (
     ("REST / scheduled contacts", 1, REST, REST, rest_schedule),
     ("REST / polling contacts", 3, REST, REST, rest_poll),
@@ -422,7 +540,14 @@ def main():
             with engine(root) as e:
                 detail = github_connector(e)
                 print(f"PASS GitHub / library connector C-01 | {detail}", flush=True)
-    print("3/3 local connector contracts passed; GitHub library connector passed")
+        with tempfile.TemporaryDirectory(dir=base) as case:
+            root, authority = Path(case) / "tenant", Path(case) / "authority"
+            init(root, 3600)
+            activate(root, authority)
+            with engine(root) as e:
+                detail = slack_connector(e)
+                print(f"PASS Slack / library connector C-02 | {detail}", flush=True)
+    print("3/3 local connector contracts passed; GitHub and Slack library connectors passed")
 
 
 if __name__ == "__main__":
