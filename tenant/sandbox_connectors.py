@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+import time
 from urllib.parse import urlencode
 
 from reference_connectors import PAGE_SIZE, receipt_id
@@ -16,6 +17,7 @@ PAIRS = (
     {"crm": REST, "warehouse": STRIPE},
     {"crm": GITHUB, "warehouse": GITHUB},
     {"crm": REST, "warehouse": SLACK},
+    {"crm": SLACK, "warehouse": SLACK},
 )
 OPERATIONS = {
     ("crm", REST, "GET", "contacts"): "read",
@@ -115,30 +117,63 @@ def valid_slack_message(row):
             and row["channel"].startswith("C"))
 
 
-def slack_history(send, channel):
-    """Channel history over cursor pages, per conversations.history. Used by
-    the write path to search for the business marker before posting."""
-    rows, cursor, seen = [], "", set()
+SLACK_HISTORY_LIMIT = 1024 * PAGE_SIZE
+
+
+def slack_send(send, method, path, *args):
+    """One Slack wire call with the throttling discipline: HTTP 429 is
+    classified as throttling, retried after the vendor's Retry-After
+    (capped for the local double) up to SLACK_MAX_ATTEMPTS total tries."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return send(method, path, *args)
+        except Throttled as err:
+            if attempt >= SLACK_MAX_ATTEMPTS:
+                raise
+            time.sleep(min(err.retry_after, 2))
+
+
+def find_slack_marker(send, channel, marker):
+    """Stream the channel's history page by page (conversations.history,
+    cursor pagination) and return the message carrying the marker, or None.
+    Pages are examined as they arrive, so a replay resolves on the page
+    that holds its marker however long the history grows; a history past
+    the traversal cap fails closed instead of silently missing a marker."""
+    cursor, seen, count = "", set(), 0
     while True:
         query = {"channel": channel, "limit": PAGE_SIZE}
         if cursor:
             query["cursor"] = cursor
-        page = send("GET", "/api/conversations.history?" + urlencode(query))
+        page = slack_send(send, "GET", "/api/conversations.history?" + urlencode(query))
         if page.get("ok") is not True:
-            if page.get("error") in {"invalid_auth", "token_expired", "missing_scope"}:
+            error = page.get("error")
+            if error in {"invalid_auth", "token_expired", "missing_scope"}:
                 raise PermissionError("Slack fixture authorization refused")
+            if error in {"channel_not_found", "not_in_channel"}:
+                raise ValueError(f"Slack history refused: {error}")
             raise ValueError("Slack history request refused")
         messages = page.get("messages")
-        if not isinstance(messages, list) or not all(
-                isinstance(m, dict) and set(m) == {"ts", "channel", "text"}
-                and m["channel"] == channel and all(isinstance(m[k], str) for k in ("ts", "text"))
-                for m in messages):
+        metadata = page.get("response_metadata")
+        if not isinstance(messages, list) or not isinstance(metadata, dict) \
+                or not isinstance(metadata.get("next_cursor"), str):
             raise ValueError("Invalid Slack history page")
-        rows.extend(messages)
-        cursor = page["response_metadata"]["next_cursor"]
+        for message in messages:
+            if not (isinstance(message, dict) and set(message) == {"ts", "channel", "text"}
+                    and message["channel"] == channel
+                    and isinstance(message["ts"], str) and message["ts"]
+                    and isinstance(message["text"], str)):
+                raise ValueError("Invalid Slack history page")
+            count += 1
+            if count > SLACK_HISTORY_LIMIT:
+                raise ValueError("Slack history at traversal capacity")
+            if message["text"].endswith(marker):
+                return message
+        cursor = metadata["next_cursor"]
         if cursor == "":
-            return rows
-        if not isinstance(cursor, str) or cursor in seen or len(seen) >= 1024:
+            return None
+        if cursor in seen or len(seen) >= 1024:
             raise ValueError("Invalid Slack continuation")
         seen.add(cursor)
 
@@ -149,23 +184,18 @@ def write_slack(row, send):
     marker = github_marker(key)
     text = row["text"] + "\n" + marker
     # chat.postMessage accepts no idempotency key, so the adapter owns the
-    # business-key guarantee: search the channel history for the marker
-    # before posting. A replay finds its own message and never re-posts.
-    for message in slack_history(send, row["channel"]):
-        if message["text"].endswith(marker):
-            if message["text"] != text:
+    # business-key guarantee, and the key is global, not per-channel:
+    # search every known channel's history for the marker before posting.
+    # A replay finds its own message and never re-posts; the key found in
+    # any other channel, or with a changed text, is a conflict.
+    for channel in sorted(SLACK_CHANNELS):
+        found = find_slack_marker(send, channel, marker)
+        if found is not None:
+            if channel != row["channel"] or found["text"] != text:
                 raise ValueError("Conflicting sandbox effect")
             return receipt
     body = json.dumps({"channel": row["channel"], "text": text})
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            reply = send("POST", "/api/chat.postMessage", body, "application/json", key)
-            break
-        except Throttled:
-            if attempt >= SLACK_MAX_ATTEMPTS:
-                raise
+    reply = slack_send(send, "POST", "/api/chat.postMessage", body, "application/json", key)
     if reply.get("ok") is not True:
         error = reply.get("error")
         if error in {"invalid_auth", "token_expired", "missing_scope"}:
@@ -332,7 +362,18 @@ def request(host, method, resource, rows, after, send):
         receipts = [write_github(resource, row, send) for row in rows]
         return {"committed": len(receipts), "receipts": receipts}
     if host == SLACK:
-        receipts = [write_slack(row, send) for row in rows]
+        # Validate the whole batch before any wire call: two rows under one
+        # business key with different payloads are a conflict, refused
+        # before the first row can commit (in preview and dispatch alike);
+        # identical duplicates collapse to one write.
+        unique, by_key = [], {}
+        for row in rows:
+            prior = by_key.setdefault(row["key"], row)
+            if prior != row:
+                raise ValueError("Conflicting sandbox effect")
+            if prior is row:
+                unique.append(row)
+        receipts = [write_slack(row, send) for row in unique]
         return {"committed": len(receipts), "receipts": receipts}
     receipts = [write_row(host, resource, row, send) for row in rows]
     return {"committed": len(receipts), "receipts": receipts}

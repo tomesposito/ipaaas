@@ -260,7 +260,7 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and response.status == 429:
+                if adapter and host == sandbox.SLACK and response.status == 429:
                     retry_after = response.getheader("Retry-After")
                     response.read()
                     raise sandbox.Throttled(int(retry_after) if retry_after and retry_after.isdecimal() else 1)

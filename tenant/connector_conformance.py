@@ -427,6 +427,32 @@ def slack_connector(e):
         assert "Conflicting" in str(err)
     else:
         raise AssertionError("Changed Slack payload acknowledged")
+    # The business key is global: reusing it in another channel is refused
+    # by the adapter's cross-channel search before any POST is sent.
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(msg, channel="C-RATE")], resource="messages")
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Slack key replayed across channels")
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path='/api/chat.postMessage' AND body LIKE '%C-RATE%'""", (SLACK,)) == [(0,)]
+    # A batch carrying one key with two payloads is refused whole, in
+    # preview and dispatch alike, before the first row can commit.
+    clash = [{"key": "batch-1", "channel": "C-GENERAL", "text": "one"},
+             {"key": "batch-1", "channel": "C-GENERAL", "text": "two"}]
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", clash, resource="messages")
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Conflicting Slack batch acknowledged")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(1,)]
+    dup = {"key": "batch-2", "channel": "C-GENERAL", "text": "Same row twice"}
+    assert call("dispatch", grants, "warehouse", "POST", [dup, dict(dup)], resource="messages") == \
+        {"committed": 1, "receipts": ['["slack.test","messages","batch-2"]']}
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(2,)]
     for channel, error in (("C-NOPE", "channel_not_found"), ("C-OTHER", "not_in_channel")):
         try:
             call("dispatch", grants, "warehouse", "POST",
@@ -435,9 +461,13 @@ def slack_connector(e):
             assert error in str(err)
         else:
             raise AssertionError(f"Slack {error} not classified")
-    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(1,)]
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(2,)]
 
     rated = {"key": "rate-1", "channel": "C-RATE", "text": "Deploy finished"}
+    # A preview neither lands an effect nor consumes the modeled rate
+    # tier: the dispatch below still observes the full throttling.
+    assert call("build", grants, "warehouse", "POST", [rated], resource="messages")["committed"] == 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(2,)]
     assert call("dispatch", grants, "warehouse", "POST", [rated], resource="messages") == \
         {"committed": 1, "receipts": ['["slack.test","messages","rate-1"]']}
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
@@ -451,7 +481,21 @@ def slack_connector(e):
         raise AssertionError("Unbounded Slack throttling not surfaced as throttling")
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path='/api/chat.postMessage' AND body LIKE '%C-FLOOD%'""", (SLACK,)) == [(3,)]
-    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(2,)]
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(3,)]
+
+    # Multi-page history: five more posts push the channel past three
+    # history pages; replaying the first key still resolves from its page
+    # with no new POST.
+    paged = [{"key": f"pg-{i}", "channel": "C-GENERAL", "text": f"Paged note {i}"} for i in range(1, 6)]
+    first_paged = call("dispatch", grants, "warehouse", "POST", [paged[0]], resource="messages")
+    for row in paged[1:]:
+        call("dispatch", grants, "warehouse", "POST", [row], resource="messages")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(8,)]
+    [(posts_before,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST'
+                                           AND preview=0 AND path='/api/chat.postMessage'""", (SLACK,))
+    assert call("dispatch", grants, "warehouse", "POST", [paged[0]], resource="messages") == first_paged
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST'
+                             AND preview=0 AND path='/api/chat.postMessage'""", (SLACK,)) == [(posts_before,)]
 
     def bearer():
         [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (SLACK,), "vault.db")
@@ -498,7 +542,7 @@ def slack_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 members over 3 cursor pages reconciled, preview wrote zero, repeated post one durable effect with one wire POST, changed payload refused, channel_not_found/not_in_channel classified, tiered throttling retried then surfaced, rotation/revocation and drift rejection verified"
+    return "5 members over 3 cursor pages reconciled, preview wrote zero, repeated post one durable effect with one wire POST, changed payload and cross-channel key reuse refused, conflicting batch refused whole, multi-page history replay resolved with no new POST, channel_not_found/not_in_channel classified, tiered throttling retried then surfaced (preview consumes no rate tier), rotation/revocation and drift rejection verified"
 
 
 CASES = (

@@ -235,7 +235,10 @@ def slack_post(db, body, media, preview):
     error = slack_access_error(db, SLACK_POST_SCOPES)
     if error:
         return {"ok": False, "error": error}, 200
-    if channel in {"C-RATE", "C-FLOOD"}:
+    if channel in {"C-RATE", "C-FLOOD"} and not preview:
+        # Previews validate shape and grants only: they neither consume the
+        # modeled rate tier nor advance its counter, so a preview can never
+        # change what a later dispatch observes.
         attempts = db.execute("SELECT attempts FROM slack_rate WHERE channel=?", (channel,)).fetchone()
         attempts = (attempts[0] if attempts else 0) + 1
         db.execute("INSERT OR REPLACE INTO slack_rate VALUES (?,?)", (channel, attempts))
