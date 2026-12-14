@@ -1,11 +1,15 @@
 """Local HTTP peers for B-06. Only the broker has the vault and the numeric socket pin."""
 import json
+import re
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from database import connection
 import reference_connectors as reference
-from sandbox_connectors import REST, SLACK, STRIPE, SLACK_SCOPES, valid_contact, wire_key
+from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SLACK, STRIPE, SLACK_SCOPES,
+                                valid_contact, wire_key)
+
+MARKER = re.compile(r"\n<!-- errand-effect:([0-9a-f]{64}) -->$")
 
 
 def initialize(path):
@@ -93,6 +97,89 @@ def record_effect(db, host, body, media, key, preview):
     return result, 200
 
 
+def github_issues(db):
+    rows = [json.loads(raw) for (raw,) in db.execute(
+        "SELECT payload FROM source_rows WHERE origin=? AND resource='issues' ORDER BY seq", (GITHUB,))]
+    rows += [json.loads(raw) for (raw,) in db.execute(
+        "SELECT payload FROM effects WHERE origin=? AND resource='issues'", (GITHUB,))]
+    return sorted(rows, key=lambda row: row["number"])
+
+
+def github_list(db, url, items):
+    query = parse_qs(url.query, keep_blank_values=True)
+    if set(query) != {"per_page", "page"} or any(len(v) != 1 for v in query.values()):
+        return {}, 400
+    per_page, page = query["per_page"][0], query["page"][0]
+    if per_page != str(reference.PAGE_SIZE) or not page.isascii() or not page.isdecimal() or int(page) < 1:
+        return {}, 400
+    start = (int(page) - 1) * reference.PAGE_SIZE
+    visible = items[start:start + reference.PAGE_SIZE]
+    nxt = f"page:{int(page) + 1}" if start + len(visible) < len(items) else ""
+    return {"items": visible, "total_count": len(items), "link_next": nxt}, 200
+
+
+def github_effect(db, url, body, media, preview):
+    if media != "application/json":
+        return {}, 400
+    data = json.loads(body)
+    if url.path == GITHUB_REPO + "/issues":
+        if not isinstance(data, dict) or set(data) != {"title", "body"}:
+            return {}, 400
+        title, text = data["title"], data["body"]
+        if not isinstance(title, str) or not title or not isinstance(text, str):
+            return {}, 400
+        match = MARKER.search(text)
+        if not match:
+            return {}, 400
+        key = "marker:" + match.group(1)
+        prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='issues' AND business_key=?",
+                           (GITHUB, key)).fetchone()
+        if prior:
+            saved = json.loads(prior[0])
+            if saved["title"] != title or saved["body"] != text:
+                return {"error": "idempotency_conflict"}, 409
+            return saved, 200
+        number = max([row["number"] for row in github_issues(db)], default=0) + 1
+        created = {"number": number, "title": title, "body": text, "state": "open",
+                   "updated_at": "2026-01-06T00:00:00Z"}
+        if not preview:
+            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                       (GITHUB, "issues", key, json.dumps(created, sort_keys=True)))
+        return created, 201
+    match = re.fullmatch(re.escape(GITHUB_REPO) + r"/issues/(\d+)/comments", url.path)
+    if not match:
+        return {}, 403
+    number = int(match.group(1))
+    if not isinstance(data, dict) or set(data) != {"body"} or not isinstance(data.get("body"), str):
+        return {}, 400
+    marker = MARKER.search(data["body"])
+    if not marker:
+        return {}, 400
+    if number not in {row["number"] for row in github_issues(db)}:
+        return {}, 404
+    key = "marker:" + marker.group(1)
+    prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='comments' AND business_key=?",
+                       (GITHUB, key)).fetchone()
+    if prior:
+        saved = json.loads(prior[0])
+        if saved["issue_number"] != number or saved["body"] != data["body"]:
+            return {"error": "idempotency_conflict"}, 409
+        return saved, 200
+    count = db.execute("SELECT count(*) FROM effects WHERE origin=? AND resource='comments'",
+                       (GITHUB,)).fetchone()[0]
+    created = {"id": 5000 + count + 1, "issue_number": number, "body": data["body"]}
+    if not preview:
+        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                   (GITHUB, "comments", key, json.dumps(created, sort_keys=True)))
+    return created, 201
+
+
+def github_comments(db, number):
+    return [json.loads(raw) for (raw,) in db.execute(
+        "SELECT payload FROM effects WHERE origin=? AND resource='comments'", (GITHUB,))
+        if json.loads(raw)["issue_number"] == number]
+
+
 def serve(handler, path, host):
     url = urlsplit(handler.path)
     method = handler.command
@@ -107,7 +194,14 @@ def serve(handler, path, host):
         request = db.execute("INSERT INTO requests VALUES (?,?,?,?,?)", (host, method, handler.path, body, preview))
         db.execute("INSERT INTO wire_headers VALUES (?,?,?)", (request.lastrowid, media, key))
         try:
-            if method == "GET" and ((host == REST and url.path in {"/contacts", "/changes", "/invoices"})
+            comment = re.fullmatch(re.escape(GITHUB_REPO) + r"/issues/(\d+)/comments", url.path)
+            if host == GITHUB and method == "GET" and url.path == GITHUB_REPO + "/issues":
+                result, status = github_list(db, url, github_issues(db))
+            elif host == GITHUB and method == "GET" and comment:
+                result, status = github_list(db, url, github_comments(db, int(comment.group(1))))
+            elif host == GITHUB and method == "POST" and (url.path == GITHUB_REPO + "/issues" or comment):
+                result, status = github_effect(db, url, body, media, preview)
+            elif method == "GET" and ((host == REST and url.path in {"/contacts", "/changes", "/invoices"})
                                     or (host == SLACK and url.path == "/api/users.list")):
                 result, status = page(db, host, url.path, parse_qs(url.query, keep_blank_values=True))
             elif method == "POST" and (host, handler.path) in {(REST, "/hooks/contacts"), (STRIPE, "/v1/invoiceitems")}:

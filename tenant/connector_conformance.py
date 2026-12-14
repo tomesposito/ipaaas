@@ -18,7 +18,7 @@ from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
-from sandbox_connectors import REST, SLACK, STRIPE
+from sandbox_connectors import GITHUB, REST, SLACK, STRIPE
 from watchdog import activate
 
 
@@ -247,6 +247,109 @@ def stripe_approval(e, authority, m, pin):
     return "rejection wrote zero, two exact approvals produced one USD 27.50 item, changed replay held"
 
 
+def github_connector(e):
+    grants = ["read github.test/issues", "create github.test/issues", "comment github.test/comments"]
+    issues = [dict(number=i, title=f"Issue {i}", body=f"Body {i}", state="open",
+                   updated_at=f"2026-01-0{i}T00:00:00Z") for i in range(1, 6)]
+    e.broker.connect_reference("crm", GITHUB)
+    e.broker.connect_reference("warehouse", GITHUB)
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(GITHUB, "issues", i, json.dumps(row)) for i, row in enumerate(issues, 1)])
+    row = {"key": "alert-42", "title": "Disk full", "body": "Node reports disk full"}
+    note = {"key": "alert-42-note", "issue_number": 2, "body": "Investigating"}
+
+    def call(lane, grant_set, ref, method, rows=None, resource="issues"):
+        with e.broker.session(lane, 1, "c01", grant_set) as (identity, refs):
+            return e.broker.request(identity, refs[ref], GITHUB, method, rows, resource=resource)
+
+    batch = call("dispatch", grants, "crm", "GET")
+    assert batch["expected"] == 5 and [r["number"] for r in batch["rows"]] == [1, 2, 3, 4, 5]
+    assert destination(e, "SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0 ORDER BY rowid",
+                       (GITHUB,)) == [(f"/repos/errand-fixture/demo/issues?per_page=2&page={n}",) for n in (1, 2, 3)]
+    with refused():
+        call("dispatch", grants, "crm", "POST", [row])
+    with refused():
+        call("dispatch", grants, "warehouse", "GET")
+    with refused():
+        call("dispatch", ["create github.test/issues"], "crm", "GET")
+
+    assert call("build", grants, "warehouse", "POST", [row])["committed"] == 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (GITHUB,)) == [(0,)]
+    first = call("dispatch", grants, "warehouse", "POST", [row])
+    assert call("dispatch", grants, "warehouse", "POST", [row]) == first
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='issues'", (GITHUB,)) == [(1,)]
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(row, body="Changed body")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Changed GitHub payload acknowledged")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (GITHUB,)) == [(1,)]
+    assert call("dispatch", grants, "warehouse", "POST", [note], resource="comments") == \
+        call("dispatch", grants, "warehouse", "POST", [note], resource="comments")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)) == [(1,)]
+
+    def bearer():
+        [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (GITHUB,), "vault.db")
+        assert token.startswith("Bearer fixture-test-")
+        return token
+
+    def stale_bearer(token):
+        conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
+        try:
+            conn.request("GET", "/repos/errand-fixture/demo/issues?per_page=2&page=1",
+                         headers={"Host": GITHUB, "Authorization": token})
+            assert conn.getresponse().status == 403
+        finally:
+            conn.close()
+
+    first_token = bearer()
+    e.broker.rotate_github()
+    assert bearer() != first_token and call("dispatch", grants, "crm", "GET")["expected"] == 6
+    stale_bearer(first_token)
+    current = bearer()
+    e.broker.revoke_github()
+    with refused():
+        call("dispatch", grants, "crm", "GET")
+    stale_bearer(current)
+    with refused():
+        e.broker.rotate_github()
+    e.broker.connect_reference("crm", GITHUB)
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+    stale_bearer(current)
+
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (GITHUB, "issues", 6, json.dumps(dict(issues[0], number=6, unexpected=True))))
+    try:
+        call("dispatch", grants, "crm", "GET")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Drifted GitHub issue accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=6", (GITHUB,))
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+    def looping(handler, value, code=200):
+        if handler.path.startswith("/repos/errand-fixture/demo/issues?") and isinstance(value, dict) \
+                and "link_next" in value:
+            value = dict(value, link_next="page:2")
+        reply(handler, value, code)
+    with patch.object(handler, "reply", looping):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Looping GitHub continuation accepted")
+    with connection(e.broker.fixture) as db:
+        recording = "\n".join(db.iterdump())
+    assert first_token not in recording and current not in recording and bearer() not in recording
+    return "5 issues over 3 pages reconciled, preview wrote zero, repeated create/comment one durable effect each, changed payload refused, rotation/revocation and drift rejection verified"
+
+
 CASES = (
     ("REST / scheduled contacts", 1, REST, REST, rest_schedule),
     ("REST / polling contacts", 3, REST, REST, rest_poll),
@@ -279,7 +382,14 @@ def main():
                     assert sql(root, "SELECT calls FROM model_meter") == [(0,)]
                     assert sql(root, "SELECT wakes FROM tenant") == [(0,)]
                     print(f"PASS {label} | {detail}", flush=True)
-    print("3/3 local connector contracts passed")
+        with tempfile.TemporaryDirectory(dir=base) as case:
+            root, authority = Path(case) / "tenant", Path(case) / "authority"
+            init(root, 3600)
+            activate(root, authority)
+            with engine(root) as e:
+                detail = github_connector(e)
+                print(f"PASS GitHub / library connector C-01 | {detail}", flush=True)
+    print("3/3 local connector contracts passed; GitHub library connector passed")
 
 
 if __name__ == "__main__":

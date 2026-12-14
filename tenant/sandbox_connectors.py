@@ -9,10 +9,12 @@ from reference_connectors import PAGE_SIZE, receipt_id
 REST = "rest.test"
 SLACK = "slack.test"
 STRIPE = "stripe.test"
+GITHUB = "github.test"
 PAIRS = (
     {"crm": REST, "warehouse": REST},
     {"crm": SLACK, "warehouse": REST},
     {"crm": REST, "warehouse": STRIPE},
+    {"crm": GITHUB, "warehouse": GITHUB},
 )
 OPERATIONS = {
     ("crm", REST, "GET", "contacts"): "read",
@@ -21,7 +23,12 @@ OPERATIONS = {
     ("warehouse", REST, "POST", "contacts"): "upsert",
     ("crm", SLACK, "GET", "contacts"): "read",
     ("warehouse", STRIPE, "POST", "invoice-drafts"): "stage",
+    ("crm", GITHUB, "GET", "issues"): "read",
+    ("warehouse", GITHUB, "POST", "issues"): "create",
+    ("warehouse", GITHUB, "POST", "comments"): "comment",
 }
+GITHUB_REPO = "/repos/errand-fixture/demo"
+GITHUB_STATES = {"open", "closed"}
 ORIGINS = {host for _, host, _, _ in OPERATIONS}
 SLACK_SCOPES = {"users:read", "users:read.email"}
 
@@ -107,8 +114,106 @@ def write_row(host, resource, row, send):
     return receipt
 
 
+def valid_issue(row):
+    return (isinstance(row, dict) and set(row) == {"number", "title", "body", "state", "updated_at"}
+            and type(row["number"]) is int and row["number"] > 0
+            and all(isinstance(row[k], str) and row[k] for k in ("title", "state", "updated_at"))
+            and isinstance(row["body"], str) and row["state"] in GITHUB_STATES)
+
+
+def valid_github_write(resource, row):
+    if resource == "issues":
+        return (isinstance(row, dict) and set(row) == {"key", "title", "body"}
+                and all(isinstance(row[k], str) and row[k] for k in ("key", "title", "body")))
+    if resource == "comments":
+        return (isinstance(row, dict) and set(row) == {"key", "issue_number", "body"}
+                and isinstance(row["key"], str) and bool(row["key"])
+                and type(row["issue_number"]) is int and row["issue_number"] > 0
+                and isinstance(row["body"], str) and bool(row["body"]))
+    return False
+
+
+def github_page(send, path):
+    """One GitHub list page. The vendor's Link header arrives modeled as the
+    link_next field because the broker reply envelope is a JSON object."""
+    rows, seen, page_number = [], set(), 1
+    while True:
+        page = send("GET", f"{path}?per_page={PAGE_SIZE}&page={page_number}")
+        total, items, nxt = page.get("total_count"), page.get("items"), page.get("link_next")
+        if type(total) is not int or total < 0 or not isinstance(items, list) or not isinstance(nxt, str):
+            raise ValueError("Invalid GitHub page")
+        rows.extend(items)
+        if nxt == "":
+            break
+        expected = f"page:{page_number + 1}"
+        if nxt != expected or nxt in seen or len(seen) >= 1024:
+            raise ValueError("Invalid GitHub continuation")
+        seen.add(nxt)
+        page_number += 1
+    if len(rows) != total:
+        raise ValueError("Incomplete GitHub traversal")
+    return rows
+
+
+def read_github(send):
+    rows = github_page(send, GITHUB_REPO + "/issues")
+    if not all(valid_issue(row) for row in rows):
+        raise ValueError("Invalid GitHub issue")
+    if len({row["number"] for row in rows}) != len(rows):
+        raise ValueError("Duplicate GitHub issue")
+    return dict(rows=rows, expected=len(rows))
+
+
+def github_marker(key):
+    return f"<!-- errand-effect:{key} -->"
+
+
+def write_github(resource, row, send):
+    receipt = json.dumps([GITHUB, resource, row["key"]], separators=(",", ":"))
+    key = wire_key(receipt)
+    marker = github_marker(key)
+    if resource == "issues":
+        existing = {item["number"]: item for item in read_github(send)["rows"]}
+        for item in existing.values():
+            if item["body"].endswith(marker):
+                if item["title"] != row["title"] or item["body"] != row["body"] + "\n" + marker:
+                    raise ValueError("Conflicting sandbox effect")
+                return receipt
+        reply = send("POST", GITHUB_REPO + "/issues",
+                     json.dumps({"title": row["title"], "body": row["body"] + "\n" + marker}),
+                     "application/json", key)
+        if (not valid_issue(reply) or reply["title"] != row["title"]
+                or reply["body"] != row["body"] + "\n" + marker or reply["state"] != "open"
+                or reply["number"] in existing):
+            raise ValueError("Unverified GitHub issue")
+        return receipt
+    number = row["issue_number"]
+    comments = github_page(send, f"{GITHUB_REPO}/issues/{number}/comments")
+    for comment in comments:
+        if not (isinstance(comment, dict) and set(comment) == {"id", "issue_number", "body"}
+                and type(comment["id"]) is int and comment["issue_number"] == number
+                and isinstance(comment["body"], str)):
+            raise ValueError("Invalid GitHub comment")
+        if comment["body"].endswith(marker):
+            if comment["body"] != row["body"] + "\n" + marker:
+                raise ValueError("Conflicting sandbox effect")
+            return receipt
+    reply = send("POST", f"{GITHUB_REPO}/issues/{number}/comments",
+                 json.dumps({"body": row["body"] + "\n" + marker}), "application/json", key)
+    if (not isinstance(reply, dict) or set(reply) != {"id", "issue_number", "body"}
+            or type(reply["id"]) is not int or reply["issue_number"] != number
+            or reply["body"] != row["body"] + "\n" + marker):
+        raise ValueError("Unverified GitHub comment")
+    return receipt
+
+
 def request(host, method, resource, rows, after, send):
     if method == "GET":
+        if host == GITHUB:
+            return read_github(send)
         return read_slack(send) if host == SLACK else read_rest(resource, after or 0, send)
+    if host == GITHUB:
+        receipts = [write_github(resource, row, send) for row in rows]
+        return {"committed": len(receipts), "receipts": receipts}
     receipts = [write_row(host, resource, row, send) for row in rows]
     return {"committed": len(receipts), "receipts": receipts}

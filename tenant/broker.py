@@ -119,6 +119,16 @@ class Broker:
             db.execute("DELETE FROM keys WHERE name=?", (name,))
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (name,))
 
+    def rotate_github(self):
+        self._enroll(sandbox.GITHUB, rotate=True)
+
+    def revoke_github(self):
+        with connection(self.vault) as db:
+            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.GITHUB,)).rowcount:
+                return
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.GITHUB,))
+
     def rotate_slack(self):
         self._enroll(sandbox.SLACK, rotate=True)
 
@@ -137,7 +147,7 @@ class Broker:
         addresses = {a[4][0] for a in answers}
         if addresses != {"127.0.0.1"}:
             raise PermissionError("Fixture DNS outside reserved loopback")
-        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE} else "Fixture "
+        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB} else "Fixture "
         secret = prefix + secrets.token_urlsafe(32)
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
@@ -207,6 +217,10 @@ class Broker:
             if resource == "invoice-drafts":
                 if not isinstance(rows, list) or not rows or not all(reference.valid_draft(row) for row in rows):
                     raise PermissionError("Unclassified invoice draft")
+            elif adapter and host == sandbox.GITHUB:
+                if not isinstance(rows, list) or not rows or not all(
+                        sandbox.valid_github_write(resource, row) for row in rows):
+                    raise PermissionError("Unclassified GitHub fields")
             elif adapter:
                 if not isinstance(rows, list) or not all(sandbox.valid_contact(row) for row in rows):
                     raise PermissionError("Unclassified webhook fields")
@@ -244,7 +258,7 @@ class Broker:
                     raise PermissionError("Test credential refused")
                 if adapter and response.status == 409:
                     raise ValueError("Conflicting sandbox effect")
-                if response.status != 200:
+                if response.status != 200 and not (adapter and response.status == 201):
                     raise ValueError(f"Test connector refused request ({response.status})")
                 reply = json.load(response)
                 if not isinstance(reply, dict):
