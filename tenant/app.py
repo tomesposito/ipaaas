@@ -149,6 +149,7 @@ def manifest_summary(m):
     if m.get("input") and m.get("output"):
         out += f'<p>It moves {escape(str(m["input"]))} to {escape(str(m["output"]))}.</p>'
     out += f'<p>{escape(grants_sentence(m["grants"]))}</p>'
+    out += f'<p>Estimated cost ${escape(str(m.get("estimated_cost", 0)))}</p>'
     if m.get("completeness"):
         out += f'<p>Before anything is saved, it checks: {escape(str(m["completeness"]))}</p>'
     evidence = evidence_items(m.get("test_evidence", {}))
@@ -451,7 +452,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                          f'<p>{escape(m["completeness"])}</p>')
                                 detail += ("<h3>Grants</h3><ul>" + "".join(
                                     f"<li>{escape(g)}</li>" for g in m["grants"]) + "</ul>"
-                                    "<p>Estimated cost $0</p>")
+                                    f"<p>Estimated cost ${escape(str(m.get('estimated_cost', 0)))}</p>")
                                 detail += "<h3>Sample input/output</h3>"
                                 for label, evidence in evidence_items(m["test_evidence"]):
                                     detail += (f"<h4>{escape(label)}</h4><p>Input</p>" + pre(evidence["input"])
