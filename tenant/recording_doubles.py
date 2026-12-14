@@ -6,8 +6,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from database import connection
 import reference_connectors as reference
-from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SLACK, STRIPE, SLACK_SCOPES,
-                                valid_contact, wire_key)
+from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SLACK, STRIPE, SLACK_CHANNELS,
+                                SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS, SLACK_POST_SCOPES,
+                                SLACK_SCOPES, valid_contact, wire_key)
 
 MARKER = re.compile(r"\n<!-- errand-effect:([0-9a-f]{64}) -->$")
 
@@ -16,6 +17,7 @@ def initialize(path):
     with connection(path) as db:
         db.executescript(reference.SCHEMA)
         db.execute("CREATE TABLE IF NOT EXISTS slack_access(origin PRIMARY KEY, scopes, expires REAL)")
+        db.execute("CREATE TABLE IF NOT EXISTS slack_rate(channel PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS wire_headers(request_id INTEGER PRIMARY KEY, content_type, replay_key)")
 
 
@@ -180,6 +182,89 @@ def github_comments(db, number):
         if json.loads(raw)["issue_number"] == number]
 
 
+def slack_access_error(db, needed):
+    row = db.execute("SELECT scopes,expires FROM slack_access WHERE origin=?", (SLACK,)).fetchone()
+    if row is None:
+        return "invalid_auth"
+    scopes, expires = row
+    if expires <= time.time():
+        return "token_expired"
+    if not needed <= set(scopes.split()):
+        return "missing_scope"
+    return None
+
+
+def slack_history(db, url):
+    query = parse_qs(url.query, keep_blank_values=True)
+    if set(query) - {"channel", "limit", "cursor"} or any(len(v) != 1 for v in query.values()):
+        return {}, 400
+    channel = query.get("channel", [""])[0]
+    if query.get("limit") != [str(reference.PAGE_SIZE)] or not channel:
+        return {}, 400
+    error = slack_access_error(db, SLACK_HISTORY_SCOPES)
+    if error:
+        return {"ok": False, "error": error}, 200
+    after = 0
+    if "cursor" in query:
+        prefix, sep, raw = query["cursor"][0].partition(":")
+        if prefix != "page" or not sep or not raw.isascii() or not raw.isdecimal():
+            return {}, 400
+        after = int(raw)
+    records = db.execute("""SELECT rowid,payload FROM effects WHERE origin=? AND resource='messages'
+                            AND rowid>? ORDER BY rowid""", (SLACK, after)).fetchall()
+    messages = [(rowid, json.loads(raw)) for rowid, raw in records
+                if json.loads(raw)["channel"] == channel]
+    visible = messages[:reference.PAGE_SIZE]
+    cursor = f"page:{visible[-1][0]}" if len(messages) > len(visible) else ""
+    return {"ok": True, "messages": [message for _, message in visible],
+            "response_metadata": {"next_cursor": cursor}}, 200
+
+
+def slack_post(db, body, media, preview):
+    """chat.postMessage against the double. Tiered rate limits: C-RATE is
+    throttled (429 + Retry-After) for its first two attempts, C-FLOOD for
+    every attempt; other channels follow Slack's ok:false error shape."""
+    if media != "application/json":
+        return {}, 400
+    data = json.loads(body)
+    if not isinstance(data, dict) or set(data) != {"channel", "text"}:
+        return {}, 400
+    channel, text = data["channel"], data["text"]
+    if not isinstance(channel, str) or not isinstance(text, str) or not text:
+        return {}, 400
+    error = slack_access_error(db, SLACK_POST_SCOPES)
+    if error:
+        return {"ok": False, "error": error}, 200
+    if channel in {"C-RATE", "C-FLOOD"}:
+        attempts = db.execute("SELECT attempts FROM slack_rate WHERE channel=?", (channel,)).fetchone()
+        attempts = (attempts[0] if attempts else 0) + 1
+        db.execute("INSERT OR REPLACE INTO slack_rate VALUES (?,?)", (channel, attempts))
+        if channel == "C-FLOOD" or attempts <= 2:
+            return {"ok": False, "error": "ratelimited", "retry_after": 1}, 429
+    if channel not in SLACK_CHANNELS:
+        return {"ok": False, "error": "channel_not_found"}, 200
+    if channel not in SLACK_JOINED_CHANNELS:
+        return {"ok": False, "error": "not_in_channel"}, 200
+    match = MARKER.search(text)
+    if not match:
+        return {}, 400
+    key = "marker:" + match.group(1)
+    prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='messages' AND business_key=?",
+                       (SLACK, key)).fetchone()
+    if prior:
+        saved = json.loads(prior[0])
+        if saved["channel"] != channel or saved["text"] != text:
+            return {"error": "idempotency_conflict"}, 409
+        return {"ok": True, "channel": channel, "ts": saved["ts"], "message": {"text": text}}, 200
+    count = db.execute("SELECT count(*) FROM effects WHERE origin=? AND resource='messages'",
+                       (SLACK,)).fetchone()[0]
+    created = {"ts": f"1767225600.{count + 1:06d}", "channel": channel, "text": text}
+    if not preview:
+        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                   (SLACK, "messages", key, json.dumps(created, sort_keys=True)))
+    return {"ok": True, "channel": channel, "ts": created["ts"], "message": {"text": text}}, 200
+
+
 def serve(handler, path, host):
     url = urlsplit(handler.path)
     method = handler.command
@@ -201,6 +286,10 @@ def serve(handler, path, host):
                 result, status = github_list(db, url, github_comments(db, int(comment.group(1))))
             elif host == GITHUB and method == "POST" and (url.path == GITHUB_REPO + "/issues" or comment):
                 result, status = github_effect(db, url, body, media, preview)
+            elif host == SLACK and method == "GET" and url.path == "/api/conversations.history":
+                result, status = slack_history(db, url)
+            elif host == SLACK and method == "POST" and url.path == "/api/chat.postMessage":
+                result, status = slack_post(db, body, media, preview)
             elif method == "GET" and ((host == REST and url.path in {"/contacts", "/changes", "/invoices"})
                                     or (host == SLACK and url.path == "/api/users.list")):
                 result, status = page(db, host, url.path, parse_qs(url.query, keep_blank_values=True))
@@ -210,4 +299,13 @@ def serve(handler, path, host):
                 result, status = {}, 403
         except (KeyError, TypeError, ValueError, OverflowError):
             result, status = {}, 400
+    if status == 429:
+        # Slack models throttling as 429 with a Retry-After header, which the
+        # handler's JSON-only reply helper cannot express; write it raw.
+        raw = json.dumps(result).encode()
+        handler.send_response(429)
+        handler.send_header("Retry-After", str(result.get("retry_after", 1)))
+        handler.end_headers()
+        handler.wfile.write(raw)
+        return
     handler.reply(result, status)
