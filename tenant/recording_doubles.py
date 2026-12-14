@@ -6,11 +6,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from database import connection
 import reference_connectors as reference
-from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SLACK, STRIPE, SLACK_CHANNELS,
+from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SHEETS, SHEETS_READ_SCOPES,
+                                SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
+                                SLACK, STRIPE, SLACK_CHANNELS,
                                 SLACK_DIRECTORY_SCOPES, SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS,
                                 SLACK_POST_SCOPES, valid_contact, wire_key)
 
 MARKER = re.compile(r"\n<!-- errand-effect:([0-9a-f]{64}) -->$")
+SHEETS_MARKER = re.compile(r"^errand-effect:([0-9a-f]{64})$")
 
 
 def initialize(path):
@@ -18,6 +21,8 @@ def initialize(path):
         db.executescript(reference.SCHEMA)
         db.execute("CREATE TABLE IF NOT EXISTS slack_access(origin PRIMARY KEY, scopes, expires REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS slack_rate(channel PRIMARY KEY, attempts INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS sheets_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
+        db.execute("CREATE TABLE IF NOT EXISTS sheets_rate(sheet PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS wire_headers(request_id INTEGER PRIMARY KEY, content_type, replay_key)")
 
 
@@ -268,6 +273,98 @@ def slack_post(db, body, media, preview):
     return {"ok": True, "channel": channel, "ts": created["ts"], "message": {"text": text}}, 200
 
 
+def sheets_access_error(db, write):
+    row = db.execute("SELECT scopes,expires FROM sheets_access WHERE origin=?", (SHEETS,)).fetchone()
+    if row is None:
+        return {"error": {"status": "UNAUTHENTICATED"}}, 401
+    scopes, expires = row
+    if expires <= time.time():
+        return {"error": {"status": "UNAUTHENTICATED"}}, 401
+    needed = SHEETS_WRITE_SCOPES if write else SHEETS_READ_SCOPES
+    if not needed & set(scopes.split()):
+        return {"error": {"status": "PERMISSION_DENIED"}}, 403
+    return None
+
+
+def sheets_rows(db, sheet):
+    if sheet == "Contacts":
+        return [json.loads(raw) for (raw,) in db.execute(
+            "SELECT payload FROM source_rows WHERE origin=? AND resource='values' ORDER BY seq", (SHEETS,))]
+    if sheet not in SHEETS_TARGETS:
+        return None
+    return [json.loads(raw)["values"] for (raw,) in db.execute(
+        "SELECT payload FROM effects WHERE origin=? AND resource='appends'", (SHEETS,))
+        if json.loads(raw)["sheet"] == sheet]
+
+
+def sheets_get(db, url, sheet):
+    query = parse_qs(url.query, keep_blank_values=True)
+    if set(query) != {"offset", "limit"} or any(len(v) != 1 for v in query.values()):
+        return {}, 400
+    offset, limit = query["offset"][0], query["limit"][0]
+    if not offset.isascii() or not offset.isdecimal() or limit != str(reference.PAGE_SIZE):
+        return {}, 400
+    error = sheets_access_error(db, write=False)
+    if error:
+        return error
+    rows = sheets_rows(db, sheet)
+    if rows is None:
+        return {"error": {"status": "NOT_FOUND"}}, 404
+    start = int(offset)
+    return {"range": sheet, "majorDimension": "ROWS",
+            "values": rows[start:start + reference.PAGE_SIZE], "total_rows": len(rows)}, 200
+
+
+def sheets_append(db, url, sheet, body, media, preview):
+    """values.append against the double. Quota sheets model Google's
+    per-minute quotas: Quota returns 429 + Retry-After for its first two
+    non-preview attempts, Flood for every one. Appends carry no
+    idempotency key; the marker ledger is the backstop behind the
+    adapter's search-before-append."""
+    if media != "application/json":
+        return {}, 400
+    query = parse_qs(url.query, keep_blank_values=True)
+    if query != {"valueInputOption": ["RAW"]}:
+        return {}, 400
+    data = json.loads(body)
+    if not isinstance(data, dict) or set(data) != {"range", "majorDimension", "values"} \
+            or data["range"] != sheet or data["majorDimension"] != "ROWS" \
+            or not isinstance(data["values"], list) or len(data["values"]) != 1:
+        return {}, 400
+    values = data["values"][0]
+    if not isinstance(values, list) or len(values) != 5 \
+            or not all(isinstance(cell, str) and cell for cell in values):
+        return {}, 400
+    match = SHEETS_MARKER.match(values[4])
+    if not match:
+        return {}, 400
+    error = sheets_access_error(db, write=True)
+    if error:
+        return error
+    if sheet in {"Quota", "Flood"} and not preview:
+        attempts = db.execute("SELECT attempts FROM sheets_rate WHERE sheet=?", (sheet,)).fetchone()
+        attempts = (attempts[0] if attempts else 0) + 1
+        db.execute("INSERT OR REPLACE INTO sheets_rate VALUES (?,?)", (sheet, attempts))
+        if sheet == "Flood" or attempts <= 2:
+            return {"error": {"status": "RESOURCE_EXHAUSTED"}, "retry_after": 1}, 429
+    key = "marker:" + match.group(1)
+    payload = {"sheet": sheet, "values": values}
+    prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
+                       (SHEETS, key)).fetchone()
+    if prior:
+        if json.loads(prior[0]) != payload:
+            return {"error": "idempotency_conflict"}, 409
+        count = len(sheets_rows(db, sheet))
+    else:
+        if not preview:
+            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                       (SHEETS, "appends", key, json.dumps(payload, sort_keys=True)))
+        count = len(sheets_rows(db, sheet)) + (1 if preview else 0)
+    return {"spreadsheetId": SHEETS_SPREADSHEET, "tableRange": f"{sheet}!A1:E{count}",
+            "updates": {"updatedRange": f"{sheet}!A{count}:E{count}", "updatedRows": 1,
+                        "updatedColumns": 5, "updatedCells": 5}}, 200
+
+
 def serve(handler, path, host):
     url = urlsplit(handler.path)
     method = handler.command
@@ -283,6 +380,10 @@ def serve(handler, path, host):
         db.execute("INSERT INTO wire_headers VALUES (?,?,?)", (request.lastrowid, media, key))
         try:
             comment = re.fullmatch(re.escape(GITHUB_REPO) + r"/issues/(\d+)/comments", url.path)
+            sheets_get_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
+                                            + r"/values/([A-Za-z]+)", url.path)
+            sheets_append_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
+                                               + r"/values/([A-Za-z]+):append", url.path)
             if host == GITHUB and method == "GET" and url.path == GITHUB_REPO + "/issues":
                 result, status = github_list(db, url, github_issues(db))
             elif host == GITHUB and method == "GET" and comment:
@@ -293,6 +394,10 @@ def serve(handler, path, host):
                 result, status = slack_history(db, url)
             elif host == SLACK and method == "POST" and url.path == "/api/chat.postMessage":
                 result, status = slack_post(db, body, media, preview)
+            elif host == SHEETS and method == "GET" and sheets_get_match:
+                result, status = sheets_get(db, url, sheets_get_match.group(1))
+            elif host == SHEETS and method == "POST" and sheets_append_match:
+                result, status = sheets_append(db, url, sheets_append_match.group(1), body, media, preview)
             elif method == "GET" and ((host == REST and url.path in {"/contacts", "/changes", "/invoices"})
                                     or (host == SLACK and url.path == "/api/users.list")):
                 result, status = page(db, host, url.path, parse_qs(url.query, keep_blank_values=True))
