@@ -258,7 +258,7 @@ class Broker:
                     raise PermissionError("Test credential refused")
                 if adapter and response.status == 409:
                     raise ValueError("Conflicting sandbox effect")
-                if response.status != 200 and not (adapter and response.status == 201):
+                if response.status != 200 and not (adapter and host == sandbox.GITHUB and response.status == 201):
                     raise ValueError(f"Test connector refused request ({response.status})")
                 reply = json.load(response)
                 if not isinstance(reply, dict):

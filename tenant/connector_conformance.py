@@ -275,10 +275,16 @@ def github_connector(e):
         call("dispatch", ["create github.test/issues"], "crm", "GET")
 
     assert call("build", grants, "warehouse", "POST", [row])["committed"] == 1
+    assert call("build", grants, "warehouse", "POST", [note], resource="comments")["committed"] == 1
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (GITHUB,)) == [(0,)]
     first = call("dispatch", grants, "warehouse", "POST", [row])
     assert call("dispatch", grants, "warehouse", "POST", [row]) == first
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='issues'", (GITHUB,)) == [(1,)]
+    # The adapter's search-before-create does the dedupe: the replay never
+    # reaches the double as a second POST (the double's own marker ledger is
+    # only the backstop, proven by the cross-issue case below).
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path='/repos/errand-fixture/demo/issues'""", (GITHUB,)) == [(1,)]
     try:
         call("dispatch", grants, "warehouse", "POST", [dict(row, body="Changed body")])
     except ValueError as err:
@@ -288,6 +294,18 @@ def github_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (GITHUB,)) == [(1,)]
     assert call("dispatch", grants, "warehouse", "POST", [note], resource="comments") == \
         call("dispatch", grants, "warehouse", "POST", [note], resource="comments")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)) == [(1,)]
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path='/repos/errand-fixture/demo/issues/2/comments'""", (GITHUB,)) == [(1,)]
+    # A business key is global, not per-issue: replaying the comment key on a
+    # different issue is a conflict (the double's ledger refuses it), never a
+    # second durable effect under the same receipt.
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(note, issue_number=3)], resource="comments")
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Comment key replayed across issues")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)) == [(1,)]
 
     def bearer():
@@ -344,6 +362,18 @@ def github_connector(e):
             pass
         else:
             raise AssertionError("Looping GitHub continuation accepted")
+    def restated_total(handler, value, code=200):
+        if handler.path.startswith("/repos/errand-fixture/demo/issues?") and "page=2" in handler.path \
+                and isinstance(value, dict) and "total_count" in value:
+            value = dict(value, total_count=3)
+        reply(handler, value, code)
+    with patch.object(handler, "reply", restated_total):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Restated GitHub total accepted")
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording

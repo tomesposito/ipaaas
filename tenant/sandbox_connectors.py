@@ -133,15 +133,24 @@ def valid_github_write(resource, row):
     return False
 
 
+GITHUB_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
+
+
 def github_page(send, path):
     """One GitHub list page. The vendor's Link header arrives modeled as the
-    link_next field because the broker reply envelope is a JSON object."""
-    rows, seen, page_number = [], set(), 1
+    link_next field because the broker reply envelope is a JSON object. The
+    first page's declared total is pinned: a later page that restates it is
+    drift, and the accumulated rows must reconcile with it exactly."""
+    rows, seen, page_number, total = [], set(), 1, None
     while True:
         page = send("GET", f"{path}?per_page={PAGE_SIZE}&page={page_number}")
-        total, items, nxt = page.get("total_count"), page.get("items"), page.get("link_next")
-        if type(total) is not int or total < 0 or not isinstance(items, list) or not isinstance(nxt, str):
+        declared, items, nxt = page.get("total_count"), page.get("items"), page.get("link_next")
+        if type(declared) is not int or declared < 0 or not isinstance(items, list) or not isinstance(nxt, str):
             raise ValueError("Invalid GitHub page")
+        if total is None:
+            total = declared
+        elif declared != total:
+            raise ValueError("GitHub total changed during traversal")
         rows.extend(items)
         if nxt == "":
             break
@@ -179,6 +188,8 @@ def write_github(resource, row, send):
                 if item["title"] != row["title"] or item["body"] != row["body"] + "\n" + marker:
                     raise ValueError("Conflicting sandbox effect")
                 return receipt
+        if len(existing) >= GITHUB_TRAVERSAL_LIMIT:
+            raise ValueError("GitHub collection at traversal capacity")
         reply = send("POST", GITHUB_REPO + "/issues",
                      json.dumps({"title": row["title"], "body": row["body"] + "\n" + marker}),
                      "application/json", key)
@@ -189,19 +200,25 @@ def write_github(resource, row, send):
         return receipt
     number = row["issue_number"]
     comments = github_page(send, f"{GITHUB_REPO}/issues/{number}/comments")
+    if any(not (isinstance(comment, dict) and set(comment) == {"id", "issue_number", "body"}
+                and type(comment["id"]) is int and comment["id"] > 0
+                and type(comment["issue_number"]) is int and comment["issue_number"] == number
+                and isinstance(comment["body"], str)) for comment in comments):
+        raise ValueError("Invalid GitHub comment")
+    if len({comment["id"] for comment in comments}) != len(comments):
+        raise ValueError("Duplicate GitHub comment")
     for comment in comments:
-        if not (isinstance(comment, dict) and set(comment) == {"id", "issue_number", "body"}
-                and type(comment["id"]) is int and comment["issue_number"] == number
-                and isinstance(comment["body"], str)):
-            raise ValueError("Invalid GitHub comment")
         if comment["body"].endswith(marker):
             if comment["body"] != row["body"] + "\n" + marker:
                 raise ValueError("Conflicting sandbox effect")
             return receipt
+    if len(comments) >= GITHUB_TRAVERSAL_LIMIT:
+        raise ValueError("GitHub collection at traversal capacity")
     reply = send("POST", f"{GITHUB_REPO}/issues/{number}/comments",
                  json.dumps({"body": row["body"] + "\n" + marker}), "application/json", key)
     if (not isinstance(reply, dict) or set(reply) != {"id", "issue_number", "body"}
-            or type(reply["id"]) is not int or reply["issue_number"] != number
+            or type(reply["id"]) is not int or reply["id"] <= 0
+            or type(reply["issue_number"]) is not int or reply["issue_number"] != number
             or reply["body"] != row["body"] + "\n" + marker):
         raise ValueError("Unverified GitHub comment")
     return receipt

@@ -89,7 +89,43 @@ against the double through real broker sessions:
 - Drift: an issue payload carrying an unexpected field is rejected, and a
   continuation that loops back to page 2 is rejected.
 
+Known limits, stated plainly: search-before-create is not atomic. Two
+creators racing the same business key in the same instant could both pass
+the search; the double's marker ledger refuses the second as a conflict,
+and a live deployment would need the run reconciled the same way. Inside
+Errand this does not arise — a tenant's pinned runs are dispatched serially
+by its own scheduler. Traversal is capped at 2,048 records per collection;
+a create that would pass the cap is refused rather than leaving the
+collection unreadable.
+
+## Cold Codex review and fixes
+
+The diff received a cold Codex review (gpt-6.3-astra, review-only) before
+publication, because the broker is the credential path: critical 0, high 2,
+medium 3, low 1, verdict not-publishable. All highs and mediums and the low
+were fixed before publication:
+
+- **High — pagination totals**: each page's declared total was trusted
+  independently, so a total restated mid-traversal could shrink the
+  reconciled set. The first page's total is now pinned and any restatement
+  is rejected; a conformance case restates the total on page 2 and asserts
+  refusal.
+- **High — dedupe proof**: the double's own marker ledger could mask an
+  adapter that sent redundant POSTs. Conformance now counts wire POSTs —
+  a replayed create and a replayed comment each produce exactly one POST —
+  and proves a business key cannot be replayed onto a different issue.
+  The concurrency limit is stated above.
+- **Medium — comment validation**: comment IDs and issue numbers are now
+  strictly positive integers (booleans excluded), the whole collection is
+  validated before any marker is honored, and duplicate comment IDs are
+  rejected.
+- **Medium — 201 scope**: the broker accepts a 201 reply only for the
+  GitHub adapter, not for every sandbox adapter.
+- **Medium — traversal capacity**: creates refuse at the traversal cap
+  (see known limits).
+- **Low — preview coverage**: comment creation is now also exercised in
+  the build (preview) lane, with zero durable effects asserted.
+
 Full regression from a clean clone (acceptance, reference suite, connector
 conformance, controller acceptance, drills 7/7) is recorded in the sweep
-state for this item, together with the cold Codex review of the diff (the
-broker is the credential path) and the publish tree verification.
+state for this item, together with the publish tree verification.
