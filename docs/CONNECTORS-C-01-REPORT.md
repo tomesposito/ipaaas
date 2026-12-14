@@ -112,15 +112,18 @@ were fixed before publication:
   refusal.
 - **High — dedupe proof**: the double's own marker ledger could mask an
   adapter that sent redundant POSTs. Conformance now counts wire POSTs —
-  a replayed create and a replayed comment each produce exactly one POST —
-  and proves a business key cannot be replayed onto a different issue.
-  The concurrency limit is stated above.
+  a replayed create and a replayed comment each produce exactly one POST.
+  A re-review found the cross-issue comment guarantee still rested on the
+  double: the adapter now scans every other issue's comments for the
+  marker before creating, so a key replayed onto a different issue is
+  refused by the adapter itself and no POST is sent (asserted on the
+  wire). The concurrency limit is stated above.
 - **Medium — comment validation**: comment IDs and issue numbers are now
   strictly positive integers (booleans excluded), the whole collection is
   validated before any marker is honored, and duplicate comment IDs are
   rejected.
-- **Medium — 201 scope**: the broker accepts a 201 reply only for the
-  GitHub adapter, not for every sandbox adapter.
+- **Medium — 201 scope**: the broker accepts a 201 reply only for a
+  GitHub POST, not for every sandbox adapter or for GitHub reads.
 - **Medium — traversal capacity**: creates refuse at the traversal cap
   (see known limits).
 - **Low — preview coverage**: comment creation is now also exercised in

@@ -212,6 +212,17 @@ def write_github(resource, row, send):
             if comment["body"] != row["body"] + "\n" + marker:
                 raise ValueError("Conflicting sandbox effect")
             return receipt
+    # A business key is global across issues, and the adapter — not the
+    # destination — owns that guarantee: scan every other issue's comments
+    # for the marker before creating. A key found anywhere else is a
+    # conflict, never a second durable effect under the same receipt.
+    for other in read_github(send)["rows"]:
+        if other["number"] == number:
+            continue
+        for comment in github_page(send, f"{GITHUB_REPO}/issues/{other['number']}/comments"):
+            if isinstance(comment, dict) and isinstance(comment.get("body"), str) \
+                    and comment["body"].endswith(marker):
+                raise ValueError("Conflicting sandbox effect")
     if len(comments) >= GITHUB_TRAVERSAL_LIMIT:
         raise ValueError("GitHub collection at traversal capacity")
     reply = send("POST", f"{GITHUB_REPO}/issues/{number}/comments",

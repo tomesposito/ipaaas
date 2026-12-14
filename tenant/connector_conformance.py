@@ -297,9 +297,10 @@ def github_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)) == [(1,)]
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path='/repos/errand-fixture/demo/issues/2/comments'""", (GITHUB,)) == [(1,)]
-    # A business key is global, not per-issue: replaying the comment key on a
-    # different issue is a conflict (the double's ledger refuses it), never a
-    # second durable effect under the same receipt.
+    # A business key is global, not per-issue: the adapter scans every other
+    # issue's comments before creating, so replaying the comment key on a
+    # different issue is refused by the adapter itself — no POST is sent —
+    # and never becomes a second durable effect under the same receipt.
     try:
         call("dispatch", grants, "warehouse", "POST", [dict(note, issue_number=3)], resource="comments")
     except ValueError as err:
@@ -307,6 +308,8 @@ def github_connector(e):
     else:
         raise AssertionError("Comment key replayed across issues")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)) == [(1,)]
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path='/repos/errand-fixture/demo/issues/3/comments'""", (GITHUB,)) == [(0,)]
 
     def bearer():
         [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (GITHUB,), "vault.db")
