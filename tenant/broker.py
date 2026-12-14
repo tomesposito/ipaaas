@@ -31,6 +31,7 @@ class Broker:
         self.fixture = root / "fixtures.db"
         with connection(self.vault) as db:
             db.execute("CREATE TABLE IF NOT EXISTS keys(name PRIMARY KEY,token, address)")
+            db.execute("CREATE TABLE IF NOT EXISTS refresh_tokens(name PRIMARY KEY, token)")
         with connection(self.fixture) as db:
             db.execute("CREATE TABLE IF NOT EXISTS verifiers(name PRIMARY KEY, verifier)")
             db.execute("CREATE TABLE IF NOT EXISTS leads(email PRIMARY KEY, row)")
@@ -142,6 +143,7 @@ class Broker:
                 return
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.SHEETS,))
             db.execute("DELETE FROM fixture.sheets_access WHERE origin=?", (sandbox.SHEETS,))
+            db.execute("DELETE FROM refresh_tokens WHERE name=?", (sandbox.SHEETS,))
 
     def rotate_slack(self):
         self._enroll(sandbox.SLACK, rotate=True)
@@ -165,6 +167,24 @@ class Broker:
         secret = prefix + secrets.token_urlsafe(32)
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            refresh_hash = None
+            if name == sandbox.SHEETS:
+                # The broker retains the refresh token in its own vault
+                # table; the double stores only its hash. Rotation is the
+                # exchange: the retained token's hash must match the
+                # grant on record before a new access token is issued.
+                stored = db.execute("SELECT token FROM refresh_tokens WHERE name=?", (name,)).fetchone()
+                if rotate:
+                    grant = db.execute("SELECT refresh_hash FROM fixture.sheets_access WHERE origin=?",
+                                       (name,)).fetchone()
+                    if not stored or not grant \
+                            or hashlib.sha256(stored[0].encode()).hexdigest() != grant[0]:
+                        raise PermissionError("Sheets refresh exchange refused")
+                elif not stored:
+                    fresh = "fixture-refresh-" + secrets.token_urlsafe(32)
+                    db.execute("INSERT OR REPLACE INTO refresh_tokens VALUES (?,?)", (name, fresh))
+                    stored = (fresh,)
+                refresh_hash = hashlib.sha256(stored[0].encode()).hexdigest()
             if rotate:
                 if not db.execute("UPDATE keys SET token=? WHERE name=?", (secret, name)).rowcount:
                     raise PermissionError("Missing fixture connection")
@@ -176,10 +196,9 @@ class Broker:
                 db.execute("INSERT OR REPLACE INTO fixture.slack_access VALUES (?,?,?)",
                            (name, " ".join(sorted(sandbox.SLACK_SCOPES)), time.time() + 3600))
             if name == sandbox.SHEETS:
-                refresh = "fixture-refresh-" + secrets.token_urlsafe(32)
                 db.execute("INSERT OR REPLACE INTO fixture.sheets_access VALUES (?,?,?,?)",
                            (name, " ".join(sorted(sandbox.SHEETS_SCOPES)), time.time() + 3600,
-                            hashlib.sha256(refresh.encode()).hexdigest()))
+                            refresh_hash))
 
     def connected(self):
         with connection(self.vault) as db:

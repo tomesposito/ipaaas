@@ -293,7 +293,7 @@ def sheets_rows(db, sheet):
     if sheet not in SHEETS_TARGETS:
         return None
     return [json.loads(raw)["values"] for (raw,) in db.execute(
-        "SELECT payload FROM effects WHERE origin=? AND resource='appends'", (SHEETS,))
+        "SELECT payload FROM effects WHERE origin=? AND resource='appends' ORDER BY rowid", (SHEETS,))
         if json.loads(raw)["sheet"] == sheet]
 
 

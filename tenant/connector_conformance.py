@@ -604,6 +604,25 @@ def sheets_connector(e):
         raise AssertionError("Sheets key replayed across sheets")
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path LIKE '%/values/Quota:append%'""", (SHEETS,)) == [(0,)]
+    # The dedupe scan is exhaustive: an identical match in the target
+    # sheet does not excuse a conflicting marker planted in another
+    # sheet (a state the double's ledger prevents on the wire, planted
+    # here directly to prove the adapter does not stop at the first hit).
+    marker = "errand-effect:" + hashlib.sha256(b'["sheets.test","values","lead-1"]').hexdigest()
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                   (SHEETS, "appends", "planted:quota-conflict",
+                    json.dumps({"sheet": "Quota", "values": ["6", "other@example.test", "Member 6",
+                                                             "2026-01-06", marker]}, sort_keys=True)))
+    try:
+        call("dispatch", grants, "warehouse", "POST", [row])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Sheets dedupe stopped at the first matching row")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
+                   (SHEETS, "planted:quota-conflict"))
     clash = [{"key": "batch-1", "sheet": "Appends", "id": "7", "email": "e@example.test",
               "name": "Member 7", "updated_at": "2026-01-07"},
              {"key": "batch-1", "sheet": "Appends", "id": "8", "email": "f@example.test",
@@ -655,6 +674,19 @@ def sheets_connector(e):
     destination(e, "UPDATE sheets_access SET expires=0")
     with refused():
         call("dispatch", grants, "crm", "GET")
+    e.broker.rotate_sheets()
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    # The refresh exchange is real: if the grant's hash no longer matches
+    # the refresh token the broker retains, rotation is refused and the
+    # access token is not replaced.
+    [(good_hash,)] = destination(e, "SELECT refresh_hash FROM sheets_access WHERE origin=?", (SHEETS,))
+    [(token_before,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (SHEETS,), "vault.db")
+    destination(e, "UPDATE sheets_access SET refresh_hash='bogus'")
+    with refused():
+        e.broker.rotate_sheets()
+    [(token_after,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (SHEETS,), "vault.db")
+    assert token_after == token_before
+    destination(e, "UPDATE sheets_access SET refresh_hash=?", (good_hash,))
     e.broker.rotate_sheets()
     assert call("dispatch", grants, "crm", "GET")["expected"] == 5
 
@@ -715,10 +747,23 @@ def sheets_connector(e):
             pass
         else:
             raise AssertionError("Restated Sheets total accepted")
+    def short_page(handler, value, code=200):
+        if handler.path.startswith("/v4/spreadsheets/") and "offset=0" in handler.path \
+                and "Contacts" in handler.path and isinstance(value, dict) \
+                and isinstance(value.get("values"), list) and len(value["values"]) == 2:
+            value = dict(value, values=value["values"][:1])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", short_page):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Short intermediate Sheets page accepted")
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 rows over 3 chunks reconciled against the declared total, preview wrote zero, retried append landed once with one wire POST, changed payload and cross-sheet key reuse refused, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, rotation/revocation and drift + restated-total rejection verified"
+    return "5 rows over 3 chunks reconciled against the declared total, preview wrote zero, retried append landed once with one wire POST, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, refresh exchange refused on a tampered grant hash, rotation/revocation and drift + restated-total + short-page rejection verified"
 
 
 CASES = (

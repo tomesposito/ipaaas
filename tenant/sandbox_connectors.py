@@ -414,6 +414,10 @@ def sheets_values(send, sheet):
             raise ValueError("Sheets total changed during traversal")
         if not values and len(rows) < total:
             raise ValueError("Incomplete Sheets traversal")
+        if len(values) < PAGE_SIZE and len(rows) + len(values) < total:
+            # A non-final chunk must be full: a short intermediate page
+            # means rows were skipped or the range moved mid-traversal.
+            raise ValueError("Short Sheets page during traversal")
         rows.extend(values)
         if len(rows) > total or len(rows) > SHEETS_TRAVERSAL_LIMIT:
             raise ValueError("Sheets traversal exceeds declared total")
@@ -445,7 +449,7 @@ def valid_sheets_write(row):
     return (isinstance(row, dict)
             and set(row) == {"key", "sheet", "id", "email", "name", "updated_at"}
             and all(isinstance(row[k], str) and row[k]
-                    for k in ("key", "id", "email", "name", "updated_at"))
+                    for k in ("key", "sheet", "id", "email", "name", "updated_at"))
             and row["sheet"] in SHEETS_TARGETS)
 
 
@@ -463,7 +467,12 @@ def write_sheets(row, send):
     # search every target sheet for the marker before appending. A replay
     # finds its own row and never re-appends; the key found in another
     # sheet, or with changed cells, is a conflict.
+    # Scan every target sheet fully before deciding: an identical match
+    # in the target sheet does not excuse a conflicting marker elsewhere,
+    # and the cap refusal is deferred until all sheets were searched so
+    # an existing effect stays replayable.
     capped = False
+    matched = False
     for sheet in sorted(SHEETS_TARGETS):
         found = sheets_values(send, sheet)
         capped = capped or len(found) >= SHEETS_TRAVERSAL_LIMIT
@@ -471,7 +480,9 @@ def write_sheets(row, send):
             if isinstance(existing, list) and len(existing) == 5 and existing[4] == marker:
                 if sheet != row["sheet"] or existing != values:
                     raise ValueError("Conflicting sandbox effect")
-                return receipt
+                matched = True
+    if matched:
+        return receipt
     if capped:
         raise ValueError("Sheets collection at traversal capacity")
     body = json.dumps({"range": row["sheet"], "majorDimension": "ROWS", "values": [values]})
@@ -482,8 +493,11 @@ def write_sheets(row, send):
     updates = reply.get("updates")
     if (reply.get("spreadsheetId") != SHEETS_SPREADSHEET
             or not isinstance(reply.get("tableRange"), str)
-            or not reply["tableRange"].startswith(row["sheet"])
-            or not isinstance(updates, dict) or updates.get("updatedRows") != 1
+            or reply["tableRange"].split("!")[0] != row["sheet"]
+            or not isinstance(updates, dict)
+            or not isinstance(updates.get("updatedRange"), str)
+            or updates["updatedRange"].split("!")[0] != row["sheet"]
+            or updates.get("updatedRows") != 1
             or updates.get("updatedColumns") != 5 or updates.get("updatedCells") != 5):
         raise ValueError("Unverified Sheets append")
     return receipt
