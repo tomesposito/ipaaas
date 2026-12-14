@@ -18,7 +18,7 @@ from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
-from sandbox_connectors import GITHUB, REST, SLACK, STRIPE, Throttled
+from sandbox_connectors import GITHUB, REST, SHEETS, SLACK, STRIPE, Throttled
 from watchdog import activate
 
 
@@ -545,6 +545,182 @@ def slack_connector(e):
     return "5 members over 3 cursor pages reconciled, preview wrote zero, repeated post one durable effect with one wire POST, changed payload and cross-channel key reuse refused, conflicting batch refused whole, multi-page history replay resolved with no new POST, channel_not_found/not_in_channel classified, tiered throttling retried then surfaced (preview consumes no rate tier), rotation/revocation and drift rejection verified"
 
 
+def sheets_connector(e):
+    grants = ["read sheets.test/values", "append sheets.test/values"]
+    members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
+    e.broker.connect_reference("crm", SHEETS)
+    e.broker.connect_reference("warehouse", SHEETS)
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(SHEETS, "values", i, json.dumps([row["id"], row["email"],
+                                                          "Member " + row["id"], row["updated_at"]]))
+                        for i, row in enumerate(members, 1)])
+
+    def call(lane, grant_set, ref, method, rows=None, resource="values"):
+        with e.broker.session(lane, 1, "c03", grant_set) as (identity, refs):
+            return e.broker.request(identity, refs[ref], SHEETS, method, rows, resource=resource)
+
+    batch = call("dispatch", grants, "crm", "GET")
+    assert batch["expected"] == 5 and [r["id"] for r in batch["rows"]] == ["1", "2", "3", "4", "5"]
+    assert batch["rows"][0] == {"id": "1", "email": "a@example.test", "name": "Member 1",
+                                "updated_at": "2026-01-01"}
+    assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
+                             AND path LIKE '/v4/spreadsheets/%/values/Contacts%' ORDER BY rowid""",
+                       (SHEETS,)) == [
+        (f"/v4/spreadsheets/errand-fixture-sheet/values/Contacts?offset={n}&limit=2",) for n in (0, 2, 4)]
+    row = {"key": "lead-1", "sheet": "Appends", "id": "6", "email": "d@example.test",
+           "name": "Member 6", "updated_at": "2026-01-06"}
+    with refused():
+        call("dispatch", grants, "crm", "POST", [row])
+    with refused():
+        call("dispatch", grants, "warehouse", "GET")
+    with refused():
+        call("dispatch", ["read sheets.test/values"], "warehouse", "POST", [row])
+    with refused():
+        call("dispatch", ["append sheets.test/values"], "crm", "GET")
+
+    assert call("build", grants, "warehouse", "POST", [row])["committed"] == 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (SHEETS,)) == [(0,)]
+    first = call("dispatch", grants, "warehouse", "POST", [row])
+    assert first == {"committed": 1, "receipts": ['["sheets.test","values","lead-1"]']}
+    assert call("dispatch", grants, "warehouse", "POST", [row]) == first
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(1,)]
+    # The adapter's search-before-append owns the dedupe: the replay never
+    # reaches the double as a second append POST.
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path LIKE '%:append%'""", (SHEETS,)) == [(1,)]
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(row, email="changed@example.test")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Changed Sheets payload acknowledged")
+    # The business key is global across target sheets.
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(row, sheet="Quota")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Sheets key replayed across sheets")
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path LIKE '%/values/Quota:append%'""", (SHEETS,)) == [(0,)]
+    clash = [{"key": "batch-1", "sheet": "Appends", "id": "7", "email": "e@example.test",
+              "name": "Member 7", "updated_at": "2026-01-07"},
+             {"key": "batch-1", "sheet": "Appends", "id": "8", "email": "f@example.test",
+              "name": "Member 8", "updated_at": "2026-01-08"}]
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", clash)
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Conflicting Sheets batch acknowledged")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(1,)]
+    dup = {"key": "batch-2", "sheet": "Appends", "id": "7", "email": "e@example.test",
+           "name": "Member 7", "updated_at": "2026-01-07"}
+    assert call("dispatch", grants, "warehouse", "POST", [dup, dict(dup)]) == \
+        {"committed": 1, "receipts": ['["sheets.test","values","batch-2"]']}
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(2,)]
+
+    quota = {"key": "quota-1", "sheet": "Quota", "id": "9", "email": "g@example.test",
+             "name": "Member 9", "updated_at": "2026-01-09"}
+    # A preview neither lands an effect nor consumes the modeled quota.
+    assert call("build", grants, "warehouse", "POST", [quota])["committed"] == 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(2,)]
+    assert call("dispatch", grants, "warehouse", "POST", [quota]) == \
+        {"committed": 1, "receipts": ['["sheets.test","values","quota-1"]']}
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path LIKE '%/values/Quota:append%'""", (SHEETS,)) == [(3,)]
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "flood-1", "sheet": "Flood", "id": "10", "email": "h@example.test",
+               "name": "Member 10", "updated_at": "2026-01-10"}])
+    except Throttled as err:
+        assert err.retry_after == 1
+    else:
+        raise AssertionError("Unbounded Sheets quota not surfaced as throttling")
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path LIKE '%/values/Flood:append%'""", (SHEETS,)) == [(3,)]
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(3,)]
+
+    # Scope separation at the vendor: a read-only access token cannot
+    # append; an expired access token cannot read, until the broker's
+    # refresh exchange (rotation) issues a new one.
+    destination(e, "UPDATE sheets_access SET scopes='spreadsheets.readonly'")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "scope-1", "sheet": "Appends", "id": "11", "email": "i@example.test",
+               "name": "Member 11", "updated_at": "2026-01-11"}])
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    destination(e, "UPDATE sheets_access SET expires=0")
+    with refused():
+        call("dispatch", grants, "crm", "GET")
+    e.broker.rotate_sheets()
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+
+    def bearer():
+        [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (SHEETS,), "vault.db")
+        assert token.startswith("Bearer fixture-test-")
+        return token
+
+    def stale_bearer(token):
+        conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
+        try:
+            conn.request("GET", "/v4/spreadsheets/errand-fixture-sheet/values/Contacts?offset=0&limit=2",
+                         headers={"Host": SHEETS, "Authorization": token})
+            assert conn.getresponse().status == 403
+        finally:
+            conn.close()
+
+    first_token = bearer()
+    e.broker.rotate_sheets()
+    assert bearer() != first_token and call("dispatch", grants, "crm", "GET")["expected"] == 5
+    stale_bearer(first_token)
+    current = bearer()
+    e.broker.revoke_sheets()
+    with refused():
+        call("dispatch", grants, "crm", "GET")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST", [row])
+    stale_bearer(current)
+    with refused():
+        e.broker.rotate_sheets()
+    e.broker.connect_reference("crm", SHEETS)
+    e.broker.connect_reference("warehouse", SHEETS)
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    stale_bearer(current)
+
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (SHEETS, "values", 6, json.dumps(["6", "d@example.test", "Member 6"])))
+    try:
+        call("dispatch", grants, "crm", "GET")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Drifted Sheets row accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=6", (SHEETS,))
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+    def restated_total(handler, value, code=200):
+        if handler.path.startswith("/v4/spreadsheets/") and "offset=2" in handler.path \
+                and isinstance(value, dict) and "total_rows" in value:
+            value = dict(value, total_rows=99)
+        reply(handler, value, code)
+    with patch.object(handler, "reply", restated_total):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Restated Sheets total accepted")
+    with connection(e.broker.fixture) as db:
+        recording = "\n".join(db.iterdump())
+    assert first_token not in recording and current not in recording and bearer() not in recording
+    return "5 rows over 3 chunks reconciled against the declared total, preview wrote zero, retried append landed once with one wire POST, changed payload and cross-sheet key reuse refused, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, rotation/revocation and drift + restated-total rejection verified"
+
+
 CASES = (
     ("REST / scheduled contacts", 1, REST, REST, rest_schedule),
     ("REST / polling contacts", 3, REST, REST, rest_poll),
@@ -591,7 +767,14 @@ def main():
             with engine(root) as e:
                 detail = slack_connector(e)
                 print(f"PASS Slack / library connector C-02 | {detail}", flush=True)
-    print("3/3 local connector contracts passed; GitHub and Slack library connectors passed")
+        with tempfile.TemporaryDirectory(dir=base) as case:
+            root, authority = Path(case) / "tenant", Path(case) / "authority"
+            init(root, 3600)
+            activate(root, authority)
+            with engine(root) as e:
+                detail = sheets_connector(e)
+                print(f"PASS Sheets / library connector C-03 | {detail}", flush=True)
+    print("3/3 local connector contracts passed; GitHub, Slack and Sheets library connectors passed")
 
 
 if __name__ == "__main__":

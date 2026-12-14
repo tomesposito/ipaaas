@@ -422,8 +422,12 @@ def sheets_values(send, sheet):
 
 
 def valid_sheet_row(values):
+    # Cells are strings; a cell may be empty (the fixture's fourth contact
+    # carries an empty email, which the job layer — not the connector —
+    # rejects). Identity and timestamp cells must be present.
     return (isinstance(values, list) and len(values) == 4
-            and all(isinstance(cell, str) and cell for cell in values))
+            and all(isinstance(cell, str) for cell in values)
+            and bool(values[0]) and bool(values[3]))
 
 
 def read_sheets(send):
