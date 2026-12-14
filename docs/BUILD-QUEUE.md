@@ -89,6 +89,40 @@ Walk every branded surface (tenant app light + dark, fleet console, site, README
 Directed by Tom, Dec 11, 2026, on the B-11 screenshots: the cards show raw JSON (sample input/output, the full manifest, test evidence), which is more technical than a less technical owner can read. Layer the presentation: the default card view is a plain-language summary — what the job does, what it may read and write, when it runs, and what the test actually did, in sentences. The JSON moves behind a "Details" disclosure, the same pattern as "Review code" today; nothing is removed, and the full manifest stays one tap away. The manifest digest stays visible in the summary view, and approving still binds exactly that digest — the approval mechanism does not change. Summaries are rendered from the manifest's existing structured fields (source, destination, grants, schedule, dedupe key, reconciled counts) by template — no model-written prose at render time and no new stored fields, so a summary cannot drift from the artifact it describes. Scope: the Chat cards (plan, first use, test, pin) and any Jobs run detail that renders raw JSON.
 *Acceptance:* the J1–J6 flow runs end to end with summaries as the default view; every number and permission named in a summary matches the underlying JSON, checked in the harness against the fixture data; the detail view shows byte-identical JSON to today's cards; a denied operation and an effect-unknown state still render distinctly in summary form; screenshots filed (summary and detail views).
 
+**Phase 3 complete and published, Dec 12, 2026** (B-15 audit follow-ups #10–#14 and persona-loop follow-up #15 closed by Dec 14, 2026).
+
+## Phase 4 — Connector library (ruled by Tom, Dec 14, 2026 — D-10: A, doubles-first)
+
+Pre-built connectors for popular systems, shipped in the repo as pinned, conformance-tested packages a tenant's agent can take off the shelf: adapter, manifest template, recording double built from the vendor's published API, and conformance cases in `tenant/connector_conformance.py`. The generic REST/webhook connector already covers any plain API; the library exists to absorb each named vendor's quirks once, with proof — pagination shape, auth and refresh behavior, rate limits, and whether the vendor honors idempotency keys or the connector must rely on business receipts per the contract. Every entry carries the honest label in the catalog: *verified against a local double built from the vendor's published API — live interoperability untested.* No vendor accounts, no live credentials, no vendor network calls in this phase (D-10); live sandbox verification is a separate later phase on its own ruling. Each item carries a matching GitHub issue labeled `sweep`. Acceptance for every connector item includes the full regression set green from a clean clone (acceptance, reference suite, connector conformance, controller acceptance, drills 7/7), conformance cases covering read completeness across the vendor's pagination, write idempotency (or its documented absence, handled per the contract), auth failure and rotation behavior, and drift rejection — plus a written report in `docs/` naming the published API documents the double was built from.
+
+### C-01 — GitHub connector
+Issues and comments for a repository: read issues (paginated, completeness-checked) and write an issue or comment. Auth: personal access token held in the vault. Vendor quirks in scope: Link-header pagination, secondary rate limits, no idempotency keys on writes — the connector deduplicates on the business receipt per the contract.
+*Acceptance:* per the phase acceptance above; a repeated write with the same business key produces one durable effect at the double.
+
+### C-02 — Slack connector (full)
+Extends the B-06 Slack-style fixture to the named system: post a message (write) alongside the directory read. Auth: scoped, expiring OAuth bearer, modeled as in B-06. Vendor quirks in scope: cursor pagination, tiered rate limits with retry-after, channel-not-found and not-in-channel failures classified per the contract's error taxonomy.
+*Acceptance:* per the phase acceptance above; posting is a standing-grant write (not money-adjacent), and a preview produces zero durable effects at the double.
+
+### C-03 — Google Sheets connector
+Read a sheet range and append rows. Auth: OAuth with refresh — the broker holds the refresh token, the adapter sees only the short-lived access token. Vendor quirks in scope: range reads with declared-total reconciliation, append semantics (no idempotency — appends dedupe on the business receipt), quota errors classified as throttling.
+*Acceptance:* per the phase acceptance above; a retried append lands each row once at the double.
+
+### C-04 — Stripe connector (full read)
+Extends the B-06 test-mode pattern to the full read surface: charges, subscriptions, and invoices, paginated and completeness-checked. Auth: test-mode restricted key. Writes stay exactly as B-06 left them — the approval-gated invoice-item staging pattern; no new write surface in this item.
+*Acceptance:* per the phase acceptance above; the read operations run under a read grant only, and a write attempt under that grant fails closed at the broker.
+
+### C-05 — HubSpot connector
+Contacts and companies: read with dedupe and sync (upsert) contacts. Auth: OAuth with refresh. Vendor quirks in scope: cursor pagination, the search API's completeness limits (declared totals reconciled before any write, per the contract), batch upsert keyed on email.
+*Acceptance:* per the phase acceptance above; the reference sync workload runs against this connector's double unchanged in shape from the B-04 suite.
+
+### C-06 — Airtable connector
+List records and upsert records in a base. Auth: personal access token scoped per base. Vendor quirks in scope: offset pagination (offsets are opaque and expire — a stale offset restarts the traversal, never resumes mid-way), the 5-requests-per-second base limit, upsert by a declared key field.
+*Acceptance:* per the phase acceptance above; an expired offset mid-traversal restarts cleanly and the destination still ends with each record once.
+
+### C-07 — Library catalog + persona journey
+A catalog page in the repo (`docs/CONNECTORS.md`, linked from the README) listing every library connector: operations, effect classes, auth shape, the quirks it absorbs, and its verification label. The weekly persona & journey loop gains J-Library: the tenant owner asks for a job on a library connector and it runs off the shelf, end to end.
+*Acceptance:* the catalog lists C-01 to C-06 with no claim beyond their labels; J-Library is added to the persona journey set and the weekly loop's journey list; README links the catalog.
+
 ## Parked / out of queue
 
 - Hosted controller, any paid layer — ruled out for v1 (D-07). Not a build item.

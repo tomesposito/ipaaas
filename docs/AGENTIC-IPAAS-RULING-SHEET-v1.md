@@ -104,6 +104,18 @@ The suite is a conformance test for the platform, not a product offering. Synthe
 
 **Unblocks:** the repo, and what anyone building on the platform is allowed to do with it.
 
+## D-10 Connector library — RULED: A (Dec 14, 2026)
+
+**Question:** Build a library of pre-built connectors for popular systems, shipped in the repo as pinned, conformance-tested packages (adapter, manifest template, recording double, conformance cases) that a tenant's agent can take off the shelf instead of building per ask?
+
+- **A (recommended) — Yes, doubles-first.** Each connector is built to the vendor's published API and verified against a local recording double, per the B-06 pattern, and carries the honest label in the catalog: verified against a double built from the published API, live interoperability untested. First tranche of six, chosen to cover the common jobs and every auth and pagination shape: GitHub, Slack (full), Google Sheets, Stripe (full read), HubSpot, Airtable. One `sweep` issue per connector (Phase 4, C-01 to C-07); live sandbox verification is a separate later phase on its own ruling.
+- **B — Library, but live-verified as built.** Couples the library to the sandbox-account decision and slows every connector to account-setup speed.
+- **C — No library.** The agent builds per ask, as originally pitched; common systems get rebuilt per tenant, unproven each time.
+
+**Ruled A as recommended, Dec 14, 2026.** No vendor accounts are created under this ruling: account creation and any live credential remain Tom's separate go-ahead, unchanged. Draft kill criterion 4 (connector drift cost) watches the library's maintenance burden.
+
+**Unblocks:** Phase 4 of the build queue.
+
 ---
 
 ## Prototype screen questions
