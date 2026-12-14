@@ -129,6 +129,20 @@ class Broker:
                 return
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.GITHUB,))
 
+    def rotate_sheets(self):
+        # Models the OAuth refresh exchange: the broker presents the
+        # refresh token it holds and receives a new short-lived access
+        # token; the double stores only the refresh token's hash.
+        self._enroll(sandbox.SHEETS, rotate=True)
+
+    def revoke_sheets(self):
+        with connection(self.vault) as db:
+            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.SHEETS,)).rowcount:
+                return
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.SHEETS,))
+            db.execute("DELETE FROM fixture.sheets_access WHERE origin=?", (sandbox.SHEETS,))
+
     def rotate_slack(self):
         self._enroll(sandbox.SLACK, rotate=True)
 
@@ -147,7 +161,7 @@ class Broker:
         addresses = {a[4][0] for a in answers}
         if addresses != {"127.0.0.1"}:
             raise PermissionError("Fixture DNS outside reserved loopback")
-        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB} else "Fixture "
+        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB, sandbox.SHEETS} else "Fixture "
         secret = prefix + secrets.token_urlsafe(32)
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
@@ -161,6 +175,11 @@ class Broker:
             if name == sandbox.SLACK:
                 db.execute("INSERT OR REPLACE INTO fixture.slack_access VALUES (?,?,?)",
                            (name, " ".join(sorted(sandbox.SLACK_SCOPES)), time.time() + 3600))
+            if name == sandbox.SHEETS:
+                refresh = "fixture-refresh-" + secrets.token_urlsafe(32)
+                db.execute("INSERT OR REPLACE INTO fixture.sheets_access VALUES (?,?,?,?)",
+                           (name, " ".join(sorted(sandbox.SHEETS_SCOPES)), time.time() + 3600,
+                            hashlib.sha256(refresh.encode()).hexdigest()))
 
     def connected(self):
         with connection(self.vault) as db:
@@ -225,6 +244,10 @@ class Broker:
                 if not isinstance(rows, list) or not rows or not all(
                         sandbox.valid_slack_message(row) for row in rows):
                     raise PermissionError("Unclassified Slack fields")
+            elif adapter and host == sandbox.SHEETS:
+                if not isinstance(rows, list) or not rows or not all(
+                        sandbox.valid_sheets_write(row) for row in rows):
+                    raise PermissionError("Unclassified Sheets fields")
             elif adapter:
                 if not isinstance(rows, list) or not all(sandbox.valid_contact(row) for row in rows):
                     raise PermissionError("Unclassified webhook fields")
@@ -260,7 +283,7 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and host == sandbox.SLACK and response.status == 429:
+                if adapter and host in {sandbox.SLACK, sandbox.SHEETS} and response.status == 429:
                     retry_after = response.getheader("Retry-After")
                     response.read()
                     raise sandbox.Throttled(int(retry_after) if retry_after and retry_after.isdecimal() else 1)
