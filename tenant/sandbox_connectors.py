@@ -11,6 +11,7 @@ REST = "rest.test"
 SLACK = "slack.test"
 STRIPE = "stripe.test"
 GITHUB = "github.test"
+SHEETS = "sheets.test"
 PAIRS = (
     {"crm": REST, "warehouse": REST},
     {"crm": SLACK, "warehouse": REST},
@@ -18,6 +19,7 @@ PAIRS = (
     {"crm": GITHUB, "warehouse": GITHUB},
     {"crm": REST, "warehouse": SLACK},
     {"crm": SLACK, "warehouse": SLACK},
+    {"crm": SHEETS, "warehouse": SHEETS},
 )
 OPERATIONS = {
     ("crm", REST, "GET", "contacts"): "read",
@@ -30,7 +32,17 @@ OPERATIONS = {
     ("crm", GITHUB, "GET", "issues"): "read",
     ("warehouse", GITHUB, "POST", "issues"): "create",
     ("warehouse", GITHUB, "POST", "comments"): "comment",
+    ("crm", SHEETS, "GET", "values"): "read",
+    ("warehouse", SHEETS, "POST", "values"): "append",
 }
+SHEETS_SPREADSHEET = "errand-fixture-sheet"
+SHEETS_READ_SHEET = "Contacts"
+SHEETS_TARGETS = {"Appends", "Quota", "Flood"}
+SHEETS_READ_SCOPES = {"spreadsheets.readonly", "spreadsheets"}
+SHEETS_WRITE_SCOPES = {"spreadsheets"}
+SHEETS_SCOPES = {"spreadsheets.readonly", "spreadsheets"}
+SHEETS_MAX_ATTEMPTS = 3
+SHEETS_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
 GITHUB_REPO = "/repos/errand-fixture/demo"
 GITHUB_STATES = {"open", "closed"}
 ORIGINS = {host for _, host, _, _ in OPERATIONS}
@@ -49,7 +61,7 @@ class Throttled(ValueError):
     adapter retries a bounded number of times, then surfaces this error."""
 
     def __init__(self, retry_after):
-        super().__init__(f"Slack throttling: retry after {retry_after}s")
+        super().__init__(f"Vendor throttling: retry after {retry_after}s")
         self.retry_after = retry_after
 
 
@@ -365,11 +377,133 @@ def write_github(resource, row, send):
     return receipt
 
 
+def sheets_send(send, method, path, *args):
+    """One Sheets wire call with the quota discipline: HTTP 429 (quota
+    exceeded) is classified as throttling, retried after the vendor's
+    Retry-After (capped for the local double) up to SHEETS_MAX_ATTEMPTS
+    total tries, then surfaced as Throttled."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return send(method, path, *args)
+        except Throttled as err:
+            if attempt >= SHEETS_MAX_ATTEMPTS:
+                raise
+            time.sleep(min(err.retry_after, 2))
+
+
+def sheets_values(send, sheet):
+    """Read one sheet's values in PAGE_SIZE row chunks. The double models
+    the spreadsheet's declared total (its grid row count from the Sheets
+    metadata) as total_rows on every chunk: the first chunk pins it, a
+    later chunk that restates it is drift, and the accumulated rows must
+    reconcile with it exactly before anything commits."""
+    rows, total = [], None
+    while True:
+        page = sheets_send(send, "GET",
+                           f"/v4/spreadsheets/{SHEETS_SPREADSHEET}/values/{sheet}?"
+                           + urlencode({"offset": len(rows), "limit": PAGE_SIZE}))
+        declared, values = page.get("total_rows"), page.get("values")
+        if page.get("range") != sheet or page.get("majorDimension") != "ROWS" \
+                or type(declared) is not int or declared < 0 or not isinstance(values, list):
+            raise ValueError("Invalid Sheets page")
+        if total is None:
+            total = declared
+        elif declared != total:
+            raise ValueError("Sheets total changed during traversal")
+        if not values and len(rows) < total:
+            raise ValueError("Incomplete Sheets traversal")
+        rows.extend(values)
+        if len(rows) > total or len(rows) > SHEETS_TRAVERSAL_LIMIT:
+            raise ValueError("Sheets traversal exceeds declared total")
+        if len(rows) == total:
+            return rows
+
+
+def valid_sheet_row(values):
+    return (isinstance(values, list) and len(values) == 4
+            and all(isinstance(cell, str) and cell for cell in values))
+
+
+def read_sheets(send):
+    rows = []
+    for values in sheets_values(send, SHEETS_READ_SHEET):
+        if not valid_sheet_row(values):
+            raise ValueError("Invalid Sheets row")
+        rows.append(dict(id=values[0], email=values[1], name=values[2], updated_at=values[3]))
+    if len({row["id"] for row in rows}) != len(rows):
+        raise ValueError("Duplicate Sheets row")
+    return dict(rows=rows, expected=len(rows))
+
+
+def valid_sheets_write(row):
+    return (isinstance(row, dict)
+            and set(row) == {"key", "sheet", "id", "email", "name", "updated_at"}
+            and all(isinstance(row[k], str) and row[k]
+                    for k in ("key", "id", "email", "name", "updated_at"))
+            and row["sheet"] in SHEETS_TARGETS)
+
+
+def sheets_marker(key):
+    return f"errand-effect:{key}"
+
+
+def write_sheets(row, send):
+    receipt = json.dumps([SHEETS, "values", row["key"]], separators=(",", ":"))
+    key = wire_key(receipt)
+    marker = sheets_marker(key)
+    values = [row["id"], row["email"], row["name"], row["updated_at"], marker]
+    # values.append accepts no idempotency key, so the adapter owns the
+    # business-key guarantee, and the key is global across target sheets:
+    # search every target sheet for the marker before appending. A replay
+    # finds its own row and never re-appends; the key found in another
+    # sheet, or with changed cells, is a conflict.
+    capped = False
+    for sheet in sorted(SHEETS_TARGETS):
+        found = sheets_values(send, sheet)
+        capped = capped or len(found) >= SHEETS_TRAVERSAL_LIMIT
+        for existing in found:
+            if isinstance(existing, list) and len(existing) == 5 and existing[4] == marker:
+                if sheet != row["sheet"] or existing != values:
+                    raise ValueError("Conflicting sandbox effect")
+                return receipt
+    if capped:
+        raise ValueError("Sheets collection at traversal capacity")
+    body = json.dumps({"range": row["sheet"], "majorDimension": "ROWS", "values": [values]})
+    reply = sheets_send(send, "POST",
+                        f"/v4/spreadsheets/{SHEETS_SPREADSHEET}/values/{row['sheet']}:append?"
+                        + urlencode({"valueInputOption": "RAW"}),
+                        body, "application/json", key)
+    updates = reply.get("updates")
+    if (reply.get("spreadsheetId") != SHEETS_SPREADSHEET
+            or not isinstance(reply.get("tableRange"), str)
+            or not reply["tableRange"].startswith(row["sheet"])
+            or not isinstance(updates, dict) or updates.get("updatedRows") != 1
+            or updates.get("updatedColumns") != 5 or updates.get("updatedCells") != 5):
+        raise ValueError("Unverified Sheets append")
+    return receipt
+
+
 def request(host, method, resource, rows, after, send):
     if method == "GET":
         if host == GITHUB:
             return read_github(send)
+        if host == SHEETS:
+            return read_sheets(send)
         return read_slack(send) if host == SLACK else read_rest(resource, after or 0, send)
+    if host == SHEETS:
+        # Validate the whole batch before any wire call, as with Slack:
+        # one key with two payloads is refused whole; identical duplicates
+        # collapse to one append.
+        unique = []
+        for row in rows:
+            if any(u["key"] == row["key"] and u != row for u in unique):
+                raise ValueError("Conflicting sandbox effect")
+            if all(u != row for u in unique):
+                unique.append(row)
+        receipts = [write_sheets(row, send) for row in unique]
+        return {"committed": len(receipts), "receipts": receipts}
     if host == GITHUB:
         receipts = [write_github(resource, row, send) for row in rows]
         return {"committed": len(receipts), "receipts": receipts}
