@@ -15,6 +15,7 @@ PAIRS = (
     {"crm": SLACK, "warehouse": REST},
     {"crm": REST, "warehouse": STRIPE},
     {"crm": GITHUB, "warehouse": GITHUB},
+    {"crm": REST, "warehouse": SLACK},
 )
 OPERATIONS = {
     ("crm", REST, "GET", "contacts"): "read",
@@ -22,6 +23,7 @@ OPERATIONS = {
     ("crm", REST, "GET", "invoices"): "read",
     ("warehouse", REST, "POST", "contacts"): "upsert",
     ("crm", SLACK, "GET", "contacts"): "read",
+    ("warehouse", SLACK, "POST", "messages"): "post",
     ("warehouse", STRIPE, "POST", "invoice-drafts"): "stage",
     ("crm", GITHUB, "GET", "issues"): "read",
     ("warehouse", GITHUB, "POST", "issues"): "create",
@@ -30,7 +32,22 @@ OPERATIONS = {
 GITHUB_REPO = "/repos/errand-fixture/demo"
 GITHUB_STATES = {"open", "closed"}
 ORIGINS = {host for _, host, _, _ in OPERATIONS}
-SLACK_SCOPES = {"users:read", "users:read.email"}
+SLACK_SCOPES = {"users:read", "users:read.email", "chat:write", "channels:history"}
+SLACK_POST_SCOPES = {"chat:write"}
+SLACK_HISTORY_SCOPES = {"channels:history"}
+SLACK_CHANNELS = {"C-GENERAL", "C-OTHER", "C-RATE", "C-FLOOD"}
+SLACK_JOINED_CHANNELS = {"C-GENERAL", "C-RATE", "C-FLOOD"}
+SLACK_MAX_ATTEMPTS = 3
+
+
+class Throttled(ValueError):
+    """The vendor throttled the request (HTTP 429 with Retry-After). The
+    contract classifies throttling separately from a generic refusal: the
+    adapter retries a bounded number of times, then surfaces this error."""
+
+    def __init__(self, retry_after):
+        super().__init__(f"Slack throttling: retry after {retry_after}s")
+        self.retry_after = retry_after
 
 
 def wire_key(receipt):
@@ -90,6 +107,77 @@ def read_slack(send):
         if not isinstance(cursor, str) or cursor in seen or len(seen) >= 1024:
             raise ValueError("Invalid Slack continuation")
         seen.add(cursor)
+
+
+def valid_slack_message(row):
+    return (isinstance(row, dict) and set(row) == {"key", "channel", "text"}
+            and all(isinstance(row[k], str) and row[k] for k in ("key", "channel", "text"))
+            and row["channel"].startswith("C"))
+
+
+def slack_history(send, channel):
+    """Channel history over cursor pages, per conversations.history. Used by
+    the write path to search for the business marker before posting."""
+    rows, cursor, seen = [], "", set()
+    while True:
+        query = {"channel": channel, "limit": PAGE_SIZE}
+        if cursor:
+            query["cursor"] = cursor
+        page = send("GET", "/api/conversations.history?" + urlencode(query))
+        if page.get("ok") is not True:
+            if page.get("error") in {"invalid_auth", "token_expired", "missing_scope"}:
+                raise PermissionError("Slack fixture authorization refused")
+            raise ValueError("Slack history request refused")
+        messages = page.get("messages")
+        if not isinstance(messages, list) or not all(
+                isinstance(m, dict) and set(m) == {"ts", "channel", "text"}
+                and m["channel"] == channel and all(isinstance(m[k], str) for k in ("ts", "text"))
+                for m in messages):
+            raise ValueError("Invalid Slack history page")
+        rows.extend(messages)
+        cursor = page["response_metadata"]["next_cursor"]
+        if cursor == "":
+            return rows
+        if not isinstance(cursor, str) or cursor in seen or len(seen) >= 1024:
+            raise ValueError("Invalid Slack continuation")
+        seen.add(cursor)
+
+
+def write_slack(row, send):
+    receipt = json.dumps([SLACK, "messages", row["key"]], separators=(",", ":"))
+    key = wire_key(receipt)
+    marker = github_marker(key)
+    text = row["text"] + "\n" + marker
+    # chat.postMessage accepts no idempotency key, so the adapter owns the
+    # business-key guarantee: search the channel history for the marker
+    # before posting. A replay finds its own message and never re-posts.
+    for message in slack_history(send, row["channel"]):
+        if message["text"].endswith(marker):
+            if message["text"] != text:
+                raise ValueError("Conflicting sandbox effect")
+            return receipt
+    body = json.dumps({"channel": row["channel"], "text": text})
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            reply = send("POST", "/api/chat.postMessage", body, "application/json", key)
+            break
+        except Throttled:
+            if attempt >= SLACK_MAX_ATTEMPTS:
+                raise
+    if reply.get("ok") is not True:
+        error = reply.get("error")
+        if error in {"invalid_auth", "token_expired", "missing_scope"}:
+            raise PermissionError("Slack fixture authorization refused")
+        if error in {"channel_not_found", "not_in_channel"}:
+            raise ValueError(f"Slack post refused: {error}")
+        raise ValueError("Slack post refused")
+    message = reply.get("message")
+    if (reply.get("channel") != row["channel"] or not isinstance(reply.get("ts"), str)
+            or not reply["ts"] or not isinstance(message, dict) or message.get("text") != text):
+        raise ValueError("Unverified Slack message")
+    return receipt
 
 
 def write_row(host, resource, row, send):
@@ -242,6 +330,9 @@ def request(host, method, resource, rows, after, send):
         return read_slack(send) if host == SLACK else read_rest(resource, after or 0, send)
     if host == GITHUB:
         receipts = [write_github(resource, row, send) for row in rows]
+        return {"committed": len(receipts), "receipts": receipts}
+    if host == SLACK:
+        receipts = [write_slack(row, send) for row in rows]
         return {"committed": len(receipts), "receipts": receipts}
     receipts = [write_row(host, resource, row, send) for row in rows]
     return {"committed": len(receipts), "receipts": receipts}

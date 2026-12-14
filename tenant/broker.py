@@ -221,6 +221,10 @@ class Broker:
                 if not isinstance(rows, list) or not rows or not all(
                         sandbox.valid_github_write(resource, row) for row in rows):
                     raise PermissionError("Unclassified GitHub fields")
+            elif adapter and host == sandbox.SLACK:
+                if not isinstance(rows, list) or not rows or not all(
+                        sandbox.valid_slack_message(row) for row in rows):
+                    raise PermissionError("Unclassified Slack fields")
             elif adapter:
                 if not isinstance(rows, list) or not all(sandbox.valid_contact(row) for row in rows):
                     raise PermissionError("Unclassified webhook fields")
@@ -256,6 +260,10 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
+                if adapter and response.status == 429:
+                    retry_after = response.getheader("Retry-After")
+                    response.read()
+                    raise sandbox.Throttled(int(retry_after) if retry_after and retry_after.isdecimal() else 1)
                 if adapter and response.status == 409:
                     raise ValueError("Conflicting sandbox effect")
                 if response.status != 200 and not (adapter and host == sandbox.GITHUB
