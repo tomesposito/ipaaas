@@ -1257,11 +1257,17 @@ def airtable_upsert(db, body, media, preview):
     # existing record's id.
     stored_next, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
     ledger_suffixes = []
-    for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records'",
-                             (AIRTABLE,)):
-        suffix = json.loads(raw)["id"][3:]
-        if suffix.isdecimal() and len(suffix) <= 18:
-            ledger_suffixes.append(int(suffix))
+    for (raw,) in db.execute("SELECT CAST(payload AS BLOB) FROM effects WHERE origin=? "
+                             "AND resource='records'", (AIRTABLE,)):
+        try:
+            saved = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        saved_id = saved.get("id") if isinstance(saved, dict) else None
+        if isinstance(saved_id, str) and saved_id.startswith("rec"):
+            suffix = saved_id[3:]
+            if suffix.isdecimal() and len(suffix) <= 18:
+                ledger_suffixes.append(int(suffix))
     next_suffix = max([int(stored_next) - 1] + ledger_suffixes)
     results = []
     for item in data["records"]:
@@ -1338,6 +1344,15 @@ def serve(handler, path, host):
             return handler.reply({}, 403)
         request = db.execute("INSERT INTO requests VALUES (?,?,?,?,?)", (host, method, handler.path, body, preview))
         db.execute("INSERT INTO wire_headers VALUES (?,?,?)", (request.lastrowid, media, key))
+        if host == AIRTABLE:
+            # Reserve the collection's ids BEFORE the savepoint, so
+            # they survive a dispatch failure; then take the
+            # savepoint the exception boundary below can roll back
+            # to — a failure mid-dispatch (including an operational
+            # error mid-insert) must not commit a partial batch,
+            # while the reservations stay durable.
+            airtable_reserve_raw(db)
+            db.execute("SAVEPOINT dispatch")
         try:
             comment = re.fullmatch(re.escape(GITHUB_REPO) + r"/issues/(\d+)/comments", url.path)
             sheets_get_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
@@ -1388,8 +1403,16 @@ def serve(handler, path, host):
             # Either way the request refuses with 400 and the
             # transaction still commits, so the id reservations made
             # before reconstruction (the raw reservation runs first)
-            # stay durable.
+            # stay durable. For Airtable, the dispatch first rolls
+            # back to its savepoint: an operational error raised
+            # mid-insert must not commit the earlier inserts of the
+            # same call — only the pre-dispatch reservations (taken
+            # before the savepoint) survive.
+            if host == AIRTABLE:
+                db.execute("ROLLBACK TO SAVEPOINT dispatch")
             result, status = {}, 400
+        if host == AIRTABLE:
+            db.execute("RELEASE SAVEPOINT dispatch")
     if status == 429:
         # Slack models throttling as 429 with a Retry-After header, which the
         # handler's JSON-only reply helper cannot express; write it raw.
