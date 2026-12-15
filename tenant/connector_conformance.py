@@ -2027,9 +2027,15 @@ def airtable_connector(e):
     e.broker.connect_reference("warehouse", AIRTABLE)
 
     def record(row):
-        return {"id": "rec" + row["id"], "createdTime": row["updated_at"] + "T00:00:00Z",
-                "fields": {"Name": "Member " + row["id"], "Email": row["email"],
-                           "Updated": row["updated_at"]}}
+        # Served the way the vendor serves: an empty cell is
+        # omitted from the record's fields entirely (rec4 has no
+        # Email), and creation timestamps carry fractional seconds
+        # (rec5) — the adapter must take both shapes as served.
+        fields = {"Name": "Member " + row["id"], "Updated": row["updated_at"]}
+        if row["email"]:
+            fields["Email"] = row["email"]
+        created = row["updated_at"] + ("T00:00:00.000Z" if row["id"] == "5" else "T00:00:00Z")
+        return {"id": "rec" + row["id"], "createdTime": created, "fields": fields}
 
     with connection(e.broker.fixture) as db:
         db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
@@ -2223,6 +2229,18 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 2)")
     assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+    # Retry-After is honored in full, never truncated to a local
+    # cap: with the vendor's documented 30-second cooldown modeled,
+    # the adapter waits the whole delay before its retry.
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT OR REPLACE INTO airtable_meta VALUES ('retry_after', '30')")
+        db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 1)")
+    sleeps = []
+    with patch("time.sleep", sleeps.append):
+        assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+    assert sleeps == [30]
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM airtable_meta WHERE key='retry_after'")
     with connection(e.broker.fixture) as db:
         db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('upsert', 99)")
     try:
@@ -2389,11 +2407,11 @@ def airtable_connector(e):
     # a wire page carrying an unexpected top-level field, and a page
     # that ends the traversal early (dropping its offset while
     # restating the collection version) all refuse the read.
-    drifted = record(dict(id="9", email="drift@example.test", updated_at="2026-01-09"))
+    drifted = record(dict(id="900", email="drift@example.test", updated_at="2026-01-09"))
     drifted["fields"]["Unexpected"] = "x"
     with connection(e.broker.fixture) as db:
         db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
-                   (AIRTABLE, "records", 9, json.dumps(drifted)))
+                   (AIRTABLE, "records", 900, json.dumps(drifted)))
     try:
         call("dispatch", grants, "crm", "GET")
     except ValueError:
@@ -2401,7 +2419,7 @@ def airtable_connector(e):
     else:
         raise AssertionError("Drifted Airtable record accepted")
     with connection(e.broker.fixture) as db:
-        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=9", (AIRTABLE,))
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=900", (AIRTABLE,))
     handler = e.broker.server.RequestHandlerClass
     reply = handler.reply
 
@@ -2433,6 +2451,21 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
+    # The restart discipline inside a write's pre-write traversal:
+    # an offset expiring mid-traversal restarts the traversal, and
+    # the write still lands exactly once — one PATCH, one effect.
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE airtable_meta SET value='1' WHERE key='expire_next'")
+    [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                                   (AIRTABLE,))
+    calls_now = upsert_calls()
+    assert call("dispatch", grants, "warehouse", "POST",
+                [{"key": "expiry-1", "email": "expiry@example.test", "name": "Member 95",
+                  "updated_at": "2026-03-06"}])["committed"] == 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(effects_now + 1,)]
+    assert upsert_calls() == calls_now + 1
+
     return "5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound and the superseded key's replay then acknowledged from the binding history with no PATCH, an 11-record batch refused whole at the vendor's 10-per-request limit in both lanes (no wire PATCH) and a 10-record batch landed in one PATCH (replay no further PATCH), a write for an email whose marked record sits behind an unmarked duplicate refused as ambiguous while another email's write landed, a full-timestamp row wrote and read back cleanly, an expired offset restarted the traversal cleanly (each record once) and endlessly expiring offsets refused after bounded restarts, the base rate limit retried then surfaced as throttling, a read-only PAT could not upsert, rotation/revocation verified (revocation refused writes too), drift + unexpected page field + premature end-of-list rejected"
 
 

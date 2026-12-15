@@ -1300,7 +1300,10 @@ def airtable_send(send, method, path, *args):
     """One Airtable wire call with the rate-limit discipline: the base
     limit (5 requests per second per base, published) arrives as HTTP
     429 with Retry-After, classified as throttling, retried up to
-    AIRTABLE_MAX_ATTEMPTS total tries, then surfaced as Throttled."""
+    AIRTABLE_MAX_ATTEMPTS total tries, then surfaced as Throttled.
+    The delay is honored in full — the vendor documents a 30-second
+    cooldown, and retrying inside it only spends the bounded
+    attempts against a window that has not reopened."""
     attempt = 0
     while True:
         attempt += 1
@@ -1309,7 +1312,7 @@ def airtable_send(send, method, path, *args):
         except Throttled as err:
             if attempt >= AIRTABLE_MAX_ATTEMPTS:
                 raise
-            time.sleep(min(err.retry_after, 2))
+            time.sleep(err.retry_after)
 
 
 def valid_airtable_record(record):
@@ -1326,12 +1329,17 @@ def valid_airtable_record(record):
     if hubspot_stamp_key(record["createdTime"]) is None \
             or "T" not in str(record["createdTime"]):
         return False
-    if not isinstance(fields, dict) or not AIRTABLE_FIELDS <= set(fields) \
+    if not isinstance(fields, dict) or not {"Updated"} <= set(fields) \
             or not set(fields) <= AIRTABLE_FIELDS | {"ErrandEffect", "ErrandEffectHistory"}:
         return False
     if not all(isinstance(v, str) for v in fields.values()):
         return False
-    if not isinstance(fields["Name"], str) or not isinstance(fields["Email"], str) \
+    # The vendor omits empty cells from list responses: a record
+    # whose Email (or Name) is empty arrives without the field at
+    # all, and is normalized to the empty string at projection —
+    # only Updated, which dedupe and supersession order by, must
+    # always be present and canonical.
+    if not isinstance(fields.get("Name", ""), str) or not isinstance(fields.get("Email", ""), str) \
             or hubspot_stamp_key(fields["Updated"]) is None:
         return False
     marker = fields.get("ErrandEffect")
@@ -1477,7 +1485,7 @@ def read_airtable(send):
     winners = {}
     for index, record in enumerate(records):
         fields = record["fields"]
-        row = {"id": record["id"], "email": fields["Email"], "name": fields["Name"],
+        row = {"id": record["id"], "email": fields.get("Email", ""), "name": fields.get("Name", ""),
                "updated_at": fields["Updated"]}
         if not row["email"]:
             winners[("row", index)] = (index, row)
@@ -1524,7 +1532,7 @@ def write_airtable(rows, send):
     by_marker, by_email, by_id, history_owner = {}, {}, {}, {}
     first_by_email, marked_by_email = {}, {}
     for record in existing:
-        email = record["fields"]["Email"]
+        email = record["fields"].get("Email", "")
         first_by_email.setdefault(email, record)
         marker = record["fields"].get("ErrandEffect")
         if marker is not None:
@@ -1557,7 +1565,7 @@ def write_airtable(rows, send):
     # the vendor would refuse the PATCH.
     matches = {}
     for record in existing:
-        matches[record["fields"]["Email"]] = matches.get(record["fields"]["Email"], 0) + 1
+        matches[record["fields"].get("Email", "")] = matches.get(record["fields"].get("Email", ""), 0) + 1
     receipts, plan, acked = [], [], []
     for row in rows:
         if row["email"] in ambiguous:
@@ -1689,7 +1697,7 @@ def write_airtable(rows, send):
                                       or record["createdTime"] != prior["createdTime"]):
                 raise ValueError("Unverified Airtable upsert")
             holder = by_id.get(record["id"])
-            if holder is not None and holder["fields"]["Email"] != row["email"]:
+            if holder is not None and holder["fields"].get("Email", "") != row["email"]:
                 raise ValueError("Unverified Airtable upsert")
             if assigned.setdefault(record["id"], row["email"]) != row["email"]:
                 raise ValueError("Unverified Airtable upsert")

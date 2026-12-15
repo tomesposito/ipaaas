@@ -777,6 +777,17 @@ def airtable_throttled(db, resource):
     return False
 
 
+def airtable_retry_after(db):
+    """The Retry-After the armed rate limit answers with, in
+    seconds: 1 by default, modeled up to the vendor's documented
+    30-second cooldown by a test that arms the meta row."""
+    row = db.execute("SELECT value FROM airtable_meta WHERE key='retry_after'").fetchone()
+    try:
+        return max(1, int(row[0])) if row else 1
+    except (TypeError, ValueError):
+        return 1
+
+
 def airtable_created(updated):
     """The createdTime for a record the upsert creates: the row's
     Updated stamp as a full UTC timestamp — a plain date gains
@@ -1128,7 +1139,7 @@ def airtable_list(db, url):
         return error
     if airtable_throttled(db, "list"):
         return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
-                "retry_after": 1}, 429
+                "retry_after": airtable_retry_after(db)}, 429
     epoch, = db.execute("SELECT value FROM airtable_meta WHERE key='offset_epoch'").fetchone()
     start = 0
     if "offset" in query:
@@ -1212,7 +1223,7 @@ def airtable_upsert(db, body, media, preview):
         return error
     if airtable_throttled(db, "upsert"):
         return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
-                "retry_after": 1}, 429
+                "retry_after": airtable_retry_after(db)}, 429
     # The collection-version precondition: the caller's traversal
     # pinned the fingerprint of the collection it judged from; any
     # change since — a record deleted, replaced, introduced, or
@@ -1226,17 +1237,16 @@ def airtable_upsert(db, body, media, preview):
                           "message": "The collection changed since the traversal"}}, 409
     by_email = {}
     for record in universe:
-        by_email.setdefault(record["fields"]["Email"], record)
+        by_email.setdefault(record["fields"].get("Email"), record)
     # Ambiguity, recomputed inside this transaction (the adapter's
     # traversal-time check is a snapshot; a second marked record for
     # an email, or a marked record that is not the first record for
-    # its email, may have appeared since): the vendor's upsert
-    # merges into the first matching record, so such an email has
-    # no single current binding and an input for it is refused
-    # before anything inserts.
+    # its email, may have appeared since): such an email has no
+    # single current binding to judge an input against, and an
+    # input for it is refused before anything inserts.
     first_by_email, marked_by_email = {}, {}
     for record in universe:
-        email = record["fields"]["Email"]
+        email = record["fields"].get("Email")
         first_by_email.setdefault(email, record)
         if "ErrandEffect" in record["fields"]:
             marked_by_email.setdefault(email, []).append(record)
@@ -1252,7 +1262,7 @@ def airtable_upsert(db, body, media, preview):
     # into it.
     email_counts = {}
     for record in universe:
-        email_counts[record["fields"]["Email"]] = email_counts.get(record["fields"]["Email"], 0) + 1
+        email_counts[record["fields"].get("Email")] = email_counts.get(record["fields"].get("Email"), 0) + 1
     for item in data["records"]:
         if email_counts.get(item["fields"]["Email"], 0) > 1:
             return {"error": {"type": "INVALID_MULTIPLE_MATCHES",
@@ -1288,7 +1298,7 @@ def airtable_upsert(db, body, media, preview):
 
     for record in universe:
         if "ErrandEffect" in record["fields"]:
-            claim(record["fields"]["ErrandEffect"], record["fields"]["Email"])
+            claim(record["fields"]["ErrandEffect"], record["fields"].get("Email"))
         raw_history = record["fields"].get("ErrandEffectHistory")
         if not raw_history:
             continue
@@ -1299,9 +1309,9 @@ def airtable_upsert(db, body, media, preview):
         if isinstance(entries, list):
             for entry in entries:
                 if isinstance(entry, dict) and entry.get("marker"):
-                    claim(entry["marker"], record["fields"]["Email"])
+                    claim(entry["marker"], record["fields"].get("Email"))
                     seeded_bindings.setdefault(entry["marker"],
-                                               (record["fields"]["Email"], entry.get("payload"), record))
+                                               (record["fields"].get("Email"), entry.get("payload"), record))
     # The durable bindings table speaks for bindings whose records
     # may be gone entirely: a marker it names is claimed for its
     # email however the visible collection looks now, and a seeded
