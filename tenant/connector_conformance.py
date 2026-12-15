@@ -1471,6 +1471,26 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot fallback accepted an upsert reply with a foreign contact id")
+    # A pinned snapshot whose member records assign one object id to
+    # two different contacts is contradictory: the fallback refuses
+    # it before any upsert POST, never picking an owner by overwrite.
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(HUBSPOT, "contacts", 30 + i,
+                         json.dumps(contact(dict(id="300", email=f"dup{i}@example.test",
+                                                 updated_at=f"2026-03-1{i}"))))
+                        for i in (1, 2)])
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "dup-1", "email": "dup2@example.test", "name": "Member 62",
+               "updated_at": "2026-03-12"}])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("HubSpot fallback accepted a snapshot with a duplicated object id")
+    assert upsert_posts() == 7
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq>=30", (HUBSPOT,))
     destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
 
     # Rate limits are throttling: armed refusals on the list are

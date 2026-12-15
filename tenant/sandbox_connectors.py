@@ -1002,6 +1002,13 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
         if hashlib.sha256(json.dumps(page["collection_members"]).encode()).hexdigest() \
                 != page["collection_version"]:
             raise ValueError("HubSpot collection members do not match the collection version")
+        if len({member["id"] for member in page["collection_members"]}) \
+                != len(page["collection_members"]):
+            # One object id names one contact: a member sequence that
+            # assigns the same id to two records is contradictory, and
+            # any ownership map built from it would silently pick a
+            # winner — refuse the snapshot before it can back a write.
+            raise ValueError("HubSpot collection members share an object id")
         if version_pin.setdefault("version", page["collection_version"]) != page["collection_version"] \
                 or version_pin.setdefault("members", page["collection_members"]) \
                 != page["collection_members"]:
@@ -1157,8 +1164,11 @@ def write_hubspot(rows, send):
     # the searched objects: under the ceiling fallback the filtered
     # results cover only the target emails, and a reply assigning an
     # unsearched contact's ID must still refuse.
-    member_owner = {member["id"]: member["email"]
-                    for member in snapshot_pin.get("members", [])}
+    member_owner = {}
+    for member in snapshot_pin.get("members", []):
+        if member["id"] in member_owner:
+            raise ValueError("HubSpot collection members share an object id")
+        member_owner[member["id"]] = member["email"]
     receipts, plan, acked = [], [], []
     for row in rows:
         receipt = json.dumps([HUBSPOT, "contacts", row["key"]], separators=(",", ":"))
