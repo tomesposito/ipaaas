@@ -1560,7 +1560,7 @@ def write_airtable(rows, send):
             if visible != fields:
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
-            acked.append((row, fields, receipt))
+            acked.append((row, fields, receipt, found))
             continue
         if marker in history_owner:
             # This key was bound before and is no longer the visible
@@ -1580,7 +1580,7 @@ def write_airtable(rows, send):
             if entries.get(marker) != airtable_payload_digest(fields) or held != offered:
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
-            acked.append((row, fields, receipt))
+            acked.append((row, fields, receipt, current))
             continue
         current = by_email.get(row["email"])
         if current is not None and "ErrandEffect" in current["fields"]:
@@ -1609,22 +1609,30 @@ def write_airtable(rows, send):
         # later one detects a stale ride-along. A batch whose
         # combined size exceeds the vendor's 10-records-per-request
         # limit is therefore refused whole, before any wire call.
-        combined = [(row, fields, receipt, False) for row, fields, receipt in acked] \
-            + [(row, fields, receipt, True) for row, fields, receipt in plan]
+        combined = [(row, fields, receipt, False, bound) for row, fields, receipt, bound in acked] \
+            + [(row, fields, receipt, True, None) for row, fields, receipt in plan]
         if len(combined) > AIRTABLE_BATCH_LIMIT:
             raise ValueError("Airtable batch exceeds the per-request limit")
+        # A ride-along carries the identity of the record the
+        # traversal saw (modeled precondition fields the vendor's
+        # upsert does not have): if that record's id or createdTime
+        # changed before the PATCH, the double refuses the whole
+        # call rather than acknowledging a binding under a different
+        # record than the one the adapter verified.
         body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
                 "records": [{"fields": fields} if is_plan
-                            else {"fields": fields, "errand_require_existing": True}
-                            for _, fields, _, is_plan in combined]}
+                            else {"fields": fields, "errand_require_existing": True,
+                                  "errand_expected_id": bound["id"],
+                                  "errand_expected_created": bound["createdTime"]}
+                            for _, fields, _, is_plan, bound in combined]}
         reply = airtable_send(send, "PATCH", AIRTABLE_PATH,
                               json.dumps(body), "application/json",
-                              wire_key(json.dumps([r for _, _, r, _ in combined], separators=(",", ":"))))
+                              wire_key(json.dumps([r for _, _, r, _, _ in combined], separators=(",", ":"))))
         records = reply.get("records")
         if set(reply) != {"records"} or not isinstance(records, list) or len(records) != len(combined):
             raise ValueError("Unverified Airtable upsert")
         assigned = {}
-        for (row, fields, _, _), record in zip(combined, records):
+        for (row, fields, _, _, _), record in zip(combined, records):
             if not valid_airtable_record(record) or record["fields"] != fields:
                 raise ValueError("Unverified Airtable upsert")
             prior = by_email.get(row["email"])
