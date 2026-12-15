@@ -1325,7 +1325,7 @@ def valid_airtable_record(record):
             or "T" not in str(record["createdTime"]):
         return False
     if not isinstance(fields, dict) or not AIRTABLE_FIELDS <= set(fields) \
-            or not set(fields) <= AIRTABLE_FIELDS | {"ErrandEffect"}:
+            or not set(fields) <= AIRTABLE_FIELDS | {"ErrandEffect", "ErrandEffectHistory"}:
         return False
     if not all(isinstance(v, str) for v in fields.values()):
         return False
@@ -1333,7 +1333,47 @@ def valid_airtable_record(record):
             or hubspot_stamp_key(fields["Updated"]) is None:
         return False
     marker = fields.get("ErrandEffect")
-    return marker is None or HUBSPOT_MARKER.fullmatch(marker) is not None
+    if marker is not None and HUBSPOT_MARKER.fullmatch(marker) is None:
+        return False
+    history = fields.get("ErrandEffectHistory")
+    if history is not None:
+        # Modeled aid (Airtable records carry no such field; the
+        # double synthesizes it on list responses, in the same
+        # pattern as HubSpot's binding history in C-05): every marker
+        # ever bound for this record's email, in binding order, each
+        # with the digest of the payload it was bound to. Without it
+        # a list could expose only the current marker, and a
+        # historical binding's replay could never be told from a new
+        # occurrence. It is a JSON string because Airtable field
+        # values here are text.
+        if marker is None:
+            return False
+        try:
+            entries = json.loads(history)
+        except ValueError:
+            return False
+        if not isinstance(entries, list) or not entries \
+                or any(not isinstance(entry, dict) or set(entry) != {"marker", "payload"}
+                       or HUBSPOT_MARKER.fullmatch(str(entry["marker"])) is None
+                       or HUBSPOT_MARKER.fullmatch(str(entry["payload"])) is None
+                       for entry in entries):
+            return False
+        if entries[-1]["marker"] != marker:
+            return False
+    return True
+
+
+def airtable_payload_digest(fields):
+    """Digest of an Airtable payload: the fields minus the marker
+    and the modeled history — what a binding in the history commits
+    to, and what a replay must match to be acknowledged from it."""
+    bound = {k: v for k, v in fields.items() if k not in ("ErrandEffect", "ErrandEffectHistory")}
+    return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
+
+
+def airtable_history(record):
+    raw = record["fields"].get("ErrandEffectHistory")
+    return json.loads(raw) if raw is not None else []
 
 
 def airtable_traversal(send):
@@ -1458,55 +1498,104 @@ def write_airtable(rows, send):
     A differing payload for an email this connector already wrote
     lands only when strictly newer; a stale one is refused."""
     existing = airtable_records(send)
-    by_marker, by_email, by_id = {}, {}, {}
+    by_marker, by_email, by_id, history_owner = {}, {}, {}, {}
     for record in existing:
         marker = record["fields"].get("ErrandEffect")
         if marker is not None:
+            # One marker names one binding: the same marker on two
+            # records is a corrupted destination, never a replay to
+            # acknowledge from whichever record happens to be last.
+            if marker in by_marker:
+                raise ValueError("Conflicting sandbox effect")
             by_marker[marker] = record
+        for entry in airtable_history(record):
+            if entry["marker"] in history_owner \
+                    and history_owner[entry["marker"]] != record["fields"]["Email"]:
+                raise ValueError("Conflicting sandbox effect")
+            history_owner[entry["marker"]] = record["fields"]["Email"]
         by_email.setdefault(record["fields"]["Email"], record)
         by_id[record["id"]] = record
-    receipts, plan = [], []
+    receipts, plan, acked = [], [], []
     for row in rows:
         receipt = json.dumps([AIRTABLE, "records", row["key"]], separators=(",", ":"))
         marker = wire_key(receipt)
         fields = airtable_fields(row, marker)
         found = by_marker.get(marker)
         if found is not None:
-            if found["fields"] != fields:
+            visible = {k: v for k, v in found["fields"].items() if k != "ErrandEffectHistory"}
+            if visible != fields:
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
+            acked.append((row, fields, receipt))
+            continue
+        if marker in history_owner:
+            # This key was bound before and is no longer the visible
+            # marker. Acknowledgment from the binding history needs
+            # both proofs: the offered payload is the one this key
+            # was bound to (its digest in the history), and that
+            # payload is still exactly what the record for this email
+            # holds. A marker bound under another email is a
+            # conflict outright.
+            if history_owner[marker] != row["email"]:
+                raise ValueError("Conflicting sandbox effect")
+            current = by_email[row["email"]]
+            entries = {entry["marker"]: entry["payload"] for entry in airtable_history(current)}
+            held = {k: v for k, v in current["fields"].items()
+                    if k not in ("ErrandEffect", "ErrandEffectHistory")}
+            offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
+            if entries.get(marker) != airtable_payload_digest(fields) or held != offered:
+                raise ValueError("Conflicting sandbox effect")
+            receipts.append(receipt)
+            acked.append((row, fields, receipt))
             continue
         current = by_email.get(row["email"])
         if current is not None and "ErrandEffect" in current["fields"]:
-            held = {k: v for k, v in current["fields"].items() if k != "ErrandEffect"}
+            held = {k: v for k, v in current["fields"].items()
+                    if k not in ("ErrandEffect", "ErrandEffectHistory")}
             offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
             if held != offered and hubspot_stamp_key(row["updated_at"]) \
                     <= hubspot_stamp_key(current["fields"]["Updated"]):
                 raise ValueError("Conflicting sandbox effect")
         plan.append((row, fields, receipt))
         receipts.append(receipt)
-    assigned = {}
-    for start in range(0, len(plan), AIRTABLE_BATCH_LIMIT):
-        chunk = plan[start:start + AIRTABLE_BATCH_LIMIT]
-        body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
-                "records": [{"fields": fields} for _, fields, _ in chunk]}
-        reply = airtable_send(send, "PATCH", AIRTABLE_PATH,
-                              json.dumps(body), "application/json",
-                              wire_key(json.dumps([r for _, _, r in chunk], separators=(",", ":"))))
-        records = reply.get("records")
-        if set(reply) != {"records"} or not isinstance(records, list) or len(records) != len(chunk):
-            raise ValueError("Unverified Airtable upsert")
-        for (row, fields, _), record in zip(chunk, records):
-            if not valid_airtable_record(record) or record["fields"] != fields:
+    if plan:
+        projected = len(existing) + sum(1 for row, _, _ in plan if row["email"] not in by_email)
+        if projected > AIRTABLE_TRAVERSAL_LIMIT:
+            raise ValueError("Airtable collection would exceed the traversal limit")
+        # Already-bound rows ride along as flagged inputs whenever
+        # the batch also writes: on their own they need no wire call,
+        # but in a mixed batch the upsert transaction is the only
+        # place their continued currency can be revalidated — an
+        # occurrence superseded after the traversal must refuse the
+        # whole batch, not be acknowledged from stale results while
+        # the fresh rows commit around it.
+        combined = [(row, fields, receipt, True) for row, fields, receipt in plan] \
+            + [(row, fields, receipt, False) for row, fields, receipt in acked]
+        for start in range(0, len(combined), AIRTABLE_BATCH_LIMIT):
+            chunk = combined[start:start + AIRTABLE_BATCH_LIMIT]
+            body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
+                    "records": [{"fields": fields} if is_plan
+                                else {"fields": fields, "errand_require_existing": True}
+                                for _, fields, _, is_plan in chunk]}
+            reply = airtable_send(send, "PATCH", AIRTABLE_PATH,
+                                  json.dumps(body), "application/json",
+                                  wire_key(json.dumps([r for _, _, r, _ in chunk], separators=(",", ":"))))
+            records = reply.get("records")
+            if set(reply) != {"records"} or not isinstance(records, list) or len(records) != len(chunk):
                 raise ValueError("Unverified Airtable upsert")
-            prior = by_email.get(row["email"])
-            if prior is not None and record["id"] != prior["id"]:
-                raise ValueError("Unverified Airtable upsert")
-            holder = by_id.get(record["id"])
-            if holder is not None and holder["fields"]["Email"] != row["email"]:
-                raise ValueError("Unverified Airtable upsert")
-            if assigned.setdefault(record["id"], row["email"]) != row["email"]:
-                raise ValueError("Unverified Airtable upsert")
+            assigned = {}
+            for (row, fields, _, _), record in zip(chunk, records):
+                if not valid_airtable_record(record) or record["fields"] != fields:
+                    raise ValueError("Unverified Airtable upsert")
+                prior = by_email.get(row["email"])
+                if prior is not None and (record["id"] != prior["id"]
+                                          or record["createdTime"] != prior["createdTime"]):
+                    raise ValueError("Unverified Airtable upsert")
+                holder = by_id.get(record["id"])
+                if holder is not None and holder["fields"]["Email"] != row["email"]:
+                    raise ValueError("Unverified Airtable upsert")
+                if assigned.setdefault(record["id"], row["email"]) != row["email"]:
+                    raise ValueError("Unverified Airtable upsert")
     return {"committed": len(receipts), "receipts": receipts}
 
 

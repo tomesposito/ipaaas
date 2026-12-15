@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 from database import connection
 import reference_connectors as reference
 from sandbox_connectors import (AIRTABLE, AIRTABLE_BASE, AIRTABLE_FIELDS, AIRTABLE_KEY_FIELD,
-                                AIRTABLE_PATH, AIRTABLE_TABLE, GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
+                                AIRTABLE_PATH, AIRTABLE_TABLE, airtable_payload_digest,
+                                GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
                                 HUBSPOT_CONTACT_PROPERTIES, hubspot_stamp_key, REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
                                 SLACK, STRIPE, STRIPE_READ_RESOURCES, SLACK_CHANNELS,
@@ -766,23 +767,44 @@ def airtable_throttled(db, resource):
     return False
 
 
+def airtable_created(updated):
+    """The createdTime for a record the upsert creates: the row's
+    Updated stamp as a full UTC timestamp — a plain date gains
+    midnight, a full timestamp is used as-is (never suffixed twice)."""
+    return updated if "T" in updated else updated + "T00:00:00Z"
+
+
 def airtable_universe(db):
     """The double's records: the seeded source rows with the upsert
     effects applied in ledger order — an effect replaces the first
     record carrying its key-field (Email) value, keeping that
-    record's id and createdTime, or appends a new record."""
+    record's id and createdTime, or appends a new record. A record
+    this connector has written also carries the modeled
+    ErrandEffectHistory field: every marker ever bound for its
+    email, in binding order, each with the digest of the payload it
+    was bound to (a modeled aid, as with HubSpot's binding history
+    in C-05 — Airtable records carry no such field, and without it a
+    list could expose only the current marker)."""
     records = [json.loads(raw) for (raw,) in db.execute(
         "SELECT payload FROM source_rows WHERE origin=? AND resource='records' ORDER BY seq", (AIRTABLE,))]
+    history = {}
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                              "ORDER BY rowid", (AIRTABLE,)):
         saved = json.loads(raw)
+        email = saved["fields"]["Email"]
+        history.setdefault(email, []).append(
+            {"marker": saved["fields"]["ErrandEffect"],
+             "payload": airtable_payload_digest(saved["fields"])})
+        merged = {"id": saved["id"], "createdTime": saved["createdTime"],
+                  "fields": dict(saved["fields"], ErrandEffectHistory=json.dumps(history[email]))}
         for index, record in enumerate(records):
-            if record["fields"]["Email"] == saved["fields"]["Email"]:
-                records[index] = {"id": record["id"], "createdTime": record["createdTime"],
-                                  "fields": saved["fields"]}
+            if record["fields"]["Email"] == email:
+                merged["id"] = record["id"]
+                merged["createdTime"] = record["createdTime"]
+                records[index] = merged
                 break
         else:
-            records.append(saved)
+            records.append(merged)
     return records
 
 
@@ -856,7 +878,10 @@ def airtable_upsert(db, body, media, preview):
         return {}, 400
     for item in data["records"]:
         fields = item.get("fields") if isinstance(item, dict) else None
-        if not isinstance(item, dict) or set(item) != {"fields"} or not isinstance(fields, dict) \
+        if not isinstance(item, dict) or not {"fields"} <= set(item) \
+                <= {"fields", "errand_require_existing"} \
+                or ("errand_require_existing" in item and item["errand_require_existing"] is not True) \
+                or not isinstance(fields, dict) \
                 or set(fields) != AIRTABLE_FIELDS | {"ErrandEffect"} \
                 or not all(isinstance(v, str) and v for v in fields.values()) \
                 or "@" not in fields["Email"] or hubspot_stamp_key(fields["Updated"]) is None \
@@ -872,6 +897,18 @@ def airtable_upsert(db, body, media, preview):
     by_email = {}
     for record in universe:
         by_email.setdefault(record["fields"]["Email"], record)
+    # The latest binding per email, from the ledger: the occurrence
+    # the destination currently holds for that email, chosen by
+    # parsed stamp then ledger order, as in the universe merge.
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    latest = {}
+    for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
+                                 "AND resource='records' ORDER BY rowid", (AIRTABLE,)):
+        saved = json.loads(raw)
+        stamp = hubspot_stamp_key(saved["fields"]["Updated"]) or epoch
+        prior = latest.get(saved["fields"]["Email"])
+        if prior is None or (stamp, rowid) > (prior[0], prior[1]):
+            latest[saved["fields"]["Email"]] = (stamp, rowid, saved)
     # Validate the whole batch against the marker ledger and the
     # destination's current state before any insert: a conflict on a
     # later input must not leave earlier inputs committed.
@@ -885,19 +922,41 @@ def airtable_upsert(db, body, media, preview):
                               "message": "Conflicting occurrences in one batch"}}, 409
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                            "AND business_key=?", (AIRTABLE, "marker:" + marker)).fetchone()
-        if prior and json.loads(prior[0])["fields"] != fields:
+        if item.get("errand_require_existing") is True and not prior:
+            # A ride-along row asserts a binding the caller's
+            # traversal already proved. If it is not in the ledger
+            # now, it vanished after the traversal: refuse the whole
+            # call rather than silently recreating it.
             return {"error": {"type": "CONFLICTING_EFFECT",
-                              "message": "Conflicting effect for this key"}}, 409
-        if not prior:
-            current = by_email.get(fields["Email"])
-            if current is not None and "ErrandEffect" in current["fields"] \
-                    and current["fields"]["ErrandEffect"] != marker:
-                held = {k: v for k, v in current["fields"].items() if k != "ErrandEffect"}
+                              "message": "Required binding missing for this key"}}, 409
+        if prior:
+            if json.loads(prior[0])["fields"] != fields:
+                return {"error": {"type": "CONFLICTING_EFFECT",
+                                  "message": "Conflicting effect for this key"}}, 409
+            # An exact replay is a replay only while its occurrence
+            # is still what the destination holds: if a strictly
+            # newer differing occurrence has superseded it since the
+            # caller's traversal, the batch must not be acknowledged
+            # under a receipt whose data is no longer in place.
+            current = latest.get(fields["Email"])
+            if current is not None \
+                    and current[2]["fields"]["ErrandEffect"] != marker:
+                held = {k: v for k, v in current[2]["fields"].items() if k != "ErrandEffect"}
                 offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
-                if held != offered and (hubspot_stamp_key(fields["Updated"])
-                                        <= hubspot_stamp_key(current["fields"]["Updated"])):
+                if held != offered and current[0] >= (hubspot_stamp_key(fields["Updated"]) or epoch):
                     return {"error": {"type": "CONFLICTING_EFFECT",
-                                      "message": "Superseded effect for this email"}}, 409
+                                      "message": "Superseded effect for this key"}}, 409
+            continue
+        current = by_email.get(fields["Email"])
+        if current is not None and "ErrandEffect" in current["fields"] \
+                and current["fields"]["ErrandEffect"] != marker:
+            held = {k: v for k, v in current["fields"].items()
+                    if k not in ("ErrandEffect", "ErrandEffectHistory")}
+            offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
+            if held != offered and (hubspot_stamp_key(fields["Updated"])
+                                    <= hubspot_stamp_key(current["fields"]["Updated"])):
+                return {"error": {"type": "CONFLICTING_EFFECT",
+                                  "message": "Superseded effect for this email"}}, 409
     suffixes = [int(record["id"][3:]) for record in universe if record["id"][3:].isdecimal()]
     next_suffix = max(suffixes, default=0)
     results = []
@@ -913,10 +972,18 @@ def airtable_upsert(db, body, media, preview):
         if existing is not None:
             record = {"id": existing["id"], "createdTime": existing["createdTime"],
                       "fields": fields}
+        elif preview:
+            # A preview must not consume the durable id sequence, and
+            # separate preview chunks cannot see each other's
+            # would-be records: derive the would-be id from the
+            # email, so every chunk of one preview agrees and no two
+            # new emails collide. Dispatch assigns the numeric id.
+            record = {"id": "recp" + hashlib.sha256(fields["Email"].encode()).hexdigest()[:10],
+                      "createdTime": airtable_created(fields["Updated"]), "fields": fields}
         else:
             next_suffix += 1
-            record = {"id": f"rec{next_suffix}", "createdTime": fields["Updated"] + "T00:00:00Z",
-                      "fields": fields}
+            record = {"id": f"rec{next_suffix}",
+                      "createdTime": airtable_created(fields["Updated"]), "fields": fields}
         if not preview:
             db.execute("INSERT INTO effects VALUES (?,?,?,?)",
                        (AIRTABLE, "records", key, json.dumps(record, sort_keys=True)))

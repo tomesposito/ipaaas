@@ -2164,6 +2164,13 @@ def airtable_connector(e):
         assert "Conflicting" in str(err)
     else:
         raise AssertionError("Bound Airtable key reused under another email")
+    # A key whose binding was superseded by an identical payload
+    # under a new key is acknowledged from the binding history the
+    # list exposes — its data is exactly what the record still
+    # holds — with no further PATCH.
+    assert call("dispatch", grants, "warehouse", "POST", [v2]) == \
+        {"committed": 1, "receipts": ['["airtable.test","records","ver-2"]']}
+    assert upsert_calls() == calls_now + 1
 
     # Expired offset mid-traversal: the traversal restarts from the
     # beginning (never resumes mid-way) and the read still ends with
@@ -2211,6 +2218,33 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM airtable_rate")
 
+    # A batch larger than the vendor's 10-records-per-request limit
+    # is chunked: a preview validates all 11 rows across two PATCHes
+    # and lands nothing; dispatch lands each record once across two
+    # PATCHes; a replay is acknowledged with no further PATCH.
+    chunk = [{"key": f"chunk-{i}", "email": f"chunk{i}@example.test", "name": f"Member C{i}",
+              "updated_at": f"2026-02-{i:02d}"} for i in range(1, 12)]
+    assert call("build", grants, "warehouse", "POST", chunk)["committed"] == 11
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(7,)]
+    calls_now = upsert_calls()
+    assert call("dispatch", grants, "warehouse", "POST", chunk)["committed"] == 11
+    assert upsert_calls() == calls_now + 2
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(18,)]
+    assert call("dispatch", grants, "warehouse", "POST", chunk)["committed"] == 11
+    assert upsert_calls() == calls_now + 2
+    # A row whose Updated stamp is a full UTC timestamp writes and
+    # reads back cleanly: the created record's createdTime is that
+    # stamp, not a date with a second timestamp suffixed.
+    stamp_row = {"key": "stamp-1", "email": "stamp@example.test", "name": "Member 92",
+                 "updated_at": "2026-03-05T10:30:00Z"}
+    assert call("dispatch", grants, "warehouse", "POST", [stamp_row])["committed"] == 1
+    stamped = [r for r in call("dispatch", grants, "crm", "GET")["rows"]
+               if r["email"] == "stamp@example.test"]
+    assert stamped == [{"id": stamped[0]["id"], "email": "stamp@example.test",
+                        "name": "Member 92", "updated_at": "2026-03-05T10:30:00Z"}]
+
     # Auth at the vendor: a read-only PAT cannot upsert (403 surfaced
     # as a refusal) while reads still work.
     with connection(e.broker.fixture) as db:
@@ -2219,7 +2253,7 @@ def airtable_connector(e):
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "scope-1", "email": "scope@example.test", "name": "Member 91",
                "updated_at": "2026-03-02"}])
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 18
     with connection(e.broker.fixture) as db:
         db.execute("UPDATE airtable_access SET scopes='data.records:read data.records:write'")
 
@@ -2246,6 +2280,10 @@ def airtable_connector(e):
     e.broker.revoke_airtable()
     with refused():
         call("dispatch", grants, "crm", "GET")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "revoked-1", "email": "revoked@example.test", "name": "Member 93",
+               "updated_at": "2026-03-03"}])
     stale_bearer(current)
     with refused():
         e.broker.rotate_airtable()
@@ -2301,7 +2339,7 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, an expired offset restarted the traversal cleanly (each record once) and endlessly expiring offsets refused after bounded restarts, the base rate limit retried then surfaced as throttling, a read-only PAT could not upsert, rotation/revocation verified, drift + unexpected page field + premature end-of-list rejected"
+    return "5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound and the superseded key's replay then acknowledged from the binding history with no PATCH, an 11-record batch chunked at the vendor's 10-per-request limit in preview and dispatch (preview zero effects, replay no further PATCH), a full-timestamp row wrote and read back cleanly, an expired offset restarted the traversal cleanly (each record once) and endlessly expiring offsets refused after bounded restarts, the base rate limit retried then surfaced as throttling, a read-only PAT could not upsert, rotation/revocation verified (revocation refused writes too), drift + unexpected page field + premature end-of-list rejected"
 
 
 CASES = (
