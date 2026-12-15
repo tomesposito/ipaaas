@@ -767,6 +767,19 @@ def sheets_connector(e):
             pass
         else:
             raise AssertionError("Sheets append acknowledged against the wrong range")
+    def zero_range(handler, value, code=200):
+        if handler.path.startswith("/v4/spreadsheets/") and ":append" in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("updates"), dict):
+            value = dict(value, tableRange="Appends!A1:E0",
+                         updates=dict(value["updates"], updatedRange="Appends!A0:E0"))
+        reply(handler, value, code)
+    with patch.object(handler, "reply", zero_range):
+        try:
+            call("dispatch", grants, "warehouse", "POST", [dict(fresh, key="range-2")])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Sheets append acknowledged against a row-zero range")
     def restated_total(handler, value, code=200):
         if handler.path.startswith("/v4/spreadsheets/") and "offset=2" in handler.path \
                 and isinstance(value, dict) and "total_rows" in value:

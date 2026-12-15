@@ -498,8 +498,8 @@ def write_sheets(row, send):
                         + urlencode({"valueInputOption": "RAW"}),
                         body, "application/json", key)
     updates = reply.get("updates")
-    table = re.fullmatch(re.escape(row["sheet"]) + r"!A1:E([0-9]+)", reply.get("tableRange") or "")
-    updated = re.fullmatch(re.escape(row["sheet"]) + r"!A([0-9]+):E([0-9]+)",
+    table = re.fullmatch(re.escape(row["sheet"]) + r"!A1:E([1-9][0-9]*)", reply.get("tableRange") or "")
+    updated = re.fullmatch(re.escape(row["sheet"]) + r"!A([1-9][0-9]*):E([1-9][0-9]*)",
                            (updates or {}).get("updatedRange") or "") \
         if isinstance(updates, dict) else None
     if (reply.get("spreadsheetId") != SHEETS_SPREADSHEET
