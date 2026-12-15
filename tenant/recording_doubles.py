@@ -586,6 +586,14 @@ def hubspot_search(db, body, media):
         return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
     result["total"] = len(universe)
     result["collection_version"] = collection_version
+    # A second modeled fingerprint, over the MATCHED result set
+    # (after filtering, before the ceiling truncation): the adapter
+    # recomputes it over the objects it accumulated, so a response
+    # serving stale objects under the genuine collection version is
+    # still caught — for filtered searches too, whose accumulated
+    # set is not the whole collection.
+    result["result_version"] = hashlib.sha256(
+        json.dumps(universe, sort_keys=True).encode()).hexdigest()
     if len(universe) > int(limit):
         # Modeled aid (HubSpot's real responses carry no such field):
         # marks that paging stopped at the search ceiling, so the

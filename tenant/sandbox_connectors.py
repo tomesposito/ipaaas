@@ -967,6 +967,7 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
         marker_owners = {}
     if version_pin is None:
         version_pin = {}
+    result_version = None
     effected = {}
     while True:
         body = {"filterGroups": filter_groups, "properties": list(HUBSPOT_CONTACT_PROPERTIES),
@@ -977,9 +978,12 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
                             json.dumps(body), "application/json")
         results, paging = page.get("results"), page.get("paging")
         if type(page.get("total")) is not int or page["total"] < 0 or not isinstance(results, list) \
-                or not set(page) <= {"total", "results", "paging", "search_capped", "collection_version"} \
+                or not set(page) <= {"total", "results", "paging", "search_capped",
+                                      "collection_version", "result_version"} \
                 or not (isinstance(page.get("collection_version"), str)
                         and HUBSPOT_MARKER.fullmatch(page["collection_version"])) \
+                or not (isinstance(page.get("result_version"), str)
+                        and HUBSPOT_MARKER.fullmatch(page["result_version"])) \
                 or ("search_capped" in page and page["search_capped"] is not True) \
                 or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
                                                and isinstance(paging["next"], dict)
@@ -988,6 +992,10 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
             raise ValueError("Invalid HubSpot search page")
         if version_pin.setdefault("version", page["collection_version"]) != page["collection_version"]:
             raise ValueError("HubSpot collection changed during traversal")
+        if result_version is None:
+            result_version = page["result_version"]
+        elif page["result_version"] != result_version:
+            raise ValueError("HubSpot search results changed during traversal")
         if total is None:
             total = page["total"]
             if total > HUBSPOT_SEARCH_LIMIT:
@@ -1005,6 +1013,9 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
             raise SearchCeiling("HubSpot search total exceeds the documented completeness limit")
         if not results:
             if total == 0 and after is None and "paging" not in page:
+                if hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest() \
+                        != result_version:
+                    raise ValueError("HubSpot search does not reconcile with the result version")
                 return objects
             raise ValueError("Empty HubSpot search page during traversal")
         if len(results) > PAGE_SIZE or ("paging" in page and len(results) != PAGE_SIZE):
@@ -1034,6 +1045,14 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
         if "paging" not in page:
             if len(objects) != total:
                 raise ValueError("HubSpot search does not reconcile with the declared total")
+            # Terminal reconciliation, mirroring the list: the
+            # accumulated objects must reproduce the pinned result
+            # fingerprint exactly. A response serving a stale object
+            # under the genuine collection version and total is
+            # caught here, not acknowledged.
+            if hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest() \
+                    != result_version:
+                raise ValueError("HubSpot search does not reconcile with the result version")
             return objects
         if len(objects) == total:
             raise ValueError("HubSpot search continues past the declared total")
