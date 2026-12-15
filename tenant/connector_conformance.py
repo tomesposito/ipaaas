@@ -1480,7 +1480,10 @@ def hubspot_connector(e):
                                        AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
                                  (HUBSPOT,))
     destination(e, "INSERT OR REPLACE INTO hubspot_rate VALUES ('contacts', 2)")
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 7
+    # 8, not 7: the foreign-ID case above landed its effect at the
+    # double before the forged reply was refused (a retry finds the
+    # marker bound and acknowledges with the true ID).
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 8
     [(after_gets,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET'
                                         AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
                                   (HUBSPOT,))
@@ -1492,13 +1495,13 @@ def hubspot_connector(e):
         assert err.retry_after == 1
     else:
         raise AssertionError("Unbounded HubSpot throttling not surfaced")
-    assert upsert_posts() == 6
+    assert upsert_posts() == 7
     destination(e, "DELETE FROM hubspot_rate WHERE resource='search'")
     assert call("dispatch", grants, "warehouse", "POST", [fresh])["committed"] == 1
-    assert upsert_posts() == 6
+    assert upsert_posts() == 7
 
     settled = call("dispatch", grants, "crm", "GET")["expected"]
-    assert settled == 7
+    assert settled == 8
 
     # OAuth scopes at the vendor: a read-only access token cannot
     # upsert; an expired token cannot read until the broker's refresh
@@ -1790,10 +1793,11 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot sync wrote against a malformed search total")
-    # Six landed upserts (sync, batch-2, ver-1, ver-2, ver-3,
-    # gate-1) plus the one wire POST the vendor itself refused on
-    # scope in the auth segment.
-    assert upsert_posts() == 7
+    # Seven landed upserts (sync, batch-2, ver-1, ver-2, ver-3,
+    # gate-1, fb-2 — the foreign-ID case landed before its forged
+    # reply was refused) plus the one wire POST the vendor itself
+    # refused on scope in the auth segment.
+    assert upsert_posts() == 8
 
     def shared_id(handler, value, code=200):
         if handler.path == "/crm/v3/objects/contacts/batch/upsert" and isinstance(value, dict) \
