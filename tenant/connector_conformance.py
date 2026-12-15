@@ -1570,6 +1570,25 @@ def hubspot_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM source_rows WHERE origin=? AND seq=7", (HUBSPOT,))
 
+    def drifted_marker_object(handler, value, code=200):
+        if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
+                and isinstance(value.get("results"), list):
+            results = []
+            for obj in value["results"]:
+                if "errand_effect" in obj.get("properties", {}):
+                    obj = dict(obj, properties=dict(obj["properties"], firstname="Other"))
+                results.append(obj)
+            value = dict(value, results=results)
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", drifted_marker_object):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot object drifted under a genuine marker accepted")
+
     def dropped_history(handler, value, code=200):
         if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
                 and isinstance(value.get("results"), list) \
@@ -1834,6 +1853,31 @@ def hubspot_connector(e):
         else:
             raise AssertionError("Mixed HubSpot batch acknowledged a superseded replay")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now + 1,)]
+    # A ride-along binding that vanishes after the search is never
+    # silently recreated: the flagged input makes the double refuse
+    # the whole mixed batch, and the fresh row does not commit.
+    deleted = []
+
+    def vanishing_upsert(db, body, media, preview):
+        if not deleted:
+            deleted.append(1)
+            db.execute("DELETE FROM effects WHERE origin=? AND business_key=?",
+                       (HUBSPOT, "marker:" + gate2_marker))
+        return real_upsert(db, body, media, preview)
+
+    [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,))
+    with patch.object(recording_doubles, "hubspot_upsert", vanishing_upsert):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "gate-2", "email": "g@example.test", "name": "Member 9b",
+                   "updated_at": "2026-01-10"},
+                  {"key": "vanish-fresh", "email": "vanish@example.test", "name": "Member 83",
+                   "updated_at": "2026-04-04"}])
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Vanished HubSpot binding silently recreated")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now - 1,)]
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording

@@ -598,7 +598,9 @@ def hubspot_upsert(db, body, media, preview):
         return {}, 400
     for item in data["inputs"]:
         props = item.get("properties") if isinstance(item, dict) else None
-        if not isinstance(item, dict) or set(item) != {"idProperty", "id", "properties"} \
+        if not isinstance(item, dict) or not {"idProperty", "id", "properties"} <= set(item) \
+                <= {"idProperty", "id", "properties", "errand_require_existing"} \
+                or ("errand_require_existing" in item and item["errand_require_existing"] is not True) \
                 or item["idProperty"] != "email" or not isinstance(props, dict) \
                 or set(props) != set(HUBSPOT_CONTACT_PROPERTIES) | {"errand_effect"} \
                 or not all(isinstance(v, str) for v in props.values()) \
@@ -631,6 +633,12 @@ def hubspot_upsert(db, body, media, preview):
         props = item["properties"]
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
                            "AND business_key=?", (HUBSPOT, "marker:" + props["errand_effect"])).fetchone()
+        if item.get("errand_require_existing") is True and not prior:
+            # A ride-along row asserts a binding the caller's search
+            # already proved. If it is not in the ledger now, it
+            # vanished after the search: refuse the whole call
+            # rather than silently recreating it as a new effect.
+            return {"status": "error", "message": "Required binding missing for this key"}, 409
         if prior:
             saved = json.loads(prior[0])
             if saved["email"] != props["email"] or saved["properties"] != props:

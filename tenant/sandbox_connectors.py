@@ -774,8 +774,20 @@ def valid_hubspot_object(resource, obj):
                 and HUBSPOT_MARKER.fullmatch(props["errand_effect"])):
             return False
         keys.add("errand_effect")
-    return (set(props) == keys and all(isinstance(props[k], str) for k in keys)
-            and props["hs_lastmodifieddate"] == obj["updatedAt"])
+    if not (set(props) == keys and all(isinstance(props[k], str) for k in keys)
+            and props["hs_lastmodifieddate"] == obj["updatedAt"]):
+        return False
+    if resource == "contacts" and "errand_effect" in props:
+        # The current marker's recorded binding digest must match
+        # the object's own properties: an object whose data drifted
+        # while keeping a genuine marker and history (a changed
+        # firstname under the original marker) is not evidence for
+        # the payload it now carries.
+        recorded = {entry["marker"]: entry["payload"]
+                    for entry in obj.get("errand_effect_history", [])}
+        if recorded.get(props["errand_effect"]) != hubspot_payload_digest(props):
+            return False
+    return True
 
 
 def check_marker_ownership(owners, obj):
@@ -903,7 +915,7 @@ def read_hubspot(resource, send):
     return dict(rows=rows, expected=len(rows))
 
 
-def hubspot_search(send, email=None):
+def hubspot_search(send, email=None, marker_owners=None):
     """Traverse the contacts search API, optionally filtered to one
     email (an EQ filter group, as the vendor's search supports).
     Search declares a total on every page: the first page pins it, a
@@ -915,7 +927,8 @@ def hubspot_search(send, email=None):
     filter_groups = [] if email is None else [
         {"filters": [{"propertyName": "email", "operator": "EQ", "value": email}]}]
     objects, seen, after, total = [], {}, None, None
-    marker_owners = {}
+    if marker_owners is None:
+        marker_owners = {}
     while True:
         body = {"filterGroups": filter_groups, "properties": list(HUBSPOT_CONTACT_PROPERTIES),
                 "limit": PAGE_SIZE}
@@ -1023,8 +1036,9 @@ def write_hubspot(rows, send):
         # target whose own result set exceeds the ceiling still
         # refuses, through the same SearchCeiling.
         existing = []
+        shared_owners = {}
         for target in sorted({row["email"] for row in rows}):
-            existing.extend(hubspot_search(send, target))
+            existing.extend(hubspot_search(send, target, shared_owners))
     by_marker, by_email, by_id = {}, {}, {}
     for obj in existing:
         marker = obj["properties"].get("errand_effect")
@@ -1096,7 +1110,13 @@ def write_hubspot(rows, send):
         # fresh rows commit around it.
         combined = plan + acked
         inputs = [{"idProperty": "email", "id": row["email"], "properties": props}
-                  for row, props, _ in combined]
+                  for row, props, _ in plan]
+        # Ridden rows are flagged with a modeled field (the vendor's
+        # batch upsert has no such flag): the double must find the
+        # exact binding already in its ledger and never recreate a
+        # binding that vanished after the search.
+        inputs += [{"idProperty": "email", "id": row["email"], "properties": props,
+                    "errand_require_existing": True} for row, props, _ in acked]
         reply = hubspot_send(send, "POST", "/crm/v3/objects/contacts/batch/upsert",
                              json.dumps({"inputs": inputs}), "application/json",
                              wire_key(json.dumps([r for _, _, r in combined], separators=(",", ":"))))
