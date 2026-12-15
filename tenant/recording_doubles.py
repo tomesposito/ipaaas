@@ -823,6 +823,21 @@ def airtable_universe(db):
     return records
 
 
+def airtable_observe_ids(db, records):
+    """Persist the id allocator's high-water mark past every suffix
+    in the given records. Called whenever the double serves or
+    judges a collection, so an id that has ever been visible can
+    never be reassigned — even if its record is deleted before the
+    next write (the counter is not only advanced by writes)."""
+    stored, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
+    suffixes = [int(record["id"][3:]) for record in records
+                if record["id"][3:].isdecimal() and len(record["id"][3:]) <= 18]
+    high = max([int(stored) - 1] + suffixes)
+    if high + 1 != int(stored):
+        db.execute("UPDATE airtable_meta SET value=? WHERE key='next_suffix'", (str(high + 1),))
+    return high
+
+
 def airtable_list(db, url):
     """GET /v0/{base}/{table} against the double: offset pagination
     (pageSize + opaque offset), the PAT's per-base scopes enforced
@@ -841,6 +856,7 @@ def airtable_list(db, url):
         return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
                 "retry_after": 1}, 429
     records = airtable_universe(db)
+    airtable_observe_ids(db, records)
     epoch, = db.execute("SELECT value FROM airtable_meta WHERE key='offset_epoch'").fetchone()
     start = 0
     if "offset" in query:
@@ -1061,15 +1077,18 @@ def airtable_upsert(db, body, media, preview):
                                   "message": "Conflicting effect for this key"}}, 409
             # A replay is acknowledged only while its payload is
             # exactly what the destination currently holds for the
-            # email: if a differing occurrence — newer OR older —
-            # has replaced it since, the receipt's data is no longer
-            # in place and the batch must not be acknowledged under
-            # it. (Supersession by stamp governs fresh writes, not
-            # the acknowledgment of an old receipt.)
-            current = latest.get(fields["Email"])
-            if current is not None \
-                    and current[2]["fields"]["ErrandEffect"] != marker:
-                held = {k: v for k, v in current[2]["fields"].items() if k != "ErrandEffect"}
+            # email — judged against the VISIBLE record (the one
+            # the universe merge exposes, which reflects the order
+            # effects actually landed), never against a
+            # timestamp-selected ledger entry the destination may
+            # no longer show: if a differing occurrence — newer OR
+            # older — has replaced it since, the receipt's data is
+            # no longer in place and the batch must not be
+            # acknowledged under it.
+            visible = marked_by_email.get(fields["Email"], [])
+            if len(visible) == 1:
+                held = {k: v for k, v in visible[0]["fields"].items()
+                        if k not in ("ErrandEffect", "ErrandEffectHistory")}
                 offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
                 if held != offered:
                     return {"error": {"type": "CONFLICTING_EFFECT",
@@ -1094,8 +1113,13 @@ def airtable_upsert(db, body, media, preview):
                 # record is not the binding the caller saw.
                 return {"error": {"type": "CONFLICTING_EFFECT",
                                   "message": "Seeded binding on a duplicate record"}}, 409
-            if current is not None and current[2]["fields"]["ErrandEffect"] != marker:
-                held = {k: v for k, v in current[2]["fields"].items() if k != "ErrandEffect"}
+            if current is not None:
+                # Judged against the visible record, as with ledger
+                # replays: the payload offered must be exactly what
+                # the destination currently shows for this email,
+                # whatever the ledger's timestamp order says.
+                held = {k: v for k, v in record_h["fields"].items()
+                        if k not in ("ErrandEffect", "ErrandEffectHistory")}
                 offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
                 if held != offered:
                     return {"error": {"type": "CONFLICTING_EFFECT",
@@ -1141,16 +1165,22 @@ def airtable_upsert(db, body, media, preview):
                 return {"error": {"type": "CONFLICTING_EFFECT",
                                   "message": "Superseded effect for this email"}}, 409
     # The id allocator is durable and non-reusing: the next suffix
-    # is the stored counter, itself advanced past every suffix the
-    # universe and the ledger have ever carried, and persisted
-    # before this call returns — a record deleted later can never
-    # have its id handed to a different record.
+    # comes from the stored counter, which airtable_observe_ids has
+    # already advanced past every suffix the universe and the ledger
+    # have ever carried (and which serving a list also advances, so
+    # even a never-written seeded id is never reassigned). Suffixes
+    # longer than 18 digits are not allocator ids and are never
+    # parsed — an unbounded suffix must not crash allocation after
+    # an insert has already landed.
+    airtable_observe_ids(db, universe)
     stored_next, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
-    suffixes = [int(record["id"][3:]) for record in universe if record["id"][3:].isdecimal()]
-    suffixes += [int(json.loads(raw)["id"][3:]) for (raw,) in db.execute(
-        "SELECT payload FROM effects WHERE origin=? AND resource='records'", (AIRTABLE,))
-        if json.loads(raw)["id"][3:].isdecimal()]
-    next_suffix = max([int(stored_next) - 1] + suffixes)
+    ledger_suffixes = []
+    for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records'",
+                             (AIRTABLE,)):
+        suffix = json.loads(raw)["id"][3:]
+        if suffix.isdecimal() and len(suffix) <= 18:
+            ledger_suffixes.append(int(suffix))
+    next_suffix = max([int(stored_next) - 1] + ledger_suffixes)
     results = []
     for item in data["records"]:
         fields = item["fields"]
