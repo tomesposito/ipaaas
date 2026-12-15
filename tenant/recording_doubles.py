@@ -754,7 +754,11 @@ def hubspot_upsert(db, body, media, preview):
 
 def airtable_access_error(db, scope):
     row = db.execute("SELECT scopes FROM airtable_access WHERE origin=?", (AIRTABLE,)).fetchone()
-    if row is None:
+    if row is None or not isinstance(row[0], str):
+        # A missing row, or a malformed grant whose scopes are not
+        # text at all (NULL, a number), is an authentication failure
+        # — refused cleanly, never a crash that would roll back the
+        # id reservations made before this check.
         return {"error": {"type": "AUTHENTICATION_REQUIRED",
                           "message": "An authentication token is required"}}, 401
     if scope not in row[0].split():
@@ -1346,13 +1350,15 @@ def serve(handler, path, host):
         db.execute("INSERT INTO wire_headers VALUES (?,?,?)", (request.lastrowid, media, key))
         if host == AIRTABLE:
             # Reserve the collection's ids BEFORE the savepoint, so
-            # they survive a dispatch failure; then take the
-            # savepoint the exception boundary below can roll back
-            # to — a failure mid-dispatch (including an operational
-            # error mid-insert) must not commit a partial batch,
-            # while the reservations stay durable.
+            # they survive a dispatch failure.
             airtable_reserve_raw(db)
-            db.execute("SAVEPOINT dispatch")
+        # Every dispatch runs under a savepoint the exception
+        # boundary below can roll back to: a failure mid-dispatch
+        # (including an operational error mid-insert, for any host)
+        # must not commit a partial batch, while work done before
+        # the savepoint (the request record, and Airtable's id
+        # reservations) stays durable.
+        db.execute("SAVEPOINT dispatch")
         try:
             comment = re.fullmatch(re.escape(GITHUB_REPO) + r"/issues/(\d+)/comments", url.path)
             sheets_get_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
@@ -1403,16 +1409,14 @@ def serve(handler, path, host):
             # Either way the request refuses with 400 and the
             # transaction still commits, so the id reservations made
             # before reconstruction (the raw reservation runs first)
-            # stay durable. For Airtable, the dispatch first rolls
-            # back to its savepoint: an operational error raised
-            # mid-insert must not commit the earlier inserts of the
-            # same call — only the pre-dispatch reservations (taken
-            # before the savepoint) survive.
-            if host == AIRTABLE:
-                db.execute("ROLLBACK TO SAVEPOINT dispatch")
+            # stay durable. The dispatch first rolls back to its
+            # savepoint: an operational error raised mid-insert must
+            # not commit the earlier inserts of the same call — only
+            # the pre-savepoint work (the request record, and
+            # Airtable's reservations) survives.
+            db.execute("ROLLBACK TO SAVEPOINT dispatch")
             result, status = {}, 400
-        if host == AIRTABLE:
-            db.execute("RELEASE SAVEPOINT dispatch")
+        db.execute("RELEASE SAVEPOINT dispatch")
     if status == 429:
         # Slack models throttling as 429 with a Retry-After header, which the
         # handler's JSON-only reply helper cannot express; write it raw.
