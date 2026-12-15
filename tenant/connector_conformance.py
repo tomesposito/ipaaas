@@ -2227,6 +2227,8 @@ def airtable_connector(e):
     chunk = [{"key": f"chunk-{i}", "email": f"chunk{i}@example.test", "name": f"Member C{i}",
               "updated_at": f"2026-02-{i:02d}"} for i in range(1, 12)]
     calls_now = upsert_calls()
+    preview_calls_now = destination(e, """SELECT count(*) FROM requests WHERE origin=?
+                                            AND method='PATCH' AND preview=1""", (AIRTABLE,))[0][0]
     for lane in ("build", "dispatch"):
         try:
             call(lane, grants, "warehouse", "POST", chunk)
@@ -2235,6 +2237,8 @@ def airtable_connector(e):
         else:
             raise AssertionError("Oversized Airtable batch acknowledged")
     assert upsert_calls() == calls_now
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=?
+                             AND method='PATCH' AND preview=1""", (AIRTABLE,))[0][0] == preview_calls_now
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
                        (AIRTABLE,)) == [(7,)]
     ten = chunk[:10]
@@ -2242,6 +2246,16 @@ def airtable_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
                        (AIRTABLE,)) == [(7,)]
     assert call("dispatch", grants, "warehouse", "POST", ten)["committed"] == 10
+    assert upsert_calls() == calls_now + 1
+    # The cap is on the batch, not on the fresh rows alone: an
+    # 11-row batch of already-bound rows (ten chunk rows plus the
+    # sync-2 row) is likewise refused whole, before any wire call.
+    try:
+        call("dispatch", grants, "warehouse", "POST", ten + [sync[0]])
+    except ValueError as err:
+        assert "per-request limit" in str(err)
+    else:
+        raise AssertionError("Oversized all-replay Airtable batch acknowledged")
     assert upsert_calls() == calls_now + 1
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
                        (AIRTABLE,)) == [(17,)]

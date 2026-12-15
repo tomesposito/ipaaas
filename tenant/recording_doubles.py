@@ -911,6 +911,24 @@ def airtable_upsert(db, body, media, preview):
     by_email = {}
     for record in universe:
         by_email.setdefault(record["fields"]["Email"], record)
+    # Ambiguity, recomputed inside this transaction (the adapter's
+    # traversal-time check is a snapshot; a second marked record for
+    # an email, or a marked record that is not the first record for
+    # its email, may have appeared since): the vendor's upsert
+    # merges into the first matching record, so such an email has
+    # no single current binding and an input for it is refused
+    # before anything inserts.
+    first_by_email, marked_by_email = {}, {}
+    for record in universe:
+        email = record["fields"]["Email"]
+        first_by_email.setdefault(email, record)
+        if "ErrandEffect" in record["fields"]:
+            marked_by_email.setdefault(email, []).append(record)
+    for item in data["records"]:
+        marked = marked_by_email.get(item["fields"]["Email"], [])
+        if len(marked) > 1 or (marked and marked[0] is not first_by_email[item["fields"]["Email"]]):
+            return {"error": {"type": "CONFLICTING_EFFECT",
+                              "message": "Ambiguous binding for this email"}}, 409
     # The latest binding per email, from the ledger: the occurrence
     # the destination currently holds for that email, chosen by
     # parsed stamp then ledger order, as in the universe merge.

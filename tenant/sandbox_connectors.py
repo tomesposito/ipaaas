@@ -1512,6 +1512,11 @@ def write_airtable(rows, send):
     same key under a changed payload or another email is a conflict.
     A differing payload for an email this connector already wrote
     lands only when strictly newer; a stale one is refused."""
+    if len(rows) > AIRTABLE_BATCH_LIMIT:
+        # The batch travels as one PATCH or not at all (see below):
+        # an oversized batch — fresh, replayed, or mixed — is
+        # refused whole before any wire call, traversal included.
+        raise ValueError("Airtable batch exceeds the per-request limit")
     existing = airtable_records(send)
     by_marker, by_email, by_id, history_owner = {}, {}, {}, {}
     first_by_email, marked_by_email = {}, {}
