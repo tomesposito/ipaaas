@@ -539,8 +539,8 @@ def hubspot_search(db, body, media):
     declared total counts the whole merged universe, but paging stops
     at the modeled search ceiling (HubSpot's published 10,000-result
     limit): beyond it the remaining objects are simply unreachable,
-    which is exactly why the adapter refuses an over-limit total
-    before writing."""
+    which is why the adapter cannot reconcile an over-limit total in
+    full and falls back to per-email filtered searches for a write."""
     if media != "application/json":
         return {}, 400
     data = json.loads(body)

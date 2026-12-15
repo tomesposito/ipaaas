@@ -52,7 +52,9 @@ HUBSPOT_WRITE_SCOPES = {"crm.objects.contacts.write"}
 HUBSPOT_SCOPES = HUBSPOT_READ_SCOPES | HUBSPOT_WRITE_SCOPES
 # HubSpot's published ceiling: a search query can page through at most
 # 10,000 results, however large the declared total. A sync whose source
-# total exceeds it cannot be reconciled, so it refuses before writing.
+# total exceeds it cannot be reconciled in full, so the write falls
+# back to per-email filtered searches (each reconciled on its own);
+# a target whose own filtered total exceeds the ceiling refuses.
 HUBSPOT_SEARCH_LIMIT = 10000
 HUBSPOT_MAX_ATTEMPTS = 3
 HUBSPOT_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
@@ -827,7 +829,8 @@ def check_effect_consistency(effected, obj):
     if "errand_effect" not in props:
         return
     story = (props["errand_effect"],
-             tuple(entry["marker"] for entry in obj["errand_effect_history"]))
+             tuple((entry["marker"], entry["payload"], entry["stamp"])
+                   for entry in obj["errand_effect_history"]))
     if effected.setdefault(props["email"], story) != story:
         raise ValueError("HubSpot effected objects disagree within a traversal")
 

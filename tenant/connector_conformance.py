@@ -1625,32 +1625,33 @@ def hubspot_connector(e):
         if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
                 and isinstance(value.get("results"), list):
             results = list(value["results"])
-            for obj in results:
-                if obj["properties"]["email"] == "g@example.test":
-                    # A second, individually valid object for the
-                    # same email presenting ONLY the first binding
-                    # (its complete original properties and a
-                    # one-entry history): the two objects disagree
-                    # about the current binding, so the traversal
-                    # must refuse rather than pick one.
+            for index, obj in enumerate(results):
+                if obj["properties"]["email"] == "k@example.test" \
+                        and len(obj.get("errand_effect_history", [])) >= 2:
+                    # Replace a NEIGHBOUR on the same page (page size
+                    # and declared total stay valid) with an
+                    # individually valid twin for k@ presenting ONLY
+                    # its first binding — complete original properties
+                    # (Member 20), one-entry history. The two objects
+                    # disagree about the current binding, so the
+                    # traversal must refuse rather than pick one.
                     first = obj["errand_effect_history"][0]
-                    twin = dict(obj, id="999", properties={
-                        "email": "g@example.test", "firstname": "Member", "lastname": "9",
+                    twin = dict(obj, id="998", properties={
+                        "email": "k@example.test", "firstname": "Member", "lastname": "20",
                         "hs_lastmodifieddate": first["stamp"], "errand_effect": first["marker"]},
-                        updatedAt=first["stamp"],
-                        errand_effect_history=[first])
-                    results.append(twin)
-                    value = dict(value, results=results, total=value["total"] + 1)
+                        updatedAt=first["stamp"], errand_effect_history=[first])
+                    results[index + 1 if index + 1 < len(results) else index - 1] = twin
+                    value = dict(value, results=results)
                     break
         reply(handler, value, code)
 
     with patch.object(handler, "reply", contradictory_twin):
         try:
             call("dispatch", grants, "warehouse", "POST",
-                 [{"key": "gate-1", "email": "g@example.test", "name": "Member 9",
-                   "updated_at": "2026-01-09"}])
-        except ValueError:
-            pass
+                 [{"key": "twin-fresh", "email": "twin@example.test", "name": "Member 90",
+                   "updated_at": "2026-04-05"}])
+        except ValueError as err:
+            assert "disagree" in str(err)
         else:
             raise AssertionError("HubSpot contradictory effected objects for one email accepted")
 
