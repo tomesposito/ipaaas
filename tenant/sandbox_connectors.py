@@ -1610,20 +1610,23 @@ def write_airtable(rows, send):
         # combined size exceeds the vendor's 10-records-per-request
         # limit is therefore refused whole, before any wire call.
         combined = [(row, fields, receipt, False, bound) for row, fields, receipt, bound in acked] \
-            + [(row, fields, receipt, True, None) for row, fields, receipt in plan]
+            + [(row, fields, receipt, True, by_email.get(row["email"])) for row, fields, receipt in plan]
         if len(combined) > AIRTABLE_BATCH_LIMIT:
             raise ValueError("Airtable batch exceeds the per-request limit")
-        # A ride-along carries the identity of the record the
-        # traversal saw (modeled precondition fields the vendor's
-        # upsert does not have): if that record's id or createdTime
-        # changed before the PATCH, the double refuses the whole
-        # call rather than acknowledging a binding under a different
-        # record than the one the adapter verified.
+        # Every input carries the identity of the record the
+        # traversal saw for its email (modeled precondition fields
+        # the vendor's upsert does not have; null when the traversal
+        # saw no record for the email): if that record's id or
+        # createdTime changed — or a record appeared — before the
+        # PATCH, the double refuses the whole call rather than
+        # committing fresh rows the adapter would then reject, or
+        # acknowledging a binding under a different record than the
+        # one the adapter verified.
         body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
-                "records": [{"fields": fields} if is_plan
-                            else {"fields": fields, "errand_require_existing": True,
-                                  "errand_expected_id": bound["id"],
-                                  "errand_expected_created": bound["createdTime"]}
+                "records": [dict({"fields": fields},
+                                 **({} if is_plan else {"errand_require_existing": True}),
+                                 errand_expected_id=bound["id"] if bound else None,
+                                 errand_expected_created=bound["createdTime"] if bound else None)
                             for _, fields, _, is_plan, bound in combined]}
         reply = airtable_send(send, "PATCH", AIRTABLE_PATH,
                               json.dumps(body), "application/json",

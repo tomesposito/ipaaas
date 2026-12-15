@@ -895,11 +895,11 @@ def airtable_upsert(db, body, media, preview):
         if not isinstance(item, dict) or not {"fields"} <= set(item) \
                 <= {"fields", "errand_require_existing", "errand_expected_id", "errand_expected_created"} \
                 or ("errand_require_existing" in item and item["errand_require_existing"] is not True) \
-                or (item.get("errand_require_existing") is True
-                    and not (isinstance(item.get("errand_expected_id"), str)
-                             and isinstance(item.get("errand_expected_created"), str))) \
-                or (item.get("errand_require_existing") is not True
-                    and ("errand_expected_id" in item or "errand_expected_created" in item)) \
+                or not {"errand_expected_id", "errand_expected_created"} <= set(item) \
+                or not (item["errand_expected_id"] is None or isinstance(item["errand_expected_id"], str)) \
+                or not (item["errand_expected_created"] is None
+                        or isinstance(item["errand_expected_created"], str)) \
+                or (item["errand_expected_id"] is None) != (item["errand_expected_created"] is None) \
                 or not isinstance(fields, dict) \
                 or set(fields) != AIRTABLE_FIELDS | {"ErrandEffect"} \
                 or not all(isinstance(v, str) and v for v in fields.values()) \
@@ -1008,21 +1008,32 @@ def airtable_upsert(db, body, media, preview):
                 or seen_emails.setdefault(fields["Email"], fields) != fields:
             return {"error": {"type": "CONFLICTING_EFFECT",
                               "message": "Conflicting occurrences in one batch"}}, 409
+        # The incoming claim itself: a marker already claimed in
+        # this universe under a different email — as a current
+        # marker or a history entry, however it got there — is a
+        # conflict for this input, never a second binding.
+        claims = marker_claims.get(marker)
+        if claims and claims != {fields["Email"]}:
+            return {"error": {"type": "CONFLICTING_EFFECT",
+                              "message": "Marker claimed under another email"}}, 409
+        # The identity precondition, for every input: the first
+        # record for this email must still be the record the caller
+        # verified (same id, same createdTime), or still absent when
+        # the caller saw none. A record replaced or introduced
+        # since the traversal refuses the whole call before
+        # anything inserts, rather than letting fresh rows commit
+        # under an identity the caller would then reject.
+        first = first_by_email.get(fields["Email"])
+        if item["errand_expected_id"] is None:
+            if first is not None:
+                return {"error": {"type": "CONFLICTING_EFFECT",
+                                  "message": "Record appeared for this email"}}, 409
+        elif first is None or first["id"] != item["errand_expected_id"] \
+                or first["createdTime"] != item["errand_expected_created"]:
+            return {"error": {"type": "CONFLICTING_EFFECT",
+                              "message": "Record identity changed for this email"}}, 409
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                            "AND business_key=?", (AIRTABLE, "marker:" + marker)).fetchone()
-        if item.get("errand_require_existing") is True:
-            # The ride-along's identity precondition: the record the
-            # caller verified must still be the record holding this
-            # email's binding — same id, same createdTime. A record
-            # replaced since the traversal (even with the same
-            # email, marker, and payload) refuses the whole call
-            # before anything inserts, rather than letting the
-            # caller reject a reply after fresh rows committed.
-            marked = marked_by_email.get(fields["Email"], [])
-            if len(marked) != 1 or marked[0]["id"] != item["errand_expected_id"] \
-                    or marked[0]["createdTime"] != item["errand_expected_created"]:
-                return {"error": {"type": "CONFLICTING_EFFECT",
-                                  "message": "Record identity changed for this binding"}}, 409
         if item.get("errand_require_existing") is True and not prior \
                 and marker not in seeded_bindings:
             # A ride-along row asserts a binding the caller's
@@ -1066,7 +1077,13 @@ def airtable_upsert(db, body, media, preview):
                 if held != offered and current[0] >= (hubspot_stamp_key(fields["Updated"]) or epoch):
                     return {"error": {"type": "CONFLICTING_EFFECT",
                                       "message": "Superseded effect for this key"}}, 409
-            elif current is None and record_h["fields"].get("ErrandEffect") != marker:
+            elif current is None:
+                # Judged against the visible record itself: whether
+                # this binding is its current marker or an older one,
+                # the payload offered must be exactly what the record
+                # still holds — a name changed since the caller's
+                # traversal (same id, same marker, same history) is
+                # a different destination state, not a replay.
                 held = {k: v for k, v in record_h["fields"].items()
                         if k not in ("ErrandEffect", "ErrandEffectHistory")}
                 offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
@@ -1094,7 +1111,18 @@ def airtable_upsert(db, body, media, preview):
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                            "AND business_key=?", (AIRTABLE, key)).fetchone()
         if prior:
-            results.append(json.loads(prior[0]))
+            # The reply carries the identity the destination
+            # currently exposes for this binding (the universe's
+            # marked record for the email), not the identity the
+            # ledger payload was first stored with: the two can
+            # differ when a seeded record adopted the binding, and
+            # the caller verifies against what it can see.
+            marked = marked_by_email.get(fields["Email"], [])
+            saved = json.loads(prior[0])
+            if len(marked) == 1:
+                saved = {"id": marked[0]["id"], "createdTime": marked[0]["createdTime"],
+                         "fields": saved["fields"]}
+            results.append(saved)
             continue
         if marker in seeded_bindings:
             _, _, record_h = seeded_bindings[marker]
