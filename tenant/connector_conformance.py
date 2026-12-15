@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 
 from broker import ROWS
 from database import connection
+import recording_doubles
 from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
@@ -895,6 +896,56 @@ def stripe_connector(e):
                              AND path='/v1/invoices?limit=2'""", (STRIPE,)) == [(4,)]
     destination(e, "DELETE FROM stripe_throttle WHERE resource='invoices'")
     assert call("dispatch", grants, "crm", "GET", resource="invoices")["expected"] == 5
+    # Throttling mid-traversal: the throttle is armed only after the
+    # first charges page has been served, so the continuation request
+    # is what gets refused. The adapter retries the SAME cursor, then
+    # surfaces Throttled and returns nothing — the accumulated first
+    # page is discarded with the read, never partially committed.
+    original_list = recording_doubles.stripe_list
+    armed = {"done": False}
+    def arm_after_first_page(db, url, resource):
+        result, status = original_list(db, url, resource)
+        if resource == "charges" and status == 200 and not armed["done"]:
+            armed["done"] = True
+            db.execute("INSERT OR REPLACE INTO stripe_throttle VALUES ('charges', 99)")
+        return result, status
+    [(charge_pages_before,)] = destination(
+        e, "SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0 "
+           "AND path LIKE '/v1/charges?%starting_after=ch_2'", (STRIPE,))
+    with patch.object(recording_doubles, "stripe_list", arm_after_first_page):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except Throttled:
+            pass
+        else:
+            raise AssertionError("Mid-traversal Stripe throttling not surfaced")
+    assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0 "
+                          "AND path LIKE '/v1/charges?%starting_after=ch_2'", (STRIPE,)) == \
+        [(charge_pages_before + 3,)]
+    destination(e, "DELETE FROM stripe_throttle WHERE resource='charges'")
+    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+    # A 429 on the money-adjacent WRITE path is not the read path's
+    # throttling classification: the broker surfaces it as a plain
+    # refusal, exactly as B-06 left it (the read retry wrapper never
+    # sees a POST).
+    original_effect = recording_doubles.record_effect
+    def throttled_effect(db, host, body, media, key, preview):
+        if host == STRIPE:
+            return {"error": {"type": "rate_limit_error"}, "retry_after": 1}, 429
+        return original_effect(db, host, body, media, key, preview)
+    with patch.object(recording_doubles, "record_effect", throttled_effect):
+        try:
+            with e.broker.session("build", 1, "c04",
+                                  grants + ["once stage stripe.test/invoice-drafts"]) as (identity, refs):
+                e.broker.request(identity, refs["warehouse"], STRIPE, "POST", [INVOICE],
+                                 resource="invoice-drafts")
+        except Throttled:
+            raise AssertionError("Stripe write 429 reclassified as throttling")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Throttled Stripe write acknowledged")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (STRIPE,)) == [(0,)]
 
     def bearer():
         [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (STRIPE,), "vault.db")
@@ -974,10 +1025,103 @@ def stripe_connector(e):
             pass
         else:
             raise AssertionError("Stripe list for the wrong resource accepted")
+    def empty_continuation(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after=ch_4" in handler.path \
+                and isinstance(value, dict) and "data" in value:
+            value = dict(value, data=[], has_more=False)
+        reply(handler, value, code)
+    with patch.object(handler, "reply", empty_continuation):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Empty Stripe continuation accepted as complete")
+    def oversized(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after" not in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("data"), list):
+            value = dict(value, data=charges[:3])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", oversized):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Oversized Stripe page accepted")
+    def same_page_duplicate(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after" not in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("data"), list):
+            value = dict(value, data=[charges[0], charges[0]])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", same_page_duplicate):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Same-page duplicate Stripe object accepted")
+    def live_mode(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after" not in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("data"), list) and value["data"]:
+            value = dict(value, data=[dict(value["data"][0], livemode=True)] + value["data"][1:])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", live_mode):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Live-mode Stripe object accepted in a test-mode read")
+    def bool_amount(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after" not in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("data"), list) and value["data"]:
+            value = dict(value, data=[dict(value["data"][0], amount=True)] + value["data"][1:])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", bool_amount):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Boolean Stripe amount accepted")
+    # Collection drift between pages: ch_3 is deleted from the double
+    # after the first page has been served. Without a completeness
+    # check the traversal would silently return four charges; the
+    # pinned collection version restates on the second page and the
+    # read refuses.
+    drifted = {"done": False}
+    def drift_after_first_page(db, url, resource):
+        result, status = original_list(db, url, resource)
+        if resource == "charges" and status == 200 and not drifted["done"]:
+            drifted["done"] = True
+            db.execute("DELETE FROM source_rows WHERE origin=? AND resource='charges' AND seq=3", (STRIPE,))
+        return result, status
+    with patch.object(recording_doubles, "stripe_list", drift_after_first_page):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Stripe collection drift between pages accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (STRIPE, "charges", 3, json.dumps(charges[2])))
+    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+    # Revocation from an inconsistent state (the vault key already
+    # gone) still establishes the full final state: verifier and scope
+    # grant are removed too, not left behind by an early return.
+    sql(e.root, "DELETE FROM keys WHERE name=?", (STRIPE,), "vault.db")
+    e.broker.revoke_stripe()
+    assert destination(e, "SELECT count(*) FROM verifiers WHERE name=?", (STRIPE,)) == [(0,)]
+    assert destination(e, "SELECT count(*) FROM stripe_access WHERE origin=?", (STRIPE,)) == [(0,)]
+    e.broker.connect_reference("crm", STRIPE)
+    e.broker.connect_reference("warehouse", STRIPE)
+    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, restricted-key scope refusal per resource, rate limiting retried then surfaced as throttling, rotation/revocation verified, drift + mid-traversal change + looping cursor + wrong-list rejection verified"
+    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, restricted-key scope refusal per resource, rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + wrong-list rejection verified"
 
 
 CASES = (

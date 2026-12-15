@@ -1,4 +1,5 @@
 """Local HTTP peers for B-06. Only the broker has the vault and the numeric socket pin."""
+import hashlib
 import json
 import re
 import time
@@ -398,8 +399,15 @@ def stripe_list(db, url, resource):
                               "message": f"No such object for starting_after: {cursor}"}}, 400
         start = ids.index(cursor) + 1
     visible = objects[start:start + reference.PAGE_SIZE]
+    # The collection version models a snapshot fingerprint of the full
+    # ordered collection (Stripe's real list responses carry no such
+    # field; this is the double's modeling aid, in the same pattern as
+    # GitHub's modeled link_next field). Any change to the collection
+    # between pages changes the version, and the adapter refuses a
+    # traversal whose version moves.
+    version = hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest()
     return {"object": "list", "data": visible, "has_more": start + len(visible) < len(objects),
-            "url": f"/v1/{resource}"}, 200
+            "url": f"/v1/{resource}", "collection_version": version}, 200
 
 
 def serve(handler, path, host):

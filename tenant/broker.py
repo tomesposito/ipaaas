@@ -149,10 +149,12 @@ class Broker:
         self._enroll(sandbox.STRIPE, rotate=True)
 
     def revoke_stripe(self):
+        # Revocation establishes the same final state regardless of
+        # which records already exist: the vault key, the verifier, and
+        # the modeled scope grant all go, unconditionally.
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.STRIPE,)).rowcount:
-                return
+            db.execute("DELETE FROM keys WHERE name=?", (sandbox.STRIPE,))
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.STRIPE,))
             db.execute("DELETE FROM fixture.stripe_access WHERE origin=?", (sandbox.STRIPE,))
 
@@ -316,7 +318,8 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and host in {sandbox.SLACK, sandbox.SHEETS, sandbox.STRIPE} and response.status == 429:
+                if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS}
+                                                            or (host == sandbox.STRIPE and method == "GET")):
                     retry_after = response.getheader("Retry-After")
                     response.read()
                     raise sandbox.Throttled(int(retry_after) if retry_after and retry_after.isdecimal() else 1)

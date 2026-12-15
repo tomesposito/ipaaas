@@ -549,41 +549,45 @@ def valid_stripe_object(resource, obj):
         return False
     if resource == "charges":
         return (set(obj) == {"id", "object", "amount", "currency", "customer", "livemode", "paid", "created"}
-                and isinstance(obj["id"], str) and obj["id"].startswith("ch_")
+                and isinstance(obj["id"], str) and obj["id"].startswith("ch_") and len(obj["id"]) > 3
                 and obj["object"] == "charge" and type(obj["amount"]) is int and obj["amount"] >= 0
                 and isinstance(obj["currency"], str) and len(obj["currency"]) == 3
-                and isinstance(obj["customer"], str) and bool(obj["customer"])
+                and obj["currency"].islower() and obj["currency"].isalpha()
+                and isinstance(obj["customer"], str) and bool(obj["customer"].strip())
                 and type(obj["paid"]) is bool)
     if resource == "subscriptions":
         return (set(obj) == {"id", "object", "customer", "status", "livemode", "created", "current_period_end"}
-                and isinstance(obj["id"], str) and obj["id"].startswith("sub_")
+                and isinstance(obj["id"], str) and obj["id"].startswith("sub_") and len(obj["id"]) > 4
                 and obj["object"] == "subscription"
-                and isinstance(obj["customer"], str) and bool(obj["customer"])
-                and obj["status"] in STRIPE_SUBSCRIPTION_STATUSES
+                and isinstance(obj["customer"], str) and bool(obj["customer"].strip())
+                and isinstance(obj["status"], str) and obj["status"] in STRIPE_SUBSCRIPTION_STATUSES
                 and type(obj["current_period_end"]) is int)
     return (set(obj) == {"id", "object", "customer", "amount_due", "total", "currency", "status",
                          "livemode", "created"}
-            and isinstance(obj["id"], str) and obj["id"].startswith("in_")
+            and isinstance(obj["id"], str) and obj["id"].startswith("in_") and len(obj["id"]) > 3
             and obj["object"] == "invoice"
-            and isinstance(obj["customer"], str) and bool(obj["customer"])
+            and isinstance(obj["customer"], str) and bool(obj["customer"].strip())
             and type(obj["amount_due"]) is int and obj["amount_due"] >= 0
             and type(obj["total"]) is int and obj["total"] >= 0
             and isinstance(obj["currency"], str) and len(obj["currency"]) == 3
-            and obj["status"] in STRIPE_INVOICE_STATUSES)
+            and obj["currency"].islower() and obj["currency"].isalpha()
+            and isinstance(obj["status"], str) and obj["status"] in STRIPE_INVOICE_STATUSES)
 
 
 def read_stripe(resource, send):
     """Traverse one Stripe list with starting_after cursor pagination.
     Stripe lists carry no declared total, so completeness is proven by
     the traversal itself: every page must be a well-formed list object
-    for this resource, a non-final page must be full, the cursor must
-    advance to the last object's id, and no object id may repeat — a
-    repeat with different fields is mid-traversal drift, an identical
-    repeat means the cursor looped. Anything else refuses the read
-    before any row commits."""
+    for this resource, a non-final page must be exactly full, the
+    cursor must advance to the last object's id, no continuation page
+    may be empty, and no object id may repeat — a repeat with different
+    fields is mid-traversal drift, an identical repeat means the cursor
+    looped. The double also models a collection version on every page
+    (see below), pinned on the first page. Anything else refuses the
+    read before any row commits."""
     if resource not in STRIPE_READ_RESOURCES:
         raise ValueError("Unknown Stripe read resource")
-    rows, seen, starting_after, pages = [], {}, None, 0
+    rows, seen, starting_after, pages, version = [], {}, None, 0, None
     while True:
         query = {"limit": PAGE_SIZE}
         if starting_after is not None:
@@ -591,13 +595,32 @@ def read_stripe(resource, send):
         page = stripe_send(send, "GET", f"/v1/{resource}?" + urlencode(query))
         data = page.get("data")
         if page.get("object") != "list" or page.get("url") != f"/v1/{resource}" \
-                or not isinstance(data, list) or type(page.get("has_more")) is not bool:
+                or not isinstance(data, list) or type(page.get("has_more")) is not bool \
+                or not isinstance(page.get("collection_version"), str) \
+                or not page["collection_version"]:
             raise ValueError("Invalid Stripe list page")
-        if page["has_more"] and len(data) < PAGE_SIZE:
-            # A non-final page is full by construction of the cursor: a
-            # short or empty one means objects were skipped or the
-            # collection moved mid-traversal.
-            raise ValueError("Short Stripe page during traversal")
+        if version is None:
+            version = page["collection_version"]
+        elif page["collection_version"] != version:
+            # The double models a collection version on every list page
+            # (a snapshot fingerprint of the full ordered collection,
+            # the same modeling pattern as GitHub's link_next field):
+            # the first page pins it, and a page that restates it means
+            # the collection changed mid-traversal — an object moved,
+            # vanished, or was rewritten — so nothing commits.
+            raise ValueError("Stripe collection changed during traversal")
+        if not data:
+            if starting_after is None and not page["has_more"]:
+                return dict(rows=[], expected=0)
+            # An empty continuation after a page that promised more is
+            # silent truncation, never a legitimate end of the list.
+            raise ValueError("Empty Stripe page during traversal")
+        if len(data) > PAGE_SIZE or (page["has_more"] and len(data) != PAGE_SIZE):
+            # A page never exceeds the requested limit, and a non-final
+            # page is exactly full by construction of the cursor: a
+            # short one means objects were skipped or the collection
+            # moved mid-traversal.
+            raise ValueError("Invalid Stripe page size during traversal")
         for obj in data:
             if not valid_stripe_object(resource, obj):
                 raise ValueError("Invalid Stripe object")
