@@ -19,7 +19,8 @@ from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
-from sandbox_connectors import AIRTABLE, GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled
+from sandbox_connectors import (AIRTABLE, GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled,
+                                airtable_payload_digest, wire_key)
 from watchdog import activate
 
 
@@ -2218,22 +2219,34 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM airtable_rate")
 
-    # A batch larger than the vendor's 10-records-per-request limit
-    # is chunked: a preview validates all 11 rows across two PATCHes
-    # and lands nothing; dispatch lands each record once across two
-    # PATCHes; a replay is acknowledged with no further PATCH.
+    # A write batch travels as ONE PATCH, so its combined size is
+    # capped at the vendor's 10-records-per-request limit: an
+    # 11-row batch is refused whole, in both lanes, with no wire
+    # PATCH and no effect; a 10-row batch lands in exactly one
+    # PATCH, each record once, and its replay needs no further one.
     chunk = [{"key": f"chunk-{i}", "email": f"chunk{i}@example.test", "name": f"Member C{i}",
               "updated_at": f"2026-02-{i:02d}"} for i in range(1, 12)]
-    assert call("build", grants, "warehouse", "POST", chunk)["committed"] == 11
+    calls_now = upsert_calls()
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", chunk)
+        except ValueError as err:
+            assert "per-request limit" in str(err)
+        else:
+            raise AssertionError("Oversized Airtable batch acknowledged")
+    assert upsert_calls() == calls_now
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
                        (AIRTABLE,)) == [(7,)]
-    calls_now = upsert_calls()
-    assert call("dispatch", grants, "warehouse", "POST", chunk)["committed"] == 11
-    assert upsert_calls() == calls_now + 2
+    ten = chunk[:10]
+    assert call("build", grants, "warehouse", "POST", ten)["committed"] == 10
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
-                       (AIRTABLE,)) == [(18,)]
-    assert call("dispatch", grants, "warehouse", "POST", chunk)["committed"] == 11
-    assert upsert_calls() == calls_now + 2
+                       (AIRTABLE,)) == [(7,)]
+    assert call("dispatch", grants, "warehouse", "POST", ten)["committed"] == 10
+    assert upsert_calls() == calls_now + 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(17,)]
+    assert call("dispatch", grants, "warehouse", "POST", ten)["committed"] == 10
+    assert upsert_calls() == calls_now + 1
     # A row whose Updated stamp is a full UTC timestamp writes and
     # reads back cleanly: the created record's createdTime is that
     # stamp, not a date with a second timestamp suffixed.
@@ -2257,7 +2270,7 @@ def airtable_connector(e):
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "scope-1", "email": "scope@example.test", "name": "Member 91",
                "updated_at": "2026-03-02"}])
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 18
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 17
     with connection(e.broker.fixture) as db:
         db.execute("UPDATE airtable_access SET scopes='data.records:read data.records:write'")
 
@@ -2294,6 +2307,40 @@ def airtable_connector(e):
     e.broker.connect_reference("crm", AIRTABLE)
     assert call("dispatch", grants, "crm", "GET")["expected"] == settled
     stale_bearer(current)
+
+    # An email whose only marked record sits behind an unmarked
+    # duplicate has no unambiguous current binding (the vendor's
+    # upsert merges into the first matching record): a write for
+    # that email is refused, while a write for another email still
+    # lands. The seeded marked record carries a well-formed binding
+    # history whose terminal digest matches its fields.
+    dup_fields = {"Name": "Member D2", "Email": "dup@example.test", "Updated": "2026-01-12",
+                  "ErrandEffect": wire_key('["airtable.test","records","dup-seed"]')}
+    dup_history = json.dumps([{"marker": dup_fields["ErrandEffect"],
+                               "payload": airtable_payload_digest(dup_fields)}])
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (AIRTABLE, "records", 20, json.dumps(
+                       {"id": "rec20", "createdTime": "2026-01-11T00:00:00Z",
+                        "fields": {"Name": "Member D1", "Email": "dup@example.test",
+                                   "Updated": "2026-01-11"}})))
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (AIRTABLE, "records", 21, json.dumps(
+                       {"id": "rec21", "createdTime": "2026-01-12T00:00:00Z",
+                        "fields": dict(dup_fields, ErrandEffectHistory=dup_history)})))
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "dup-new", "email": "dup@example.test", "name": "Member D3",
+               "updated_at": "2026-01-13"}])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Write for an ambiguously bound Airtable email acknowledged")
+    assert call("dispatch", grants, "warehouse", "POST",
+                [{"key": "clear-1", "email": "clear@example.test", "name": "Member 94",
+                  "updated_at": "2026-03-04"}])["committed"] == 1
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq IN (20, 21)", (AIRTABLE,))
 
     # Drift rejection: a seeded record carrying an unexpected field,
     # a wire page carrying an unexpected top-level field, and a page
@@ -2343,7 +2390,7 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound and the superseded key's replay then acknowledged from the binding history with no PATCH, an 11-record batch chunked at the vendor's 10-per-request limit in preview and dispatch (preview zero effects, replay no further PATCH), a full-timestamp row wrote and read back cleanly, an expired offset restarted the traversal cleanly (each record once) and endlessly expiring offsets refused after bounded restarts, the base rate limit retried then surfaced as throttling, a read-only PAT could not upsert, rotation/revocation verified (revocation refused writes too), drift + unexpected page field + premature end-of-list rejected"
+    return "5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound and the superseded key's replay then acknowledged from the binding history with no PATCH, an 11-record batch refused whole at the vendor's 10-per-request limit in both lanes (no wire PATCH) and a 10-record batch landed in one PATCH (replay no further PATCH), a write for an email whose marked record sits behind an unmarked duplicate refused as ambiguous while another email's write landed, a full-timestamp row wrote and read back cleanly, an expired offset restarted the traversal cleanly (each record once) and endlessly expiring offsets refused after bounded restarts, the base rate limit retried then surfaced as throttling, a read-only PAT could not upsert, rotation/revocation verified (revocation refused writes too), drift + unexpected page field + premature end-of-list rejected"
 
 
 CASES = (

@@ -1514,7 +1514,10 @@ def write_airtable(rows, send):
     lands only when strictly newer; a stale one is refused."""
     existing = airtable_records(send)
     by_marker, by_email, by_id, history_owner = {}, {}, {}, {}
+    first_by_email, marked_by_email = {}, {}
     for record in existing:
+        email = record["fields"]["Email"]
+        first_by_email.setdefault(email, record)
         marker = record["fields"].get("ErrandEffect")
         if marker is not None:
             # One marker names one binding: the same marker on two
@@ -1523,15 +1526,26 @@ def write_airtable(rows, send):
             if marker in by_marker:
                 raise ValueError("Conflicting sandbox effect")
             by_marker[marker] = record
+            marked_by_email.setdefault(email, []).append(record)
         for entry in airtable_history(record):
             if entry["marker"] in history_owner \
-                    and history_owner[entry["marker"]] != record["fields"]["Email"]:
+                    and history_owner[entry["marker"]] != email:
                 raise ValueError("Conflicting sandbox effect")
-            history_owner[entry["marker"]] = record["fields"]["Email"]
-        by_email.setdefault(record["fields"]["Email"], record)
+            history_owner[entry["marker"]] = email
+        by_email.setdefault(email, record)
         by_id[record["id"]] = record
+    # The vendor's upsert merges into the first record matching the
+    # key field, so a binding is unambiguous only when the email's
+    # sole marked record IS that first record. An email whose marked
+    # record sits behind an unmarked duplicate, or with two marked
+    # records, has no single current binding to judge a write
+    # against: rows for such an email are refused, never guessed.
+    ambiguous = {email for email, marked in marked_by_email.items()
+                 if len(marked) > 1 or marked[0] is not first_by_email[email]}
     receipts, plan, acked = [], [], []
     for row in rows:
+        if row["email"] in ambiguous:
+            raise ValueError("Conflicting sandbox effect")
         receipt = json.dumps([AIRTABLE, "records", row["key"]], separators=(",", ":"))
         marker = wire_key(receipt)
         fields = airtable_fields(row, marker)
@@ -1583,39 +1597,40 @@ def write_airtable(rows, send):
         # place their continued currency can be revalidated — an
         # occurrence superseded after the traversal must refuse the
         # whole batch, not be acknowledged from stale results while
-        # the fresh rows commit around it. They ride FIRST: chunks
-        # before the first fresh row insert nothing (a ride-along
-        # never inserts), and a chunk mixing both is validated whole
-        # by the double before any of it inserts, so a stale
-        # ride-along can never be detected only after fresh rows
-        # from an earlier chunk have committed.
+        # the fresh rows commit around it. The whole batch — fresh
+        # rows and ride-alongs together — travels as ONE PATCH: the
+        # vendor offers no transaction spanning requests, so a batch
+        # split across calls could commit its early calls before a
+        # later one detects a stale ride-along. A batch whose
+        # combined size exceeds the vendor's 10-records-per-request
+        # limit is therefore refused whole, before any wire call.
         combined = [(row, fields, receipt, False) for row, fields, receipt in acked] \
             + [(row, fields, receipt, True) for row, fields, receipt in plan]
+        if len(combined) > AIRTABLE_BATCH_LIMIT:
+            raise ValueError("Airtable batch exceeds the per-request limit")
+        body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
+                "records": [{"fields": fields} if is_plan
+                            else {"fields": fields, "errand_require_existing": True}
+                            for _, fields, _, is_plan in combined]}
+        reply = airtable_send(send, "PATCH", AIRTABLE_PATH,
+                              json.dumps(body), "application/json",
+                              wire_key(json.dumps([r for _, _, r, _ in combined], separators=(",", ":"))))
+        records = reply.get("records")
+        if set(reply) != {"records"} or not isinstance(records, list) or len(records) != len(combined):
+            raise ValueError("Unverified Airtable upsert")
         assigned = {}
-        for start in range(0, len(combined), AIRTABLE_BATCH_LIMIT):
-            chunk = combined[start:start + AIRTABLE_BATCH_LIMIT]
-            body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
-                    "records": [{"fields": fields} if is_plan
-                                else {"fields": fields, "errand_require_existing": True}
-                                for _, fields, _, is_plan in chunk]}
-            reply = airtable_send(send, "PATCH", AIRTABLE_PATH,
-                                  json.dumps(body), "application/json",
-                                  wire_key(json.dumps([r for _, _, r, _ in chunk], separators=(",", ":"))))
-            records = reply.get("records")
-            if set(reply) != {"records"} or not isinstance(records, list) or len(records) != len(chunk):
+        for (row, fields, _, _), record in zip(combined, records):
+            if not valid_airtable_record(record) or record["fields"] != fields:
                 raise ValueError("Unverified Airtable upsert")
-            for (row, fields, _, _), record in zip(chunk, records):
-                if not valid_airtable_record(record) or record["fields"] != fields:
-                    raise ValueError("Unverified Airtable upsert")
-                prior = by_email.get(row["email"])
-                if prior is not None and (record["id"] != prior["id"]
-                                          or record["createdTime"] != prior["createdTime"]):
-                    raise ValueError("Unverified Airtable upsert")
-                holder = by_id.get(record["id"])
-                if holder is not None and holder["fields"]["Email"] != row["email"]:
-                    raise ValueError("Unverified Airtable upsert")
-                if assigned.setdefault(record["id"], row["email"]) != row["email"]:
-                    raise ValueError("Unverified Airtable upsert")
+            prior = by_email.get(row["email"])
+            if prior is not None and (record["id"] != prior["id"]
+                                      or record["createdTime"] != prior["createdTime"]):
+                raise ValueError("Unverified Airtable upsert")
+            holder = by_id.get(record["id"])
+            if holder is not None and holder["fields"]["Email"] != row["email"]:
+                raise ValueError("Unverified Airtable upsert")
+            if assigned.setdefault(record["id"], row["email"]) != row["email"]:
+                raise ValueError("Unverified Airtable upsert")
     return {"committed": len(receipts), "receipts": receipts}
 
 
