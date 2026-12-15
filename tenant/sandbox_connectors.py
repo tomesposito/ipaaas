@@ -1,5 +1,6 @@
 """Job-facing adapters for the three B-06 loopback sandboxes."""
 from datetime import datetime, timezone
+from fractions import Fraction
 import hashlib
 import json
 import re
@@ -740,13 +741,21 @@ def hubspot_stamp_key(value):
     timestamps carry milliseconds). Anything else — a numeric
     offset, a naive time, a malformed string — is not a canonical
     stamp and returns None, so string comparison can never
-    silently stand in for instant comparison."""
+    silently stand in for instant comparison. The key is the
+    (instant, fraction) pair: the fraction is an exact Fraction,
+    never a float or a microsecond-truncated value, so two stamps
+    differing only beyond microsecond precision still order
+    correctly."""
     if not isinstance(value, str) or not HUBSPOT_STAMP.fullmatch(value):
         return None
     try:
         if "T" in value:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            whole, dot, frac = value.partition(".")
+            if dot:
+                instant = datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                return instant, Fraction(int(frac[:-1]), 10 ** (len(frac) - 1))
+            return datetime.fromisoformat(value.replace("Z", "+00:00")), Fraction(0)
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc), Fraction(0)
     except ValueError:
         return None
 
@@ -1676,6 +1685,8 @@ def write_airtable(rows, send):
                 or not isinstance(records, list) or len(records) != len(combined) \
                 or not isinstance(created_ids, list) or not isinstance(updated_ids, list) \
                 or not all(isinstance(i, str) for i in created_ids + updated_ids) \
+                or len(created_ids) != len(set(created_ids)) \
+                or len(updated_ids) != len(set(updated_ids)) \
                 or set(created_ids) & set(updated_ids) \
                 or set(created_ids) | set(updated_ids) != {r["id"] for r in records}:
             raise ValueError("Unverified Airtable upsert")
