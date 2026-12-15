@@ -43,6 +43,7 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS airtable_rate(resource PRIMARY KEY, remaining INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS airtable_meta(key PRIMARY KEY, value)")
         db.execute("CREATE TABLE IF NOT EXISTS airtable_seen_ids(id PRIMARY KEY)")
+        db.execute("CREATE TABLE IF NOT EXISTS airtable_bindings(marker PRIMARY KEY, email, digest)")
         # Offsets carry the epoch they were issued under; bumping the
         # epoch expires every outstanding offset. expire_next arms the
         # expiry of that many freshly issued offsets (a test uses it
@@ -795,11 +796,23 @@ def airtable_universe(db):
     list could expose only the current marker)."""
     records = [json.loads(raw) for (raw,) in db.execute(
         "SELECT payload FROM source_rows WHERE origin=? AND resource='records' ORDER BY seq", (AIRTABLE,))]
-    # A seeded record may itself carry binding history (a record the
-    # connector wrote before this fixture was seeded): that history
-    # is the starting point for its email, and the ledger's entries
-    # append to it — never replace it.
+    # Binding history starts from the DURABLE bindings table —
+    # seeded bindings persisted independently of the mutable source
+    # rows (see airtable_reserve_raw) — then the seeded rows' own
+    # modeled histories (also persisted on sight), then the
+    # ledger's entries, deduplicated by marker at every step: a
+    # binding, once acknowledged, can never be erased by replacing
+    # or re-seeding the record that carried it.
     history = {}
+
+    def bind(email, marker, digest):
+        entries = history.setdefault(email, [])
+        if all(entry.get("marker") != marker for entry in entries if isinstance(entry, dict)):
+            entries.append({"marker": marker, "payload": digest})
+
+    for marker, email, digest in db.execute(
+            "SELECT marker, email, digest FROM airtable_bindings ORDER BY rowid"):
+        bind(email, marker, digest)
     for record in records:
         fields = record.get("fields") if isinstance(record, dict) else None
         if not isinstance(fields, dict) or not isinstance(fields.get("Email"), str):
@@ -811,14 +824,18 @@ def airtable_universe(db):
             except ValueError:
                 seeded = []
             if isinstance(seeded, list):
-                history[fields["Email"]] = seeded
+                for entry in seeded:
+                    if isinstance(entry, dict) and isinstance(entry.get("marker"), str) \
+                            and isinstance(entry.get("payload"), str):
+                        db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
+                                   (entry["marker"], fields["Email"], entry["payload"]))
+                        bind(fields["Email"], entry["marker"], entry["payload"])
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                              "ORDER BY rowid", (AIRTABLE,)):
         saved = json.loads(raw)
         email = saved["fields"]["Email"]
-        history.setdefault(email, []).append(
-            {"marker": saved["fields"]["ErrandEffect"],
-             "payload": airtable_payload_digest(saved["fields"])})
+        bind(email, saved["fields"]["ErrandEffect"],
+             airtable_payload_digest(saved["fields"]))
         merged = {"id": saved["id"], "createdTime": saved["createdTime"],
                   "fields": dict(saved["fields"], ErrandEffectHistory=json.dumps(history[email]))}
         for index, record in enumerate(records):
@@ -874,6 +891,34 @@ def airtable_reserve_raw(db):
                 usable = airtable_usable_id(payload.get("id"))
                 if usable:
                     db.execute("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)", (usable,))
+    # Seeded binding histories are persisted independently of the
+    # source rows in the same pass: a seeded record's modeled
+    # ErrandEffectHistory is the only evidence of a binding this
+    # connector acknowledged before the fixture existed, and the
+    # row itself is mutable vendor data — it can be replaced or
+    # re-seeded without the field. Once observed, a binding is
+    # durable (first claim wins) and the universe reconstruction
+    # starts from it, so replacing the row can never free an
+    # acknowledged marker for reuse under another email.
+    for (raw,) in db.execute("SELECT CAST(payload AS BLOB) FROM source_rows "
+                             "WHERE origin=? AND resource='records'", (AIRTABLE,)):
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        fields = payload.get("fields") if isinstance(payload, dict) else None
+        if not isinstance(fields, dict) or not isinstance(fields.get("Email"), str):
+            continue
+        try:
+            seeded = json.loads(fields.get("ErrandEffectHistory") or "[]")
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(seeded, list):
+            for entry in seeded:
+                if isinstance(entry, dict) and isinstance(entry.get("marker"), str) \
+                        and isinstance(entry.get("payload"), str):
+                    db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
+                               (entry["marker"], fields["Email"], entry["payload"]))
 
 
 def airtable_observe_ids(db, records):
