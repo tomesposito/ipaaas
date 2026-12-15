@@ -1435,8 +1435,10 @@ def airtable_upsert(db, body, media, preview):
                     for entry in attested_entries):
                 return {"error": {"type": "CONFLICTING_EFFECT",
                                   "message": "Unverifiable binding for this key"}}, 409
-        if current is not None and "ErrandEffect" in current["fields"] \
-                and current["fields"]["ErrandEffect"] != marker:
+        if current is not None and current["fields"].get("ErrandEffect") != marker:
+            # Judged against the record the destination holds for
+            # the email, marked or not, as in the adapter: a
+            # differing payload lands only when strictly newer.
             held = {k: v for k, v in current["fields"].items()
                     if k not in ("ErrandEffect", "ErrandEffectHistory")}
             offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}

@@ -1584,7 +1584,12 @@ def write_airtable(rows, send):
             acked.append((row, fields, receipt, current))
             continue
         current = by_email.get(row["email"])
-        if current is not None and "ErrandEffect" in current["fields"]:
+        if current is not None:
+            # Supersession is judged against whatever record the
+            # destination currently holds for the email, marked or
+            # not: a differing payload lands only when strictly
+            # newer, so a stale occurrence can never silently
+            # overwrite a fresher unmarked record either.
             held = {k: v for k, v in current["fields"].items()
                     if k not in ("ErrandEffect", "ErrandEffectHistory")}
             offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
