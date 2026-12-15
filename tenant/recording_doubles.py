@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -853,9 +854,13 @@ def airtable_reserve_raw(db):
     # parsed at all (NULL or numeric in the column, invalid JSON,
     # or nesting deep enough to exhaust the parser) is skipped
     # without taking down the scan or the reservations already made
-    # for its valid siblings.
-    for query in ("SELECT payload FROM source_rows WHERE origin=? AND resource='records'",
-                  "SELECT payload FROM effects WHERE origin=? AND resource='records'"):
+    # for its valid siblings. Payloads are fetched CAST AS BLOB:
+    # SQLite decodes TEXT while advancing the cursor, so a payload
+    # holding invalid UTF-8 would raise inside the fetch itself,
+    # before any per-row guard could run; as bytes, the decode
+    # happens inside json.loads, inside the guard.
+    for query in ("SELECT CAST(payload AS BLOB) FROM source_rows WHERE origin=? AND resource='records'",
+                  "SELECT CAST(payload AS BLOB) FROM effects WHERE origin=? AND resource='records'"):
         for (raw,) in db.execute(query, (AIRTABLE,)):
             try:
                 payload = json.loads(raw)
@@ -1375,12 +1380,15 @@ def serve(handler, path, host):
                 result, status = record_effect(db, host, body, media, key, preview)
             else:
                 result, status = {}, 403
-        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.OperationalError):
             # RecursionError: a pathologically nested stored payload
-            # exhausts the parser during reconstruction. The request
-            # refuses with 400 and the transaction still commits, so
-            # the id reservations made before reconstruction (the
-            # raw reservation runs first) stay durable.
+            # exhausts the parser during reconstruction.
+            # OperationalError: a stored TEXT payload holding invalid
+            # UTF-8 fails SQLite's own decoding during reconstruction.
+            # Either way the request refuses with 400 and the
+            # transaction still commits, so the id reservations made
+            # before reconstruction (the raw reservation runs first)
+            # stay durable.
             result, status = {}, 400
     if status == 429:
         # Slack models throttling as 429 with a Retry-After header, which the
