@@ -1548,9 +1548,19 @@ def write_airtable(rows, send):
     # against: rows for such an email are refused, never guessed.
     ambiguous = {email for email, marked in marked_by_email.items()
                  if len(marked) > 1 or marked[0] is not first_by_email[email]}
+    # The vendor's upsert itself refuses a key-field value that
+    # matches more than one record — there is no "first match wins"
+    # to merge into — so a row for a multiply-matched email is
+    # refused from the traversal, before any wire call, exactly as
+    # the vendor would refuse the PATCH.
+    matches = {}
+    for record in existing:
+        matches[record["fields"]["Email"]] = matches.get(record["fields"]["Email"], 0) + 1
     receipts, plan, acked = [], [], []
     for row in rows:
         if row["email"] in ambiguous:
+            raise ValueError("Conflicting sandbox effect")
+        if matches.get(row["email"], 0) > 1:
             raise ValueError("Conflicting sandbox effect")
         receipt = json.dumps([AIRTABLE, "records", row["key"]], separators=(",", ":"))
         marker = wire_key(receipt)

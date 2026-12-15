@@ -1245,6 +1245,18 @@ def airtable_upsert(db, body, media, preview):
         if len(marked) > 1 or (marked and marked[0] is not first_by_email[item["fields"]["Email"]]):
             return {"error": {"type": "CONFLICTING_EFFECT",
                               "message": "Ambiguous binding for this email"}}, 409
+    # The vendor's own upsert semantics, enforced in the transaction
+    # as on the wire: a key-field value matching more than one record
+    # is refused outright (the published INVALID_MULTIPLE_MATCHES
+    # refusal) — the upsert never picks the first match and merges
+    # into it.
+    email_counts = {}
+    for record in universe:
+        email_counts[record["fields"]["Email"]] = email_counts.get(record["fields"]["Email"], 0) + 1
+    for item in data["records"]:
+        if email_counts.get(item["fields"]["Email"], 0) > 1:
+            return {"error": {"type": "INVALID_MULTIPLE_MATCHES",
+                              "message": "Multiple records match the upsert key field"}}, 422
     # The latest binding per email, from the ledger: the occurrence
     # the destination currently holds for that email, chosen by
     # parsed stamp then ledger order, as in the universe merge.

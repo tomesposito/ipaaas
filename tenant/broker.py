@@ -388,9 +388,20 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and host == sandbox.AIRTABLE and response.status == 422:
-                    response.read()
-                    raise sandbox.StaleOffset("Airtable offset expired")
+                if adapter and host == sandbox.AIRTABLE and response.status == 422 and method == "GET":
+                    # Not every Airtable 422 is an expired offset:
+                    # only a list refusal typed INVALID_OFFSET is.
+                    # Any other 422 (a validation failure on the
+                    # first page, say) is a plain refusal — restarting
+                    # the traversal over it would loop pointlessly,
+                    # and a PATCH 422 is never StaleOffset at all.
+                    try:
+                        etype = json.loads(response.read()).get("error", {}).get("type")
+                    except ValueError:
+                        etype = None
+                    if etype == "INVALID_OFFSET":
+                        raise sandbox.StaleOffset("Airtable offset expired")
+                    raise ValueError("Test connector refused request (422)")
                 if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS, sandbox.HUBSPOT, sandbox.AIRTABLE}
                                                             or (host == sandbox.STRIPE and method == "GET")):
                     retry_after = response.getheader("Retry-After")

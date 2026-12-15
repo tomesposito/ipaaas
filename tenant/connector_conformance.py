@@ -2079,6 +2079,25 @@ def airtable_connector(e):
     sync = [{"key": "sync-" + r["id"][3:], "email": r["email"], "name": r["name"],
              "updated_at": r["updated_at"]} for r in batch["rows"] if r["email"]]
     assert [r["key"] for r in sync] == ["sync-2", "sync-3", "sync-5"]
+    # The destination still holds two records for a@example.test
+    # (rec1 behind rec2): the vendor's upsert refuses a key-field
+    # value matching more than one record, so the sync is refused
+    # whole — in preview and dispatch alike, with no wire PATCH —
+    # until the duplicate is resolved. The fixture resolves it the
+    # way an operator would (the stale duplicate goes), and the
+    # sync below then runs against unique key-field values.
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", sync)
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Airtable upsert accepted a multiply-matched key field")
+    assert upsert_calls() == 0
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (AIRTABLE,)) == [(0,)]
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND resource='records' AND seq=1",
+                   (AIRTABLE,))
     assert call("build", grants, "warehouse", "POST", sync)["committed"] == 3
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (AIRTABLE,)) == [(0,)]
     first = call("dispatch", grants, "warehouse", "POST", sync)
@@ -2176,14 +2195,14 @@ def airtable_connector(e):
     # Expired offset mid-traversal: the traversal restarts from the
     # beginning (never resumes mid-way) and the read still ends with
     # each record once. The failed attempt costs a first page and the
-    # refused second page; the restart costs a full 4-page traversal
-    # (7 records in the universe by now).
+    # refused second page; the restart costs a full 3-page traversal
+    # (6 records in the universe by now).
     gets_now = get_calls()
     with connection(e.broker.fixture) as db:
         db.execute("UPDATE airtable_meta SET value='1' WHERE key='expire_next'")
     batch = call("dispatch", grants, "crm", "GET")
     assert batch["expected"] == 6 and len({r["id"] for r in batch["rows"]}) == 6
-    assert get_calls() == gets_now + 6
+    assert get_calls() == gets_now + 5
     # Offsets that keep expiring refuse after bounded restarts.
     with connection(e.broker.fixture) as db:
         db.execute("UPDATE airtable_meta SET value='99' WHERE key='expire_next'")
