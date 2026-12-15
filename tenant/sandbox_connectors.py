@@ -722,7 +722,7 @@ def hubspot_send(send, method, path, *args):
             time.sleep(min(err.retry_after, 2))
 
 
-HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?")
+HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z)?")
 
 
 class SearchCeiling(ValueError):
@@ -734,16 +734,18 @@ class SearchCeiling(ValueError):
 
 
 def hubspot_stamp_key(value):
-    """Ordering key for a canonical HubSpot timestamp: a plain date
-    (midnight UTC) or a full UTC timestamp ending in Z. Anything else
-    — a numeric offset, a naive time, a malformed string — is not a
-    canonical stamp and returns None, so string comparison can never
+    """Ordering key for a canonical timestamp: a plain date
+    (midnight UTC) or a full UTC timestamp ending in Z, with or
+    without fractional seconds (the vendor's own creation
+    timestamps carry milliseconds). Anything else — a numeric
+    offset, a naive time, a malformed string — is not a canonical
+    stamp and returns None, so string comparison can never
     silently stand in for instant comparison."""
     if not isinstance(value, str) or not HUBSPOT_STAMP.fullmatch(value):
         return None
     try:
         if "T" in value:
-            return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
         return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
@@ -1656,11 +1658,31 @@ def write_airtable(rows, send):
                               json.dumps(body), "application/json",
                               wire_key(json.dumps([r for _, _, r, _, _ in combined], separators=(",", ":"))))
         records = reply.get("records")
-        if set(reply) != {"records"} or not isinstance(records, list) or len(records) != len(combined):
+        created_ids, updated_ids = reply.get("createdRecords"), reply.get("updatedRecords")
+        # The vendor's upsert reply carries the created and updated
+        # record ids in their own arrays alongside the records: both
+        # must be present, disjoint, and together name exactly the
+        # returned records — a successful write whose reply cannot
+        # be reconciled is unverified, never committed on faith.
+        if not set(reply) <= {"records", "createdRecords", "updatedRecords"} \
+                or not isinstance(records, list) or len(records) != len(combined) \
+                or not isinstance(created_ids, list) or not isinstance(updated_ids, list) \
+                or not all(isinstance(i, str) for i in created_ids + updated_ids) \
+                or set(created_ids) & set(updated_ids) \
+                or set(created_ids) | set(updated_ids) != {r["id"] for r in records}:
             raise ValueError("Unverified Airtable upsert")
         assigned = {}
-        for (row, fields, _, _, _), record in zip(combined, records):
+        for (row, fields, _, is_plan, bound), record in zip(combined, records):
             if not valid_airtable_record(record) or record["fields"] != fields:
+                raise ValueError("Unverified Airtable upsert")
+            # The classification must match the traversal: a row
+            # whose email the traversal saw is an update, a row for
+            # a new email is a creation, an acknowledged row is an
+            # update of the record it was judged against.
+            if is_plan and bound is None:
+                if record["id"] not in created_ids:
+                    raise ValueError("Unverified Airtable upsert")
+            elif record["id"] not in updated_ids:
                 raise ValueError("Unverified Airtable upsert")
             prior = by_email.get(row["email"])
             if prior is not None and (record["id"] != prior["id"]

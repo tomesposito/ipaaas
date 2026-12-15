@@ -1502,7 +1502,7 @@ def airtable_upsert(db, body, media, preview):
             if suffix.isdecimal() and len(suffix) <= 18:
                 ledger_suffixes.append(int(suffix))
     next_suffix = max([int(stored_next) - 1] + ledger_suffixes)
-    results = []
+    results, created_ids, updated_ids = [], [], []
     for item in data["records"]:
         fields = item["fields"]
         marker = fields["ErrandEffect"]
@@ -1522,11 +1522,13 @@ def airtable_upsert(db, body, media, preview):
                 saved = {"id": marked[0]["id"], "createdTime": marked[0]["createdTime"],
                          "fields": saved["fields"]}
             results.append(saved)
+            updated_ids.append(saved["id"])
             continue
         if marker in seeded_bindings:
             _, _, record_h = seeded_bindings[marker]
             results.append({"id": record_h["id"], "createdTime": record_h["createdTime"],
                             "fields": fields})
+            updated_ids.append(record_h["id"])
             continue
         existing = by_email.get(fields["Email"])
         if existing is not None:
@@ -1566,10 +1568,15 @@ def airtable_upsert(db, body, media, preview):
                            (key, airtable_payload_digest(existing["fields"])))
         by_email[fields["Email"]] = record
         results.append(record)
+        (updated_ids if existing is not None else created_ids).append(record["id"])
     if not preview:
         db.execute("UPDATE airtable_meta SET value=? WHERE key='next_suffix'",
                    (str(next_suffix + 1),))
-    return {"records": results}, 200
+    # The vendor's upsert reply also names the created and updated
+    # record ids in their own arrays; the adapter verifies them
+    # against the records and its own traversal.
+    return {"records": results, "createdRecords": created_ids,
+            "updatedRecords": updated_ids}, 200
 
 
 def serve(handler, path, host):
