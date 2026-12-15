@@ -8,7 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from database import connection
 import reference_connectors as reference
-from sandbox_connectors import (GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
+from sandbox_connectors import (AIRTABLE, AIRTABLE_BASE, AIRTABLE_FIELDS, AIRTABLE_KEY_FIELD,
+                                AIRTABLE_PATH, AIRTABLE_TABLE, GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
                                 HUBSPOT_CONTACT_PROPERTIES, hubspot_stamp_key, REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
                                 SLACK, STRIPE, STRIPE_READ_RESOURCES, SLACK_CHANNELS,
@@ -35,6 +36,15 @@ def initialize(path):
         # 10,000-result limit; a test may lower it to exercise the
         # refusal without seeding ten thousand contacts.
         db.execute("INSERT OR IGNORE INTO hubspot_meta VALUES ('search_limit', '10000')")
+        db.execute("CREATE TABLE IF NOT EXISTS airtable_access(origin PRIMARY KEY, scopes)")
+        db.execute("CREATE TABLE IF NOT EXISTS airtable_rate(resource PRIMARY KEY, remaining INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS airtable_meta(key PRIMARY KEY, value)")
+        # Offsets carry the epoch they were issued under; bumping the
+        # epoch expires every outstanding offset. expire_next arms the
+        # expiry of that many freshly issued offsets (a test uses it
+        # to model an offset expiring mid-traversal).
+        db.execute("INSERT OR IGNORE INTO airtable_meta VALUES ('offset_epoch', '0')")
+        db.execute("INSERT OR IGNORE INTO airtable_meta VALUES ('expire_next', '0')")
         db.execute("CREATE TABLE IF NOT EXISTS wire_headers(request_id INTEGER PRIMARY KEY, content_type, replay_key)")
 
 
@@ -737,6 +747,184 @@ def hubspot_upsert(db, body, media, preview):
     return {"status": "COMPLETE", "results": results}, 201
 
 
+def airtable_access_error(db, scope):
+    row = db.execute("SELECT scopes FROM airtable_access WHERE origin=?", (AIRTABLE,)).fetchone()
+    if row is None:
+        return {"error": {"type": "AUTHENTICATION_REQUIRED",
+                          "message": "An authentication token is required"}}, 401
+    if scope not in row[0].split():
+        return {"error": {"type": "INVALID_PERMISSIONS",
+                          "message": f"The token lacks the {scope} scope"}}, 403
+    return None
+
+
+def airtable_throttled(db, resource):
+    row = db.execute("SELECT remaining FROM airtable_rate WHERE resource=?", (resource,)).fetchone()
+    if row and row[0] > 0:
+        db.execute("UPDATE airtable_rate SET remaining=? WHERE resource=?", (row[0] - 1, resource))
+        return True
+    return False
+
+
+def airtable_universe(db):
+    """The double's records: the seeded source rows with the upsert
+    effects applied in ledger order — an effect replaces the first
+    record carrying its key-field (Email) value, keeping that
+    record's id and createdTime, or appends a new record."""
+    records = [json.loads(raw) for (raw,) in db.execute(
+        "SELECT payload FROM source_rows WHERE origin=? AND resource='records' ORDER BY seq", (AIRTABLE,))]
+    for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
+                             "ORDER BY rowid", (AIRTABLE,)):
+        saved = json.loads(raw)
+        for index, record in enumerate(records):
+            if record["fields"]["Email"] == saved["fields"]["Email"]:
+                records[index] = {"id": record["id"], "createdTime": record["createdTime"],
+                                  "fields": saved["fields"]}
+                break
+        else:
+            records.append(saved)
+    return records
+
+
+def airtable_list(db, url):
+    """GET /v0/{base}/{table} against the double: offset pagination
+    (pageSize + opaque offset), the PAT's per-base scopes enforced
+    before any record is served, and the base rate limit (5 requests
+    per second per base, published) modeled only when a test arms it.
+    An offset issued under an older epoch is expired: HTTP 422
+    INVALID_OFFSET, and the caller restarts the traversal."""
+    query = parse_qs(url.query, keep_blank_values=True)
+    if set(query) - {"pageSize", "offset"} or any(len(v) != 1 for v in query.values()) \
+            or query.get("pageSize") != [str(reference.PAGE_SIZE)]:
+        return {}, 400
+    error = airtable_access_error(db, "data.records:read")
+    if error:
+        return error
+    if airtable_throttled(db, "list"):
+        return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
+                "retry_after": 1}, 429
+    records = airtable_universe(db)
+    epoch, = db.execute("SELECT value FROM airtable_meta WHERE key='offset_epoch'").fetchone()
+    start = 0
+    if "offset" in query:
+        parts = query["offset"][0].split(":")
+        if len(parts) != 2 or not parts[0].isascii() or not parts[0].isdecimal() \
+                or not parts[1].isascii() or not parts[1].isdecimal():
+            return {}, 400
+        if int(parts[0]) != int(epoch):
+            return {"error": {"type": "INVALID_OFFSET",
+                              "message": "The offset has expired"}}, 422
+        start = int(parts[1])
+        if start <= 0 or start > len(records) or start % reference.PAGE_SIZE:
+            return {}, 400
+    visible = records[start:start + reference.PAGE_SIZE]
+    # The collection version models a snapshot fingerprint of the
+    # full ordered collection (Airtable's real list responses carry
+    # no such field; this is the double's modeling aid, in the same
+    # pattern as Stripe's collection_version in C-04).
+    result = {"records": visible,
+              "collection_version": hashlib.sha256(
+                  json.dumps(records, sort_keys=True).encode()).hexdigest()}
+    if start + len(visible) < len(records):
+        result["offset"] = f"{epoch}:{start + len(visible)}"
+        expire, = db.execute("SELECT value FROM airtable_meta WHERE key='expire_next'").fetchone()
+        if int(expire) > 0:
+            # The offset just issued expires before it can be used:
+            # every outstanding offset (this one included) is stale.
+            db.execute("UPDATE airtable_meta SET value=? WHERE key='expire_next'",
+                       (str(int(expire) - 1),))
+            db.execute("UPDATE airtable_meta SET value=? WHERE key='offset_epoch'",
+                       (str(int(epoch) + 1),))
+    return result, 200
+
+
+def airtable_upsert(db, body, media, preview):
+    """PATCH /v0/{base}/{table} with performUpsert against the
+    double: upsert keyed on the declared key field (Email), at most
+    10 records per request (published). The ErrandEffect marker is
+    the ledger key (a repeat with a changed payload is a conflict);
+    supersession is revalidated inside the transaction; previews
+    validate and report the would-be records without landing an
+    effect. Rate limiting is modeled only when a test arms it."""
+    if media != "application/json":
+        return {}, 400
+    data = json.loads(body)
+    if not isinstance(data, dict) or set(data) != {"performUpsert", "records"} \
+            or data["performUpsert"] != {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]} \
+            or not isinstance(data["records"], list) or not data["records"] \
+            or len(data["records"]) > 10:
+        return {}, 400
+    for item in data["records"]:
+        fields = item.get("fields") if isinstance(item, dict) else None
+        if not isinstance(item, dict) or set(item) != {"fields"} or not isinstance(fields, dict) \
+                or set(fields) != AIRTABLE_FIELDS | {"ErrandEffect"} \
+                or not all(isinstance(v, str) and v for v in fields.values()) \
+                or "@" not in fields["Email"] or hubspot_stamp_key(fields["Updated"]) is None \
+                or not re.fullmatch(r"[0-9a-f]{64}", fields["ErrandEffect"]):
+            return {}, 400
+    error = airtable_access_error(db, "data.records:write")
+    if error:
+        return error
+    if airtable_throttled(db, "upsert"):
+        return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
+                "retry_after": 1}, 429
+    universe = airtable_universe(db)
+    by_email = {}
+    for record in universe:
+        by_email.setdefault(record["fields"]["Email"], record)
+    # Validate the whole batch against the marker ledger and the
+    # destination's current state before any insert: a conflict on a
+    # later input must not leave earlier inputs committed.
+    seen_markers, seen_emails = {}, {}
+    for item in data["records"]:
+        fields = item["fields"]
+        marker = fields["ErrandEffect"]
+        if seen_markers.setdefault(marker, fields) != fields \
+                or seen_emails.setdefault(fields["Email"], fields) != fields:
+            return {"error": {"type": "CONFLICTING_EFFECT",
+                              "message": "Conflicting occurrences in one batch"}}, 409
+        prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
+                           "AND business_key=?", (AIRTABLE, "marker:" + marker)).fetchone()
+        if prior and json.loads(prior[0])["fields"] != fields:
+            return {"error": {"type": "CONFLICTING_EFFECT",
+                              "message": "Conflicting effect for this key"}}, 409
+        if not prior:
+            current = by_email.get(fields["Email"])
+            if current is not None and "ErrandEffect" in current["fields"] \
+                    and current["fields"]["ErrandEffect"] != marker:
+                held = {k: v for k, v in current["fields"].items() if k != "ErrandEffect"}
+                offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
+                if held != offered and (hubspot_stamp_key(fields["Updated"])
+                                        <= hubspot_stamp_key(current["fields"]["Updated"])):
+                    return {"error": {"type": "CONFLICTING_EFFECT",
+                                      "message": "Superseded effect for this email"}}, 409
+    suffixes = [int(record["id"][3:]) for record in universe if record["id"][3:].isdecimal()]
+    next_suffix = max(suffixes, default=0)
+    results = []
+    for item in data["records"]:
+        fields = item["fields"]
+        key = "marker:" + fields["ErrandEffect"]
+        prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
+                           "AND business_key=?", (AIRTABLE, key)).fetchone()
+        if prior:
+            results.append(json.loads(prior[0]))
+            continue
+        existing = by_email.get(fields["Email"])
+        if existing is not None:
+            record = {"id": existing["id"], "createdTime": existing["createdTime"],
+                      "fields": fields}
+        else:
+            next_suffix += 1
+            record = {"id": f"rec{next_suffix}", "createdTime": fields["Updated"] + "T00:00:00Z",
+                      "fields": fields}
+        if not preview:
+            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                       (AIRTABLE, "records", key, json.dumps(record, sort_keys=True)))
+        by_email[fields["Email"]] = record
+        results.append(record)
+    return {"records": results}, 200
+
+
 def serve(handler, path, host):
     url = urlsplit(handler.path)
     method = handler.command
@@ -756,7 +944,11 @@ def serve(handler, path, host):
                                             + r"/values/([A-Za-z]+)", url.path)
             sheets_append_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
                                                + r"/values/([A-Za-z]+):append", url.path)
-            if host == GITHUB and method == "GET" and url.path == GITHUB_REPO + "/issues":
+            if host == AIRTABLE and method == "GET" and url.path == AIRTABLE_PATH:
+                result, status = airtable_list(db, url)
+            elif host == AIRTABLE and method == "PATCH" and url.path == AIRTABLE_PATH:
+                result, status = airtable_upsert(db, body, media, preview)
+            elif host == GITHUB and method == "GET" and url.path == GITHUB_REPO + "/issues":
                 result, status = github_list(db, url, github_issues(db))
             elif host == GITHUB and method == "GET" and comment:
                 result, status = github_list(db, url, github_comments(db, int(comment.group(1))))

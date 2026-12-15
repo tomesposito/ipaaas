@@ -92,6 +92,9 @@ class Broker:
             def do_POST(self):
                 self.handle_effect("warehouse")
 
+            def do_PATCH(self):
+                self.handle_effect("warehouse")
+
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -119,6 +122,19 @@ class Broker:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
             db.execute("DELETE FROM keys WHERE name=?", (name,))
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (name,))
+
+    def rotate_airtable(self):
+        self._enroll(sandbox.AIRTABLE, rotate=True)
+
+    def revoke_airtable(self):
+        # Revocation establishes the same final state regardless of
+        # which records already exist, as with Stripe: the vault key,
+        # the verifier, and the modeled scope grant all go.
+        with connection(self.vault) as db:
+            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            db.execute("DELETE FROM keys WHERE name=?", (sandbox.AIRTABLE,))
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.AIRTABLE,))
+            db.execute("DELETE FROM fixture.airtable_access WHERE origin=?", (sandbox.AIRTABLE,))
 
     def rotate_github(self):
         self._enroll(sandbox.GITHUB, rotate=True)
@@ -191,7 +207,7 @@ class Broker:
         addresses = {a[4][0] for a in answers}
         if addresses != {"127.0.0.1"}:
             raise PermissionError("Fixture DNS outside reserved loopback")
-        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB, sandbox.SHEETS, sandbox.HUBSPOT} else "Fixture "
+        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB, sandbox.SHEETS, sandbox.HUBSPOT, sandbox.AIRTABLE} else "Fixture "
         secret = prefix + secrets.token_urlsafe(32)
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
@@ -236,6 +252,9 @@ class Broker:
                 db.execute("INSERT OR REPLACE INTO fixture.hubspot_access VALUES (?,?,?,?)",
                            (name, " ".join(sorted(sandbox.HUBSPOT_SCOPES)), time.time() + 3600,
                             refresh_hash))
+            if name == sandbox.AIRTABLE:
+                db.execute("INSERT OR REPLACE INTO fixture.airtable_access VALUES (?,?)",
+                           (name, " ".join(sorted(sandbox.AIRTABLE_SCOPES))))
 
     def connected(self):
         with connection(self.vault) as db:
@@ -308,6 +327,10 @@ class Broker:
                 if not isinstance(rows, list) or not rows or not all(
                         sandbox.valid_hubspot_write(row) for row in rows):
                     raise PermissionError("Unclassified HubSpot fields")
+            elif adapter and host == sandbox.AIRTABLE:
+                if not isinstance(rows, list) or not rows or not all(
+                        sandbox.valid_airtable_write(row) for row in rows):
+                    raise PermissionError("Unclassified Airtable fields")
             elif adapter:
                 if not isinstance(rows, list) or not all(sandbox.valid_contact(row) for row in rows):
                     raise PermissionError("Unclassified webhook fields")
@@ -343,7 +366,10 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS, sandbox.HUBSPOT}
+                if adapter and host == sandbox.AIRTABLE and response.status == 422:
+                    response.read()
+                    raise sandbox.StaleOffset("Airtable offset expired")
+                if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS, sandbox.HUBSPOT, sandbox.AIRTABLE}
                                                             or (host == sandbox.STRIPE and method == "GET")):
                     retry_after = response.getheader("Retry-After")
                     response.read()
