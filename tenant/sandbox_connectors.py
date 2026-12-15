@@ -13,6 +13,7 @@ SLACK = "slack.test"
 STRIPE = "stripe.test"
 GITHUB = "github.test"
 SHEETS = "sheets.test"
+HUBSPOT = "hubspot.test"
 PAIRS = (
     {"crm": REST, "warehouse": REST},
     {"crm": SLACK, "warehouse": REST},
@@ -22,6 +23,7 @@ PAIRS = (
     {"crm": SLACK, "warehouse": SLACK},
     {"crm": SHEETS, "warehouse": SHEETS},
     {"crm": STRIPE, "warehouse": STRIPE},
+    {"crm": HUBSPOT, "warehouse": HUBSPOT},
 )
 OPERATIONS = {
     ("crm", REST, "GET", "contacts"): "read",
@@ -39,7 +41,22 @@ OPERATIONS = {
     ("crm", STRIPE, "GET", "charges"): "read",
     ("crm", STRIPE, "GET", "subscriptions"): "read",
     ("crm", STRIPE, "GET", "invoices"): "read",
+    ("crm", HUBSPOT, "GET", "contacts"): "read",
+    ("crm", HUBSPOT, "GET", "companies"): "read",
+    ("warehouse", HUBSPOT, "POST", "contacts"): "upsert",
 }
+HUBSPOT_CONTACT_PROPERTIES = ("email", "firstname", "lastname", "hs_lastmodifieddate")
+HUBSPOT_COMPANY_PROPERTIES = ("name", "domain", "hs_lastmodifieddate")
+HUBSPOT_READ_SCOPES = {"crm.objects.contacts.read", "crm.objects.companies.read"}
+HUBSPOT_WRITE_SCOPES = {"crm.objects.contacts.write"}
+HUBSPOT_SCOPES = HUBSPOT_READ_SCOPES | HUBSPOT_WRITE_SCOPES
+# HubSpot's published ceiling: a search query can page through at most
+# 10,000 results, however large the declared total. A sync whose source
+# total exceeds it cannot be reconciled, so it refuses before writing.
+HUBSPOT_SEARCH_LIMIT = 10000
+HUBSPOT_MAX_ATTEMPTS = 3
+HUBSPOT_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
+HUBSPOT_MARKER = re.compile(r"[0-9a-f]{64}")
 STRIPE_READ_RESOURCES = {"charges", "subscriptions", "invoices"}
 STRIPE_READ_SCOPES = {"charges:read", "subscriptions:read", "invoices:read"}
 STRIPE_SCOPES = STRIPE_READ_SCOPES | {"invoice_items:write"}
@@ -664,15 +681,273 @@ def read_stripe(resource, send):
             raise ValueError("Invalid Stripe continuation")
 
 
+def hubspot_send(send, method, path, *args):
+    """One HubSpot wire call with the rate-limit discipline: HTTP 429
+    with a Retry-After header is classified as throttling, retried up to
+    HUBSPOT_MAX_ATTEMPTS total tries, then surfaced as Throttled."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return send(method, path, *args)
+        except Throttled as err:
+            if attempt >= HUBSPOT_MAX_ATTEMPTS:
+                raise
+            time.sleep(min(err.retry_after, 2))
+
+
+def valid_hubspot_object(resource, obj):
+    """One object from a HubSpot list or search page. The shape is
+    exact: any extra or missing field, an archived object, or a
+    last-modified property that disagrees with the object's updatedAt
+    is drift and refuses the whole traversal. A contact may carry the
+    connector's own errand_effect custom property (written by the
+    batch upsert); nothing else may be added."""
+    if not isinstance(obj, dict) or set(obj) != {"id", "properties", "createdAt", "updatedAt", "archived"}:
+        return False
+    if not (isinstance(obj["id"], str) and obj["id"].isascii() and obj["id"].isdecimal()
+            and int(obj["id"]) > 0):
+        return False
+    if obj["archived"] is not False or not isinstance(obj["createdAt"], str) or not obj["createdAt"] \
+            or not isinstance(obj["updatedAt"], str) or not obj["updatedAt"]:
+        return False
+    props = obj["properties"]
+    if not isinstance(props, dict):
+        return False
+    keys = set(HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES)
+    if resource == "contacts" and "errand_effect" in props:
+        if not (isinstance(props["errand_effect"], str)
+                and HUBSPOT_MARKER.fullmatch(props["errand_effect"])):
+            return False
+        keys.add("errand_effect")
+    return (set(props) == keys and all(isinstance(props[k], str) for k in keys)
+            and props["hs_lastmodifieddate"] == obj["updatedAt"])
+
+
+def hubspot_row(resource, obj):
+    props = obj["properties"]
+    if resource == "contacts":
+        return dict(id=obj["id"], email=props["email"],
+                    name=(props["firstname"] + " " + props["lastname"]).strip(),
+                    updated_at=props["hs_lastmodifieddate"])
+    return dict(id=obj["id"], name=props["name"], domain=props["domain"],
+                updated_at=props["hs_lastmodifieddate"])
+
+
+def hubspot_objects(send, resource):
+    """Traverse one HubSpot list endpoint with after-cursor pagination.
+    The list endpoints declare no total, so completeness is proven by
+    the traversal itself: a non-final page must be exactly full, no
+    continuation page may be empty, the next cursor must name the last
+    object served (the double models paging.next.after that way), and
+    no object id may repeat — a repeat with different fields is
+    mid-traversal drift, an identical repeat means the cursor looped."""
+    properties = HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES
+    objects, seen, after = [], {}, None
+    while True:
+        query = {"limit": PAGE_SIZE, "properties": ",".join(properties)}
+        if after is not None:
+            query["after"] = after
+        page = hubspot_send(send, "GET", f"/crm/v3/objects/{resource}?" + urlencode(query))
+        results, paging = page.get("results"), page.get("paging")
+        if not isinstance(results, list) or not set(page) <= {"results", "paging"} \
+                or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
+                                               and isinstance(paging["next"], dict)
+                                               and set(paging["next"]) == {"after"}
+                                               and isinstance(paging["next"]["after"], str))):
+            raise ValueError("Invalid HubSpot page")
+        if not results:
+            if after is None and "paging" not in page:
+                return objects
+            raise ValueError("Empty HubSpot page during traversal")
+        if len(results) > PAGE_SIZE or ("paging" in page and len(results) != PAGE_SIZE):
+            raise ValueError("Invalid HubSpot page size during traversal")
+        for obj in results:
+            if not valid_hubspot_object(resource, obj):
+                raise ValueError("Invalid HubSpot object")
+            prior = seen.get(obj["id"])
+            if prior is not None:
+                if prior != obj:
+                    raise ValueError("HubSpot object changed during traversal")
+                raise ValueError("Duplicate HubSpot object")
+            seen[obj["id"]] = obj
+            objects.append(obj)
+            if len(objects) > HUBSPOT_TRAVERSAL_LIMIT:
+                raise ValueError("HubSpot traversal exceeds limit")
+        if "paging" not in page:
+            return objects
+        cursor = paging["next"]["after"]
+        if cursor != results[-1]["id"] or cursor == after:
+            raise ValueError("Invalid HubSpot continuation")
+        after = cursor
+
+
+def read_hubspot(resource, send):
+    if resource not in {"contacts", "companies"}:
+        raise ValueError("Unknown HubSpot read resource")
+    rows = [hubspot_row(resource, obj) for obj in hubspot_objects(send, resource)]
+    if resource == "contacts":
+        # Read with dedupe: one row per email, the latest
+        # hs_lastmodifieddate wins (ties go to the larger id, the
+        # vendor's later record). A contact with no email has no dedupe
+        # key and is kept as served; the job layer rejects it.
+        kept, slot = [], {}
+        for row in rows:
+            if not row["email"]:
+                kept.append(row)
+            elif row["email"] in slot:
+                prior = kept[slot[row["email"]]]
+                if (row["updated_at"], int(row["id"])) > (prior["updated_at"], int(prior["id"])):
+                    kept[slot[row["email"]]] = row
+            else:
+                slot[row["email"]] = len(kept)
+                kept.append(row)
+        rows = kept
+    return dict(rows=rows, expected=len(rows))
+
+
+def hubspot_search(send):
+    """Traverse the contacts search API. Search declares a total on
+    every page: the first page pins it, a restated total is drift, the
+    accumulated objects must reconcile with it exactly, and a total
+    beyond the vendor's published search ceiling refuses outright —
+    the traversal could never prove completeness, so nothing built on
+    it may write."""
+    objects, seen, after, total = [], {}, None, None
+    while True:
+        body = {"filterGroups": [], "properties": list(HUBSPOT_CONTACT_PROPERTIES),
+                "limit": PAGE_SIZE}
+        if after is not None:
+            body["after"] = after
+        page = hubspot_send(send, "POST", "/crm/v3/objects/contacts/search",
+                            json.dumps(body), "application/json")
+        results, paging = page.get("results"), page.get("paging")
+        if type(page.get("total")) is not int or page["total"] < 0 or not isinstance(results, list) \
+                or not set(page) <= {"total", "results", "paging"} \
+                or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
+                                               and isinstance(paging["next"], dict)
+                                               and set(paging["next"]) == {"after"}
+                                               and isinstance(paging["next"]["after"], str))):
+            raise ValueError("Invalid HubSpot search page")
+        if total is None:
+            total = page["total"]
+            if total > HUBSPOT_SEARCH_LIMIT:
+                raise ValueError("HubSpot search total exceeds the documented completeness limit")
+        elif page["total"] != total:
+            raise ValueError("HubSpot search total changed during traversal")
+        if not results:
+            if total == 0 and after is None and "paging" not in page:
+                return objects
+            raise ValueError("Empty HubSpot search page during traversal")
+        if len(results) > PAGE_SIZE or ("paging" in page and len(results) != PAGE_SIZE):
+            raise ValueError("Invalid HubSpot search page size during traversal")
+        for obj in results:
+            if not valid_hubspot_object("contacts", obj):
+                raise ValueError("Invalid HubSpot object")
+            prior = seen.get(obj["id"])
+            if prior is not None:
+                if prior != obj:
+                    raise ValueError("HubSpot object changed during traversal")
+                raise ValueError("Duplicate HubSpot object")
+            seen[obj["id"]] = obj
+            objects.append(obj)
+        if "paging" not in page:
+            if len(objects) != total:
+                raise ValueError("HubSpot search does not reconcile with the declared total")
+            return objects
+        cursor = paging["next"]["after"]
+        if cursor != results[-1]["id"] or cursor == after:
+            raise ValueError("Invalid HubSpot continuation")
+        after = cursor
+
+
+def valid_hubspot_write(row):
+    return (isinstance(row, dict) and set(row) == {"key", "email", "name", "updated_at"}
+            and all(isinstance(row[k], str) and row[k] for k in ("key", "email", "name", "updated_at"))
+            and "@" in row["email"])
+
+
+def hubspot_properties(row, marker):
+    first, _, last = row["name"].partition(" ")
+    return {"email": row["email"], "firstname": first, "lastname": last,
+            "hs_lastmodifieddate": row["updated_at"], "errand_effect": marker}
+
+
+def write_hubspot(rows, send):
+    """Sync (upsert) contacts, batch-upsert keyed on email. The search
+    API's declared total is reconciled before any write: the sync
+    searches first, and only a search whose traversal reconciles
+    exactly — and whose total is inside the search ceiling — lets the
+    batch proceed. HubSpot's batch upsert carries no idempotency key,
+    so the adapter owns the business-receipt guarantee: the receipt's
+    SHA-256 travels as the errand_effect custom property, a replay
+    finds its own marker in the search results and never re-upserts,
+    and the same key under a changed payload or another email is a
+    conflict."""
+    existing = hubspot_search(send)
+    by_marker, by_email = {}, {}
+    for obj in existing:
+        marker = obj["properties"].get("errand_effect")
+        if marker is not None:
+            by_marker[marker] = obj
+        by_email.setdefault(obj["properties"]["email"], obj)
+    receipts, plan = [], []
+    for row in rows:
+        receipt = json.dumps([HUBSPOT, "contacts", row["key"]], separators=(",", ":"))
+        marker = wire_key(receipt)
+        props = hubspot_properties(row, marker)
+        found = by_marker.get(marker)
+        if found is not None:
+            if found["properties"] != props:
+                raise ValueError("Conflicting sandbox effect")
+            receipts.append(receipt)
+            continue
+        plan.append((row, props, receipt))
+        receipts.append(receipt)
+    if plan:
+        inputs = [{"idProperty": "email", "id": row["email"], "properties": props}
+                  for row, props, _ in plan]
+        reply = hubspot_send(send, "POST", "/crm/v3/objects/contacts/batch/upsert",
+                             json.dumps({"inputs": inputs}), "application/json",
+                             wire_key(json.dumps([r for _, _, r in plan], separators=(",", ":"))))
+        results = reply.get("results")
+        if reply.get("status") != "COMPLETE" or not isinstance(results, list) \
+                or len(results) != len(plan) or not set(reply) <= {"status", "results"}:
+            raise ValueError("Unverified HubSpot upsert")
+        for (row, props, _), result in zip(plan, results):
+            if not isinstance(result, dict) or set(result) != {"id", "properties", "updatedAt"} \
+                    or result["properties"] != props or result["updatedAt"] != row["updated_at"] \
+                    or not (isinstance(result["id"], str) and result["id"].isascii()
+                            and result["id"].isdecimal() and int(result["id"]) > 0):
+                raise ValueError("Unverified HubSpot upsert")
+            prior = by_email.get(row["email"])
+            if prior is not None and result["id"] != prior["id"]:
+                raise ValueError("Unverified HubSpot upsert")
+    return {"committed": len(receipts), "receipts": receipts}
+
+
 def request(host, method, resource, rows, after, send):
     if method == "GET":
         if host == GITHUB:
             return read_github(send)
         if host == SHEETS:
             return read_sheets(send)
+        if host == HUBSPOT:
+            return read_hubspot(resource, send)
         if host == STRIPE:
             return read_stripe(resource, send)
         return read_slack(send) if host == SLACK else read_rest(resource, after or 0, send)
+    if host == HUBSPOT:
+        # Validate the whole batch before any wire call, as with Slack:
+        # one key with two payloads is refused whole; identical
+        # duplicates collapse to one upserted row.
+        unique = []
+        for row in rows:
+            if any(u["key"] == row["key"] and u != row for u in unique):
+                raise ValueError("Conflicting sandbox effect")
+            if all(u != row for u in unique):
+                unique.append(row)
+        return write_hubspot(unique, send)
     if host == SHEETS:
         # Validate the whole batch before any wire call, as with Slack:
         # one key with two payloads is refused whole; identical duplicates

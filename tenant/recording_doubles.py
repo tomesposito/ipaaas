@@ -7,7 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from database import connection
 import reference_connectors as reference
-from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SHEETS, SHEETS_READ_SCOPES,
+from sandbox_connectors import (GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
+                                HUBSPOT_CONTACT_PROPERTIES, REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
                                 SLACK, STRIPE, STRIPE_READ_RESOURCES, SLACK_CHANNELS,
                                 SLACK_DIRECTORY_SCOPES, SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS,
@@ -26,6 +27,13 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS sheets_rate(sheet PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_access(origin PRIMARY KEY, scopes)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_throttle(resource PRIMARY KEY, remaining INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS hubspot_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
+        db.execute("CREATE TABLE IF NOT EXISTS hubspot_rate(resource PRIMARY KEY, remaining INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS hubspot_meta(key PRIMARY KEY, value)")
+        # The modeled search ceiling defaults to HubSpot's published
+        # 10,000-result limit; a test may lower it to exercise the
+        # refusal without seeding ten thousand contacts.
+        db.execute("INSERT OR IGNORE INTO hubspot_meta VALUES ('search_limit', '10000')")
         db.execute("CREATE TABLE IF NOT EXISTS wire_headers(request_id INTEGER PRIMARY KEY, content_type, replay_key)")
 
 
@@ -410,6 +418,174 @@ def stripe_list(db, url, resource):
             "url": f"/v1/{resource}", "collection_version": version}, 200
 
 
+def hubspot_access_error(db, scope):
+    row = db.execute("SELECT scopes,expires FROM hubspot_access WHERE origin=?", (HUBSPOT,)).fetchone()
+    if row is None:
+        return {"status": "error", "message": "Authentication credentials not found",
+                "correlationId": "fixture"}, 401
+    scopes, expires = row
+    if expires <= time.time():
+        return {"status": "error", "message": "The access token expired",
+                "correlationId": "fixture"}, 401
+    if scope not in scopes.split():
+        return {"status": "error", "message": f"Missing scope {scope}",
+                "correlationId": "fixture"}, 403
+    return None
+
+
+def hubspot_throttled(db, resource):
+    row = db.execute("SELECT remaining FROM hubspot_rate WHERE resource=?", (resource,)).fetchone()
+    if row and row[0] > 0:
+        db.execute("UPDATE hubspot_rate SET remaining=? WHERE resource=?", (row[0] - 1, resource))
+        return True
+    return False
+
+
+def hubspot_universe(db, resource):
+    """The double's contact/company objects: the seeded source rows
+    merged with the batch-upsert effects. An upsert is keyed on email,
+    so one object per email survives — the effect's object replaces
+    every seeded object carrying that email — ordered by numeric id."""
+    objects = [json.loads(raw) for (raw,) in db.execute(
+        "SELECT payload FROM source_rows WHERE origin=? AND resource=? ORDER BY seq", (HUBSPOT, resource))]
+    if resource != "contacts":
+        return sorted(objects, key=lambda obj: int(obj["id"]))
+    effects = {}
+    for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts'",
+                             (HUBSPOT,)):
+        saved = json.loads(raw)
+        effects[saved["email"]] = {"id": saved["id"], "properties": saved["properties"],
+                                   "createdAt": saved["properties"]["hs_lastmodifieddate"],
+                                   "updatedAt": saved["properties"]["hs_lastmodifieddate"],
+                                   "archived": False}
+    merged = [obj for obj in objects if obj["properties"]["email"] not in effects]
+    merged += effects.values()
+    return sorted(merged, key=lambda obj: int(obj["id"]))
+
+
+def hubspot_page(db, objects, after):
+    start = 0
+    if after is not None:
+        ids = [obj["id"] for obj in objects]
+        if after not in ids:
+            return None
+        start = ids.index(after) + 1
+    visible = objects[start:start + reference.PAGE_SIZE]
+    result = {"results": visible}
+    if start + len(visible) < len(objects):
+        result["paging"] = {"next": {"after": visible[-1]["id"]}}
+    return result
+
+
+def hubspot_list(db, url, resource):
+    query = parse_qs(url.query, keep_blank_values=True)
+    if set(query) - {"limit", "after", "properties"} or any(len(v) != 1 for v in query.values()) \
+            or query.get("limit") != [str(reference.PAGE_SIZE)]:
+        return {}, 400
+    properties = HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES
+    if "properties" in query and query["properties"][0] != ",".join(properties):
+        return {}, 400
+    error = hubspot_access_error(db, f"crm.objects.{resource}.read")
+    if error:
+        return error
+    if hubspot_throttled(db, resource):
+        return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
+    result = hubspot_page(db, hubspot_universe(db, resource), query.get("after", [None])[0])
+    if result is None:
+        return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
+    return result, 200
+
+
+def hubspot_search(db, body, media):
+    """POST /crm/v3/objects/contacts/search against the double. The
+    declared total counts the whole merged universe, but paging stops
+    at the modeled search ceiling (HubSpot's published 10,000-result
+    limit): beyond it the remaining objects are simply unreachable,
+    which is exactly why the adapter refuses an over-limit total
+    before writing."""
+    if media != "application/json":
+        return {}, 400
+    data = json.loads(body)
+    if not isinstance(data, dict) or not set(data) <= {"filterGroups", "properties", "limit", "after"} \
+            or data.get("filterGroups") != [] or data.get("limit") != reference.PAGE_SIZE \
+            or data.get("properties") != list(HUBSPOT_CONTACT_PROPERTIES) \
+            or ("after" in data and not isinstance(data["after"], str)):
+        return {}, 400
+    error = hubspot_access_error(db, "crm.objects.contacts.read")
+    if error:
+        return error
+    if hubspot_throttled(db, "search"):
+        return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
+    universe = hubspot_universe(db, "contacts")
+    limit, = db.execute("SELECT value FROM hubspot_meta WHERE key='search_limit'").fetchone()
+    reachable = universe[:int(limit)]
+    result = hubspot_page(db, reachable, data.get("after"))
+    if result is None:
+        return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
+    result["total"] = len(universe)
+    return result, 200
+
+
+def hubspot_upsert(db, body, media, preview):
+    """POST /crm/v3/objects/contacts/batch/upsert against the double:
+    inputs keyed on email via idProperty. The errand_effect marker is
+    the ledger key (a repeat with a changed payload is a conflict);
+    previews validate and report the would-be ids without landing an
+    effect. Rate limiting is modeled only when a test arms it."""
+    if media != "application/json":
+        return {}, 400
+    data = json.loads(body)
+    if not isinstance(data, dict) or set(data) != {"inputs"} or not isinstance(data["inputs"], list) \
+            or not data["inputs"]:
+        return {}, 400
+    for item in data["inputs"]:
+        props = item.get("properties") if isinstance(item, dict) else None
+        if not isinstance(item, dict) or set(item) != {"idProperty", "id", "properties"} \
+                or item["idProperty"] != "email" or not isinstance(props, dict) \
+                or set(props) != set(HUBSPOT_CONTACT_PROPERTIES) | {"errand_effect"} \
+                or not all(isinstance(v, str) and v for v in props.values()) \
+                or item["id"] != props["email"] or "@" not in props["email"] \
+                or not re.fullmatch(r"[0-9a-f]{64}", props["errand_effect"]):
+            return {}, 400
+    error = hubspot_access_error(db, "crm.objects.contacts.write")
+    if error:
+        return error
+    if hubspot_throttled(db, "upsert"):
+        return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
+    universe = hubspot_universe(db, "contacts")
+    by_email = {}
+    for obj in universe:
+        by_email.setdefault(obj["properties"]["email"], obj)
+    next_id = max([int(obj["id"]) for obj in universe], default=0)
+    results = []
+    for item in data["inputs"]:
+        props = item["properties"]
+        key = "marker:" + props["errand_effect"]
+        payload = {"email": props["email"], "properties": props}
+        prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
+                           "AND business_key=?", (HUBSPOT, key)).fetchone()
+        if prior:
+            saved = json.loads(prior[0])
+            if saved["email"] != payload["email"] or saved["properties"] != props:
+                return {"status": "error", "message": "Conflicting effect for this key"}, 409
+            assigned = saved["id"]
+        else:
+            existing = by_email.get(props["email"])
+            if existing is not None:
+                assigned = existing["id"]
+            else:
+                next_id += 1
+                assigned = str(next_id)
+            payload["id"] = assigned
+            if not preview:
+                db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                           (HUBSPOT, "contacts", key, json.dumps(payload, sort_keys=True)))
+            by_email[props["email"]] = {"id": assigned, "properties": props}
+        results.append({"id": assigned, "properties": props,
+                        "updatedAt": props["hs_lastmodifieddate"]})
+    return {"status": "COMPLETE", "results": results}, 201
+
+
 def serve(handler, path, host):
     url = urlsplit(handler.path)
     method = handler.command
@@ -442,6 +618,14 @@ def serve(handler, path, host):
             elif host == STRIPE and method == "GET" and url.path[4:] in STRIPE_READ_RESOURCES \
                     and url.path.startswith("/v1/"):
                 result, status = stripe_list(db, url, url.path[4:])
+            elif host == HUBSPOT and method == "GET" and url.path in {"/crm/v3/objects/contacts",
+                                                                      "/crm/v3/objects/companies"}:
+                result, status = hubspot_list(db, url, url.path.rsplit("/", 1)[1])
+            elif host == HUBSPOT and method == "POST" and url.path == "/crm/v3/objects/contacts/search":
+                result, status = hubspot_search(db, body, media)
+            elif host == HUBSPOT and method == "POST" \
+                    and url.path == "/crm/v3/objects/contacts/batch/upsert":
+                result, status = hubspot_upsert(db, body, media, preview)
             elif host == SHEETS and method == "GET" and sheets_get_match:
                 result, status = sheets_get(db, url, sheets_get_match.group(1))
             elif host == SHEETS and method == "POST" and sheets_append_match:

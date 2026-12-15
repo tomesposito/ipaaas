@@ -145,6 +145,21 @@ class Broker:
             db.execute("DELETE FROM fixture.sheets_access WHERE origin=?", (sandbox.SHEETS,))
             db.execute("DELETE FROM refresh_tokens WHERE name=?", (sandbox.SHEETS,))
 
+    def rotate_hubspot(self):
+        # Models the OAuth refresh exchange, as with Sheets: the broker
+        # presents the refresh token it holds and receives a new
+        # short-lived access token; the double stores only its hash.
+        self._enroll(sandbox.HUBSPOT, rotate=True)
+
+    def revoke_hubspot(self):
+        with connection(self.vault) as db:
+            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.HUBSPOT,)).rowcount:
+                return
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.HUBSPOT,))
+            db.execute("DELETE FROM fixture.hubspot_access WHERE origin=?", (sandbox.HUBSPOT,))
+            db.execute("DELETE FROM refresh_tokens WHERE name=?", (sandbox.HUBSPOT,))
+
     def rotate_stripe(self):
         self._enroll(sandbox.STRIPE, rotate=True)
 
@@ -176,23 +191,24 @@ class Broker:
         addresses = {a[4][0] for a in answers}
         if addresses != {"127.0.0.1"}:
             raise PermissionError("Fixture DNS outside reserved loopback")
-        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB, sandbox.SHEETS} else "Fixture "
+        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB, sandbox.SHEETS, sandbox.HUBSPOT} else "Fixture "
         secret = prefix + secrets.token_urlsafe(32)
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
             refresh_hash = None
-            if name == sandbox.SHEETS:
+            if name in {sandbox.SHEETS, sandbox.HUBSPOT}:
                 # The broker retains the refresh token in its own vault
                 # table; the double stores only its hash. Rotation is the
                 # exchange: the retained token's hash must match the
                 # grant on record before a new access token is issued.
+                access_table = "sheets_access" if name == sandbox.SHEETS else "hubspot_access"
                 stored = db.execute("SELECT token FROM refresh_tokens WHERE name=?", (name,)).fetchone()
                 if rotate:
-                    grant = db.execute("SELECT refresh_hash FROM fixture.sheets_access WHERE origin=?",
+                    grant = db.execute(f"SELECT refresh_hash FROM fixture.{access_table} WHERE origin=?",
                                        (name,)).fetchone()
                     if not stored or not grant \
                             or hashlib.sha256(stored[0].encode()).hexdigest() != grant[0]:
-                        raise PermissionError("Sheets refresh exchange refused")
+                        raise PermissionError("OAuth refresh exchange refused")
                 elif not stored:
                     fresh = "fixture-refresh-" + secrets.token_urlsafe(32)
                     db.execute("INSERT OR REPLACE INTO refresh_tokens VALUES (?,?)", (name, fresh))
@@ -214,6 +230,10 @@ class Broker:
             if name == sandbox.SHEETS:
                 db.execute("INSERT OR REPLACE INTO fixture.sheets_access VALUES (?,?,?,?)",
                            (name, " ".join(sorted(sandbox.SHEETS_SCOPES)), time.time() + 3600,
+                            refresh_hash))
+            if name == sandbox.HUBSPOT:
+                db.execute("INSERT OR REPLACE INTO fixture.hubspot_access VALUES (?,?,?,?)",
+                           (name, " ".join(sorted(sandbox.HUBSPOT_SCOPES)), time.time() + 3600,
                             refresh_hash))
 
     def connected(self):
@@ -283,6 +303,10 @@ class Broker:
                 if not isinstance(rows, list) or not rows or not all(
                         sandbox.valid_sheets_write(row) for row in rows):
                     raise PermissionError("Unclassified Sheets fields")
+            elif adapter and host == sandbox.HUBSPOT:
+                if not isinstance(rows, list) or not rows or not all(
+                        sandbox.valid_hubspot_write(row) for row in rows):
+                    raise PermissionError("Unclassified HubSpot fields")
             elif adapter:
                 if not isinstance(rows, list) or not all(sandbox.valid_contact(row) for row in rows):
                     raise PermissionError("Unclassified webhook fields")
@@ -318,14 +342,14 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS}
+                if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS, sandbox.HUBSPOT}
                                                             or (host == sandbox.STRIPE and method == "GET")):
                     retry_after = response.getheader("Retry-After")
                     response.read()
                     raise sandbox.Throttled(int(retry_after) if retry_after and retry_after.isdecimal() else 1)
                 if adapter and response.status == 409:
                     raise ValueError("Conflicting sandbox effect")
-                if response.status != 200 and not (adapter and host == sandbox.GITHUB
+                if response.status != 200 and not (adapter and host in {sandbox.GITHUB, sandbox.HUBSPOT}
                                                     and method == "POST" and response.status == 201):
                     raise ValueError(f"Test connector refused request ({response.status})")
                 reply = json.load(response)

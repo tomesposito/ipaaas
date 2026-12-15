@@ -19,7 +19,7 @@ from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
-from sandbox_connectors import GITHUB, REST, SHEETS, SLACK, STRIPE, Throttled
+from sandbox_connectors import GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled
 from watchdog import activate
 
 
@@ -1184,6 +1184,330 @@ def stripe_connector(e):
     return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, restricted-key scope refusal per resource, rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + premature end-of-list + omitted object under an unchanged fingerprint + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + malformed status/identifier/currency/customer + wrong-list rejection verified"
 
 
+def hubspot_connector(e):
+    grants = ["read hubspot.test/contacts", "read hubspot.test/companies",
+              "upsert hubspot.test/contacts"]
+    members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
+    e.broker.connect_reference("crm", HUBSPOT)
+    e.broker.connect_reference("warehouse", HUBSPOT)
+
+    def contact(row):
+        return {"id": row["id"],
+                "properties": {"email": row["email"], "firstname": "Member", "lastname": row["id"],
+                               "hs_lastmodifieddate": row["updated_at"]},
+                "createdAt": row["updated_at"], "updatedAt": row["updated_at"], "archived": False}
+
+    def company(i, day):
+        stamp = f"2026-02-{day:02d}"
+        return {"id": str(100 + i),
+                "properties": {"name": f"Acme {i}", "domain": f"acme{i}.example.test",
+                               "hs_lastmodifieddate": stamp},
+                "createdAt": stamp, "updatedAt": stamp, "archived": False}
+
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(HUBSPOT, "contacts", i, json.dumps(contact(row)))
+                        for i, row in enumerate(members, 1)])
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(HUBSPOT, "companies", i, json.dumps(company(i, i)))
+                        for i in (1, 2, 3)])
+
+    def call(lane, grant_set, ref, method, rows=None, resource="contacts"):
+        with e.broker.session(lane, 1, "c05", grant_set) as (identity, refs):
+            return e.broker.request(identity, refs[ref], HUBSPOT, method, rows, resource=resource)
+
+    def upsert_posts():
+        return destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST'
+                                 AND preview=0 AND path LIKE '%batch/upsert%'""", (HUBSPOT,))[0][0]
+
+    # Reads: contacts dedupe by email (id 2 supersedes id 1 for
+    # a@example.test; the empty-email contact is kept for the job layer
+    # to reject), companies traverse plainly.
+    batch = call("dispatch", grants, "crm", "GET")
+    assert batch["expected"] == 4 and [r["id"] for r in batch["rows"]] == ["2", "3", "4", "5"]
+    assert batch["rows"][0] == {"id": "2", "email": "a@example.test", "name": "Member 2",
+                                "updated_at": "2026-01-02"}
+    props = "properties=email%2Cfirstname%2Clastname%2Chs_lastmodifieddate"
+    assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
+                             AND path LIKE '/crm/v3/objects/contacts%' ORDER BY rowid""",
+                       (HUBSPOT,)) == [
+        (f"/crm/v3/objects/contacts?limit=2&{props}",),
+        (f"/crm/v3/objects/contacts?limit=2&{props}&after=2",),
+        (f"/crm/v3/objects/contacts?limit=2&{props}&after=4",)]
+    companies = call("dispatch", grants, "crm", "GET", resource="companies")
+    assert companies["expected"] == 3 and companies["rows"][0] == {
+        "id": "101", "name": "Acme 1", "domain": "acme1.example.test", "updated_at": "2026-02-01"}
+
+    # Grant and role separation at the broker, before any egress.
+    row = {"key": "sync-2", "email": "a@example.test", "name": "Member 2", "updated_at": "2026-01-02"}
+    with refused():
+        call("dispatch", grants, "crm", "POST", [row])
+    with refused():
+        call("dispatch", grants, "warehouse", "GET")
+    with refused():
+        call("dispatch", ["read hubspot.test/contacts"], "warehouse", "POST", [row])
+    with refused():
+        call("dispatch", ["upsert hubspot.test/contacts"], "crm", "GET")
+    assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0",
+                       (HUBSPOT,)) == [(0,)]
+
+    # The reference sync workload's shape (B-04): read, dedupe, reject
+    # the empty-email row at the job layer, upsert the rest keyed on
+    # email. A preview lands zero effects.
+    sync = [{"key": "sync-" + r["id"], "email": r["email"], "name": r["name"],
+             "updated_at": r["updated_at"]} for r in batch["rows"] if r["email"]]
+    assert [r["key"] for r in sync] == ["sync-2", "sync-3", "sync-5"]
+    assert call("build", grants, "warehouse", "POST", sync)["committed"] == 3
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(0,)]
+    first = call("dispatch", grants, "warehouse", "POST", sync)
+    assert first == {"committed": 3, "receipts": ['["hubspot.test","contacts","sync-2"]',
+                                                  '["hubspot.test","contacts","sync-3"]',
+                                                  '["hubspot.test","contacts","sync-5"]']}
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='contacts'",
+                       (HUBSPOT,)) == [(3,)]
+    assert upsert_posts() == 1
+    # A replay finds its markers in the reconciled search and never
+    # reaches the double as a second upsert.
+    assert call("dispatch", grants, "warehouse", "POST", sync) == first
+    assert upsert_posts() == 1
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(row, name="Changed Member")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Changed HubSpot payload acknowledged")
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(row, email="other@example.test")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("HubSpot key replayed under another email")
+    clash = [{"key": "batch-1", "email": "e@example.test", "name": "Member 7",
+              "updated_at": "2026-01-07"},
+             {"key": "batch-1", "email": "f@example.test", "name": "Member 8",
+              "updated_at": "2026-01-08"}]
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", clash)
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Conflicting HubSpot batch acknowledged")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='contacts'",
+                       (HUBSPOT,)) == [(3,)]
+    dup = {"key": "batch-2", "email": "e@example.test", "name": "Member 7", "updated_at": "2026-01-07"}
+    assert call("dispatch", grants, "warehouse", "POST", [dup, dict(dup)]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","batch-2"]']}
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='contacts'",
+                       (HUBSPOT,)) == [(4,)]
+
+    # The search gate: declared totals reconcile before any write. A
+    # restated total refuses the sync with zero upsert wire calls, and
+    # a total beyond the search ceiling refuses the same way (the
+    # double's modeled ceiling is lowered here; the published limit is
+    # 10,000).
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+
+    def restated_total(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
+                and type(value.get("total")) is int:
+            value = dict(value, total=value["total"] + 1)
+        reply(handler, value, code)
+
+    fresh = {"key": "gate-1", "email": "g@example.test", "name": "Member 9", "updated_at": "2026-01-09"}
+    with patch.object(handler, "reply", restated_total):
+        try:
+            call("dispatch", grants, "warehouse", "POST", [fresh])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot sync wrote against an unreconciled search total")
+    assert upsert_posts() == 2
+    destination(e, "UPDATE hubspot_meta SET value='3' WHERE key='search_limit'")
+    try:
+        call("dispatch", grants, "warehouse", "POST", [fresh])
+    except ValueError as err:
+        # Paging stops at the ceiling, so the traversal can never
+        # reconcile with the declared total — the sync refuses.
+        assert "reconcile" in str(err)
+    else:
+        raise AssertionError("HubSpot sync wrote past the search ceiling")
+    assert upsert_posts() == 2
+    destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
+
+    # Rate limits are throttling: armed refusals on the list are
+    # retried to completion; an unbounded arm on search surfaces
+    # Throttled with the write never attempted.
+    [(list_gets,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET'
+                                       AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
+                                 (HUBSPOT,))
+    destination(e, "INSERT OR REPLACE INTO hubspot_rate VALUES ('contacts', 2)")
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    [(after_gets,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET'
+                                        AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
+                                  (HUBSPOT,))
+    assert after_gets - list_gets == 5
+    destination(e, "INSERT OR REPLACE INTO hubspot_rate VALUES ('search', 99)")
+    try:
+        call("dispatch", grants, "warehouse", "POST", [fresh])
+    except Throttled as err:
+        assert err.retry_after == 1
+    else:
+        raise AssertionError("Unbounded HubSpot throttling not surfaced")
+    assert upsert_posts() == 2
+    destination(e, "DELETE FROM hubspot_rate WHERE resource='search'")
+    assert call("dispatch", grants, "warehouse", "POST", [fresh])["committed"] == 1
+    assert upsert_posts() == 3
+
+    settled = call("dispatch", grants, "crm", "GET")["expected"]
+    assert settled == 6
+
+    # OAuth scopes at the vendor: a read-only access token cannot
+    # upsert; an expired token cannot read until the broker's refresh
+    # exchange (rotation) issues a new one. The exchange is real: a
+    # tampered grant hash refuses rotation and keeps the old token.
+    destination(e, "UPDATE hubspot_access SET scopes='crm.objects.contacts.read crm.objects.companies.read'")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "scope-1", "email": "i@example.test", "name": "Member 11",
+               "updated_at": "2026-01-11"}])
+    assert call("dispatch", grants, "crm", "GET")["expected"] == settled
+    destination(e, "UPDATE hubspot_access SET scopes='crm.objects.companies.read "
+                   "crm.objects.contacts.read crm.objects.contacts.write'")
+    destination(e, "UPDATE hubspot_access SET expires=0")
+    with refused():
+        call("dispatch", grants, "crm", "GET")
+    e.broker.rotate_hubspot()
+    assert call("dispatch", grants, "crm", "GET")["expected"] == settled
+    [(good_hash,)] = destination(e, "SELECT refresh_hash FROM hubspot_access WHERE origin=?", (HUBSPOT,))
+    [(token_before,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (HUBSPOT,), "vault.db")
+    destination(e, "UPDATE hubspot_access SET refresh_hash='bogus'")
+    with refused():
+        e.broker.rotate_hubspot()
+    [(token_after,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (HUBSPOT,), "vault.db")
+    assert token_after == token_before
+    destination(e, "UPDATE hubspot_access SET refresh_hash=?", (good_hash,))
+    e.broker.rotate_hubspot()
+    assert call("dispatch", grants, "crm", "GET")["expected"] == settled
+
+    def bearer():
+        [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (HUBSPOT,), "vault.db")
+        assert token.startswith("Bearer fixture-test-")
+        return token
+
+    def stale_bearer(token):
+        conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
+        try:
+            conn.request("GET", "/crm/v3/objects/contacts?limit=2&properties=email,firstname,lastname,"
+                                "hs_lastmodifieddate",
+                         headers={"Host": HUBSPOT, "Authorization": token})
+            assert conn.getresponse().status == 403
+        finally:
+            conn.close()
+
+    first_token = bearer()
+    e.broker.rotate_hubspot()
+    assert bearer() != first_token and call("dispatch", grants, "crm", "GET")["expected"] == settled
+    stale_bearer(first_token)
+    current = bearer()
+    e.broker.revoke_hubspot()
+    with refused():
+        call("dispatch", grants, "crm", "GET")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST", [row])
+    stale_bearer(current)
+    with refused():
+        e.broker.rotate_hubspot()
+    e.broker.connect_reference("crm", HUBSPOT)
+    e.broker.connect_reference("warehouse", HUBSPOT)
+    assert call("dispatch", grants, "crm", "GET")["expected"] == settled
+    stale_bearer(current)
+
+    # Drift rejection: an object with an unexpected property, a wire
+    # page that restates an object's shape, a cursor that does not
+    # name the last object served, an empty continuation page, and a
+    # malformed search total all refuse.
+    with connection(e.broker.fixture) as db:
+        bad = contact(dict(id="6", email="d@example.test", updated_at="2026-01-06"))
+        bad["properties"]["phone"] = "555-0100"
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)", (HUBSPOT, "contacts", 6, json.dumps(bad)))
+    try:
+        call("dispatch", grants, "crm", "GET")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Drifted HubSpot object accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=6", (HUBSPOT,))
+
+    def extra_field(handler, value, code=200):
+        if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
+                and isinstance(value.get("results"), list) and value["results"]:
+            value = dict(value, results=[dict(value["results"][0], unexpected=True),
+                                         *value["results"][1:]])
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", extra_field):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot page with an unexpected field accepted")
+
+    def wrong_cursor(handler, value, code=200):
+        if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
+                and isinstance(value.get("paging"), dict):
+            value = dict(value, paging={"next": {"after": "1"}})
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", wrong_cursor):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot cursor that skips an object accepted")
+
+    def empty_page(handler, value, code=200):
+        if handler.path.startswith("/crm/v3/objects/contacts?") and "after=" not in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("results"), list):
+            value = dict(value, results=[], paging={"next": {"after": "2"}})
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", empty_page):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Empty HubSpot continuation page accepted")
+
+    def bad_total(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
+                and "total" in value:
+            value = dict(value, total="five")
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", bad_total):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "gate-2", "email": "j@example.test", "name": "Member 12",
+                   "updated_at": "2026-01-12"}])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot sync wrote against a malformed search total")
+    # Three landed upserts (sync, batch-2, gate-1) plus the one wire
+    # POST the vendor itself refused on scope in the auth segment.
+    assert upsert_posts() == 4
+    with connection(e.broker.fixture) as db:
+        recording = "\n".join(db.iterdump())
+    assert first_token not in recording and current not in recording and bearer() not in recording
+    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, search totals reconciled before any write (restated total and over-ceiling total both refused with zero upsert calls), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, drift + wrong cursor + empty continuation + malformed search total rejected"
+
+
 CASES = (
     ("REST / scheduled contacts", 1, REST, REST, rest_schedule),
     ("REST / polling contacts", 3, REST, REST, rest_poll),
@@ -1244,7 +1568,14 @@ def main():
             with engine(root) as e:
                 detail = stripe_connector(e)
                 print(f"PASS Stripe / library connector C-04 | {detail}", flush=True)
-    print("3/3 local connector contracts passed; GitHub, Slack, Sheets and Stripe library connectors passed")
+        with tempfile.TemporaryDirectory(dir=base) as case:
+            root, authority = Path(case) / "tenant", Path(case) / "authority"
+            init(root, 3600)
+            activate(root, authority)
+            with engine(root) as e:
+                detail = hubspot_connector(e)
+                print(f"PASS HubSpot / library connector C-05 | {detail}", flush=True)
+    print("3/3 local connector contracts passed; GitHub, Slack, Sheets, Stripe and HubSpot library connectors passed")
 
 
 if __name__ == "__main__":
