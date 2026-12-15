@@ -696,7 +696,15 @@ def hubspot_send(send, method, path, *args):
             time.sleep(min(err.retry_after, 2))
 
 
-HUBSPOT_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?")
+HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?")
+
+
+class SearchCeiling(ValueError):
+    """The search traversal cannot prove completeness: the declared
+    total exceeds the vendor's search ceiling, so paging stops short
+    of the total. A ValueError, so generic refusal paths hold; the
+    sync catches it specifically to fall back to per-email filtered
+    searches, each reconciled on its own declared total."""
 
 
 def hubspot_stamp_key(value):
@@ -847,16 +855,20 @@ def read_hubspot(resource, send):
     return dict(rows=rows, expected=len(rows))
 
 
-def hubspot_search(send):
-    """Traverse the contacts search API. Search declares a total on
-    every page: the first page pins it, a restated total is drift, the
-    accumulated objects must reconcile with it exactly, and a total
-    beyond the vendor's published search ceiling refuses outright —
-    the traversal could never prove completeness, so nothing built on
-    it may write."""
+def hubspot_search(send, email=None):
+    """Traverse the contacts search API, optionally filtered to one
+    email (an EQ filter group, as the vendor's search supports).
+    Search declares a total on every page: the first page pins it, a
+    restated total is drift, and the accumulated objects must
+    reconcile with it exactly. A total beyond the vendor's published
+    search ceiling can never reconcile — paging stops short of it —
+    so the traversal raises SearchCeiling instead of returning
+    unproven data."""
+    filter_groups = [] if email is None else [
+        {"filters": [{"propertyName": "email", "operator": "EQ", "value": email}]}]
     objects, seen, after, total = [], {}, None, None
     while True:
-        body = {"filterGroups": [], "properties": list(HUBSPOT_CONTACT_PROPERTIES),
+        body = {"filterGroups": filter_groups, "properties": list(HUBSPOT_CONTACT_PROPERTIES),
                 "limit": PAGE_SIZE}
         if after is not None:
             body["after"] = after
@@ -864,16 +876,23 @@ def hubspot_search(send):
                             json.dumps(body), "application/json")
         results, paging = page.get("results"), page.get("paging")
         if type(page.get("total")) is not int or page["total"] < 0 or not isinstance(results, list) \
-                or not set(page) <= {"total", "results", "paging"} \
+                or not set(page) <= {"total", "results", "paging", "search_capped"} \
+                or ("search_capped" in page and page["search_capped"] is not True) \
                 or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
                                                and isinstance(paging["next"], dict)
                                                and set(paging["next"]) == {"after"}
                                                and isinstance(paging["next"]["after"], str))):
             raise ValueError("Invalid HubSpot search page")
+        if page.get("search_capped") is True:
+            # Modeled aid, labeled like the list's collection_version:
+            # the double marks a response whose paging stopped at the
+            # search ceiling (HubSpot's real responses carry no such
+            # field; the cap itself is the published behavior).
+            raise SearchCeiling("HubSpot search total exceeds the documented completeness limit")
         if total is None:
             total = page["total"]
             if total > HUBSPOT_SEARCH_LIMIT:
-                raise ValueError("HubSpot search total exceeds the documented completeness limit")
+                raise SearchCeiling("HubSpot search total exceeds the documented completeness limit")
         elif page["total"] != total:
             raise ValueError("HubSpot search total changed during traversal")
         if not results:
@@ -910,8 +929,14 @@ def hubspot_search(send):
 
 
 def valid_hubspot_write(row):
+    # The name must be in canonical form (single spaces, no leading
+    # or trailing space): the vendor projection splits it into
+    # firstname/lastname, and a non-canonical name would project
+    # lossily, so two different accepted names could share one
+    # projected payload and defeat conflict detection.
     return (isinstance(row, dict) and set(row) == {"key", "email", "name", "updated_at"}
             and all(isinstance(row[k], str) and row[k] for k in ("key", "email", "name", "updated_at"))
+            and row["name"] == " ".join(row["name"].split())
             and "@" in row["email"] and hubspot_stamp_key(row["updated_at"]) is not None)
 
 
@@ -932,7 +957,19 @@ def write_hubspot(rows, send):
     finds its own marker in the search results and never re-upserts,
     and the same key under a changed payload or another email is a
     conflict."""
-    existing = hubspot_search(send)
+    try:
+        existing = hubspot_search(send)
+    except SearchCeiling:
+        # The collection outgrew the search ceiling, so no full
+        # traversal can ever reconcile — including a replay of a
+        # write that already landed. The sync falls back to a
+        # filtered search per target email: each is reconciled
+        # against its own declared total before any write, and a
+        # target whose own result set exceeds the ceiling still
+        # refuses, through the same SearchCeiling.
+        existing = []
+        for target in sorted({row["email"] for row in rows}):
+            existing.extend(hubspot_search(send, target))
     by_marker, by_email, by_id = {}, {}, {}
     for obj in existing:
         marker = obj["properties"].get("errand_effect")

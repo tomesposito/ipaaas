@@ -1399,16 +1399,38 @@ def hubspot_connector(e):
         else:
             raise AssertionError("HubSpot sync wrote against an unreconciled search total")
     assert upsert_posts() == 5
+    # Over the search ceiling (the double's modeled ceiling is lowered
+    # here; the published limit is 10,000) no full traversal can
+    # reconcile, so the sync falls back to a filtered search per
+    # target email — each reconciled against its own declared total
+    # before any write. gate-1 lands through the fallback, and its
+    # replay is recovered the same way with no second upsert POST.
     destination(e, "UPDATE hubspot_meta SET value='3' WHERE key='search_limit'")
+    assert call("dispatch", grants, "warehouse", "POST", [fresh])["committed"] == 1
+    assert upsert_posts() == 6
+    assert call("dispatch", grants, "warehouse", "POST", [fresh]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","gate-1"]']}
+    assert upsert_posts() == 6
+    # A target whose own filtered result set exceeds the ceiling
+    # still refuses: four seeded objects share the target email, so
+    # even its filtered total cannot be reconciled.
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(HUBSPOT, "contacts", 20 + i,
+                         json.dumps(contact(dict(id=str(200 + i), email="crowd@example.test",
+                                                 updated_at=f"2026-03-0{i}"))))
+                        for i in (1, 2, 3, 4)])
     try:
-        call("dispatch", grants, "warehouse", "POST", [fresh])
-    except ValueError as err:
-        # Paging stops at the ceiling, so the traversal can never
-        # reconcile with the declared total — the sync refuses.
-        assert "reconcile" in str(err)
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "crowd-1", "email": "crowd@example.test", "name": "Member 60",
+               "updated_at": "2026-03-09"}])
+    except ValueError:
+        pass
     else:
-        raise AssertionError("HubSpot sync wrote past the search ceiling")
-    assert upsert_posts() == 5
+        raise AssertionError("HubSpot sync wrote for an email past the search ceiling")
+    assert upsert_posts() == 6
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq>=20", (HUBSPOT,))
     destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
 
     # Rate limits are throttling: armed refusals on the list are
@@ -1418,11 +1440,11 @@ def hubspot_connector(e):
                                        AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
                                  (HUBSPOT,))
     destination(e, "INSERT OR REPLACE INTO hubspot_rate VALUES ('contacts', 2)")
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 7
     [(after_gets,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET'
                                         AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
                                   (HUBSPOT,))
-    assert after_gets - list_gets == 5
+    assert after_gets - list_gets == 6
     destination(e, "INSERT OR REPLACE INTO hubspot_rate VALUES ('search', 99)")
     try:
         call("dispatch", grants, "warehouse", "POST", [fresh])
@@ -1430,7 +1452,7 @@ def hubspot_connector(e):
         assert err.retry_after == 1
     else:
         raise AssertionError("Unbounded HubSpot throttling not surfaced")
-    assert upsert_posts() == 5
+    assert upsert_posts() == 6
     destination(e, "DELETE FROM hubspot_rate WHERE resource='search'")
     assert call("dispatch", grants, "warehouse", "POST", [fresh])["committed"] == 1
     assert upsert_posts() == 6
@@ -1624,6 +1646,27 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot upsert reply sharing one object id accepted")
+    # Equal-stamp key binding is insertion-ordered, not hash-ordered:
+    # two keys bind the same payload at the same stamp in this order,
+    # and the second key's replay is acknowledged from the search
+    # with no third upsert POST, whichever way the markers hash.
+    ord_first = {"key": "ord-z", "email": "ord@example.test", "name": "Member 55",
+                 "updated_at": "2026-02-01"}
+    ord_second = {"key": "ord-a", "email": "ord@example.test", "name": "Member 55",
+                  "updated_at": "2026-02-01"}
+    assert call("dispatch", grants, "warehouse", "POST", [ord_first])["committed"] == 1
+    assert call("dispatch", grants, "warehouse", "POST", [ord_second])["committed"] == 1
+    posts_now = upsert_posts()
+    assert call("dispatch", grants, "warehouse", "POST", [ord_second]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","ord-a"]']}
+    assert upsert_posts() == posts_now
+    # A non-canonical name (trailing space) is refused at the broker
+    # before egress: it would project lossily onto firstname/lastname
+    # and could share a projected payload with a different name.
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "name-1", "email": "name@example.test", "name": "Member 70 ",
+               "updated_at": "2026-02-02"}])
     # Batch atomicity at the double: a ledger conflict on a later
     # input (a superseded key reused with a newer stamp and a changed
     # payload — invisible to the adapter's search, which exposes only
@@ -1650,7 +1693,7 @@ def hubspot_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (total changed between pages and over-ceiling total both refused with zero upsert calls), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total rejected"
+    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second upsert POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (a total changed between pages refused with zero upsert calls; over the search ceiling a write and its replay succeeded through the per-email filtered fallback with one upsert POST, and a target email whose own filtered total exceeded the ceiling refused), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, equal-stamp key binding insertion-ordered, a non-canonical name refused at the broker, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total + non-canonical createdAt rejected"
 
 
 CASES = (

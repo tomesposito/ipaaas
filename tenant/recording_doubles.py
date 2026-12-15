@@ -452,26 +452,28 @@ def hubspot_universe(db, resource):
     if resource != "contacts":
         return sorted(objects, key=lambda obj: int(obj["id"]))
     effects = {}
-    for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts'",
-                             (HUBSPOT,)):
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
+                                 "AND resource='contacts'", (HUBSPOT,)):
         saved = json.loads(raw)
         # Several effects can share an email (one per business key);
         # the merged universe exposes the latest occurrence, chosen
-        # deterministically by parsed instant then marker — never by
-        # the ledger's storage order or raw string comparison.
+        # deterministically by parsed instant, then by ledger
+        # insertion order (rowid) — the most recently bound key at
+        # the winning instant is the visible one, so its replay is
+        # acknowledged from search. Never raw string comparison or
+        # marker-hash order.
+        stamp = hubspot_stamp_key(saved["properties"]["hs_lastmodifieddate"]) or epoch
         prior = effects.get(saved["email"])
-        epoch = datetime.min.replace(tzinfo=timezone.utc)
-        if prior is not None and (hubspot_stamp_key(prior["properties"]["hs_lastmodifieddate"]) or epoch,
-                                  prior["properties"]["errand_effect"]) \
-                >= (hubspot_stamp_key(saved["properties"]["hs_lastmodifieddate"]) or epoch,
-                    saved["properties"]["errand_effect"]):
+        if prior is not None and (prior[0], prior[1]) >= (stamp, rowid):
             continue
-        effects[saved["email"]] = {"id": saved["id"], "properties": saved["properties"],
-                                   "createdAt": saved["properties"]["hs_lastmodifieddate"],
-                                   "updatedAt": saved["properties"]["hs_lastmodifieddate"],
-                                   "archived": False}
+        effects[saved["email"]] = (stamp, rowid,
+                                   {"id": saved["id"], "properties": saved["properties"],
+                                    "createdAt": saved["properties"]["hs_lastmodifieddate"],
+                                    "updatedAt": saved["properties"]["hs_lastmodifieddate"],
+                                    "archived": False})
     merged = [obj for obj in objects if obj["properties"]["email"] not in effects]
-    merged += effects.values()
+    merged += [entry[2] for entry in effects.values()]
     return sorted(merged, key=lambda obj: int(obj["id"]))
 
 
@@ -526,8 +528,22 @@ def hubspot_search(db, body, media):
     if media != "application/json":
         return {}, 400
     data = json.loads(body)
+    groups = data.get("filterGroups") if isinstance(data, dict) else None
+    email = None
+    if groups == []:
+        pass
+    elif isinstance(groups, list) and len(groups) == 1 and isinstance(groups[0], dict) \
+            and set(groups[0]) == {"filters"} and isinstance(groups[0]["filters"], list) \
+            and len(groups[0]["filters"]) == 1 and isinstance(groups[0]["filters"][0], dict) \
+            and set(groups[0]["filters"][0]) == {"propertyName", "operator", "value"} \
+            and groups[0]["filters"][0]["propertyName"] == "email" \
+            and groups[0]["filters"][0]["operator"] == "EQ" \
+            and isinstance(groups[0]["filters"][0]["value"], str):
+        email = groups[0]["filters"][0]["value"]
+    else:
+        return {}, 400
     if not isinstance(data, dict) or not set(data) <= {"filterGroups", "properties", "limit", "after"} \
-            or data.get("filterGroups") != [] or data.get("limit") != reference.PAGE_SIZE \
+            or data.get("limit") != reference.PAGE_SIZE \
             or data.get("properties") != list(HUBSPOT_CONTACT_PROPERTIES) \
             or ("after" in data and not isinstance(data["after"], str)):
         return {}, 400
@@ -537,12 +553,19 @@ def hubspot_search(db, body, media):
     if hubspot_throttled(db, "search"):
         return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
     universe = hubspot_universe(db, "contacts")
+    if email is not None:
+        universe = [obj for obj in universe if obj["properties"]["email"] == email]
     limit, = db.execute("SELECT value FROM hubspot_meta WHERE key='search_limit'").fetchone()
     reachable = universe[:int(limit)]
     result = hubspot_page(db, reachable, data.get("after"))
     if result is None:
         return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
     result["total"] = len(universe)
+    if len(universe) > int(limit):
+        # Modeled aid (HubSpot's real responses carry no such field):
+        # marks that paging stopped at the search ceiling, so the
+        # adapter can tell an unreconcilable traversal from data.
+        result["search_capped"] = True
     return result, 200
 
 
@@ -580,6 +603,15 @@ def hubspot_upsert(db, body, media, preview):
     # Validate the whole batch against the marker ledger before any
     # insert: a conflict on a later input must not leave earlier
     # inputs of the same call committed.
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    latest = {}
+    for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
+                                 "AND resource='contacts'", (HUBSPOT,)):
+        saved = json.loads(raw)
+        stamp = hubspot_stamp_key(saved["properties"]["hs_lastmodifieddate"]) or epoch
+        prior = latest.get(saved["email"])
+        if prior is None or (stamp, rowid) > (prior[0], prior[1]):
+            latest[saved["email"]] = (stamp, rowid, saved)
     for item in data["inputs"]:
         props = item["properties"]
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
@@ -588,6 +620,20 @@ def hubspot_upsert(db, body, media, preview):
             saved = json.loads(prior[0])
             if saved["email"] != props["email"] or saved["properties"] != props:
                 return {"status": "error", "message": "Conflicting effect for this key"}, 409
+            continue
+        current = latest.get(props["email"])
+        if current is not None:
+            # Supersession is revalidated inside this transaction, so
+            # an update committed by another dispatch after the
+            # caller's search cannot be silently overwritten by a
+            # stale one: a differing payload under a new key must be
+            # strictly newer than the occurrence in place (an
+            # identical payload merely rebinds, as at the adapter).
+            held = {k: v for k, v in current[2]["properties"].items() if k != "errand_effect"}
+            offered = {k: v for k, v in props.items() if k != "errand_effect"}
+            if held != offered and (hubspot_stamp_key(props["hs_lastmodifieddate"]) or epoch) \
+                    <= current[0]:
+                return {"status": "error", "message": "Superseded effect for this email"}, 409
     next_id = max([int(obj["id"]) for obj in universe], default=0)
     results = []
     for item in data["inputs"]:
