@@ -855,14 +855,19 @@ def airtable_list(db, url):
     if set(query) - {"pageSize", "offset"} or any(len(v) != 1 for v in query.values()) \
             or query.get("pageSize") != [str(reference.PAGE_SIZE)]:
         return {}, 400
+    # Reserve the collection's ids before the access and throttling
+    # checks, exactly as in the upsert: a refused call (401, 403, or
+    # 429) must still record every id that has entered the
+    # destination, so a since-deleted record's id is never
+    # reassigned on a later retry.
+    records = airtable_universe(db)
+    airtable_observe_ids(db, records)
     error = airtable_access_error(db, "data.records:read")
     if error:
         return error
     if airtable_throttled(db, "list"):
         return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
                 "retry_after": 1}, 429
-    records = airtable_universe(db)
-    airtable_observe_ids(db, records)
     epoch, = db.execute("SELECT value FROM airtable_meta WHERE key='offset_epoch'").fetchone()
     start = 0
     if "offset" in query:
