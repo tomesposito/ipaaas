@@ -540,6 +540,19 @@ def stripe_send(send, method, path, *args):
             time.sleep(min(err.retry_after, 2))
 
 
+STRIPE_ID_SUFFIX = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def stripe_id(value, prefix):
+    return (isinstance(value, str) and value.startswith(prefix)
+            and STRIPE_ID_SUFFIX.fullmatch(value[len(prefix):]) is not None)
+
+
+def stripe_currency(value):
+    return (isinstance(value, str) and len(value) == 3 and value.isascii()
+            and value.islower() and value.isalpha())
+
+
 def valid_stripe_object(resource, obj):
     """One test-mode object from a Stripe list. The shape is exact: any
     extra or missing field, a live-mode object, or a mistyped amount is
@@ -549,28 +562,26 @@ def valid_stripe_object(resource, obj):
         return False
     if resource == "charges":
         return (set(obj) == {"id", "object", "amount", "currency", "customer", "livemode", "paid", "created"}
-                and isinstance(obj["id"], str) and obj["id"].startswith("ch_") and len(obj["id"]) > 3
+                and stripe_id(obj["id"], "ch_")
                 and obj["object"] == "charge" and type(obj["amount"]) is int and obj["amount"] >= 0
-                and isinstance(obj["currency"], str) and len(obj["currency"]) == 3
-                and obj["currency"].islower() and obj["currency"].isalpha()
-                and isinstance(obj["customer"], str) and bool(obj["customer"].strip())
+                and stripe_currency(obj["currency"])
+                and stripe_id(obj["customer"], "cus_")
                 and type(obj["paid"]) is bool)
     if resource == "subscriptions":
         return (set(obj) == {"id", "object", "customer", "status", "livemode", "created", "current_period_end"}
-                and isinstance(obj["id"], str) and obj["id"].startswith("sub_") and len(obj["id"]) > 4
+                and stripe_id(obj["id"], "sub_")
                 and obj["object"] == "subscription"
-                and isinstance(obj["customer"], str) and bool(obj["customer"].strip())
+                and stripe_id(obj["customer"], "cus_")
                 and isinstance(obj["status"], str) and obj["status"] in STRIPE_SUBSCRIPTION_STATUSES
                 and type(obj["current_period_end"]) is int)
     return (set(obj) == {"id", "object", "customer", "amount_due", "total", "currency", "status",
                          "livemode", "created"}
-            and isinstance(obj["id"], str) and obj["id"].startswith("in_") and len(obj["id"]) > 3
+            and stripe_id(obj["id"], "in_")
             and obj["object"] == "invoice"
-            and isinstance(obj["customer"], str) and bool(obj["customer"].strip())
+            and stripe_id(obj["customer"], "cus_")
             and type(obj["amount_due"]) is int and obj["amount_due"] >= 0
             and type(obj["total"]) is int and obj["total"] >= 0
-            and isinstance(obj["currency"], str) and len(obj["currency"]) == 3
-            and obj["currency"].islower() and obj["currency"].isalpha()
+            and stripe_currency(obj["currency"])
             and isinstance(obj["status"], str) and obj["status"] in STRIPE_INVOICE_STATUSES)
 
 
@@ -611,6 +622,8 @@ def read_stripe(resource, send):
             raise ValueError("Stripe collection changed during traversal")
         if not data:
             if starting_after is None and not page["has_more"]:
+                if hashlib.sha256(json.dumps([], sort_keys=True).encode()).hexdigest() != version:
+                    raise ValueError("Stripe collection changed during traversal")
                 return dict(rows=[], expected=0)
             # An empty continuation after a page that promised more is
             # silent truncation, never a legitimate end of the list.
@@ -634,6 +647,13 @@ def read_stripe(resource, send):
             if len(rows) > STRIPE_TRAVERSAL_LIMIT:
                 raise ValueError("Stripe traversal exceeds limit")
         if not page["has_more"]:
+            # Terminal reconciliation: the accumulated ordered rows
+            # must reproduce the pinned collection fingerprint exactly.
+            # A page that ends the traversal early (premature
+            # has_more=false) or omits an object while restating the
+            # correct version is caught here, not silently committed.
+            if hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() != version:
+                raise ValueError("Stripe traversal does not reconcile with the collection version")
             return dict(rows=rows, expected=len(rows))
         cursor = data[-1]["id"]
         if cursor == starting_after:

@@ -1085,6 +1085,57 @@ def stripe_connector(e):
             pass
         else:
             raise AssertionError("Boolean Stripe amount accepted")
+    def premature_end(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after=ch_2" in handler.path \
+                and isinstance(value, dict) and "data" in value:
+            value = dict(value, has_more=False)
+        reply(handler, value, code)
+    with patch.object(handler, "reply", premature_end):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Premature Stripe end-of-list accepted")
+    def omitted_object(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after=ch_2" in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("data"), list):
+            value = dict(value, data=charges[3:], has_more=False)
+        reply(handler, value, code)
+    with patch.object(handler, "reply", omitted_object):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Stripe traversal with an omitted object accepted")
+    def malformed_status(handler, value, code=200):
+        if handler.path.startswith("/v1/subscriptions") and "starting_after" not in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("data"), list) and value["data"]:
+            value = dict(value, data=[dict(value["data"][0], status=["active"])] + value["data"][1:])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", malformed_status):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="subscriptions")
+        except ValueError:
+            pass
+        except TypeError:
+            raise AssertionError("Malformed Stripe status escaped as TypeError")
+        else:
+            raise AssertionError("Malformed Stripe status accepted")
+    for field, bad in (("id", "ch_ "), ("currency", "uśd"), ("customer", "?")):
+        def malformed(handler, value, code=200, field=field, bad=bad):
+            if handler.path.startswith("/v1/charges") and "starting_after" not in handler.path \
+                    and isinstance(value, dict) and isinstance(value.get("data"), list) and value["data"]:
+                value = dict(value, data=[dict(value["data"][0], **{field: bad})] + value["data"][1:])
+            reply(handler, value, code)
+        with patch.object(handler, "reply", malformed):
+            try:
+                call("dispatch", grants, "crm", "GET", resource="charges")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Malformed Stripe {field} accepted")
     # Collection drift between pages: ch_3 is deleted from the double
     # after the first page has been served. Without a completeness
     # check the traversal would silently return four charges; the
@@ -1121,7 +1172,7 @@ def stripe_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, restricted-key scope refusal per resource, rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + wrong-list rejection verified"
+    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, restricted-key scope refusal per resource, rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + premature end-of-list + omitted object under an unchanged fingerprint + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + malformed status/identifier/currency/customer + wrong-list rejection verified"
 
 
 CASES = (
