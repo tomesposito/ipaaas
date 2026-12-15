@@ -811,6 +811,175 @@ def sheets_connector(e):
     return "5 rows over 3 chunks reconciled against the declared total, preview wrote zero, retried append landed once with one wire POST, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, refresh exchange refused on a tampered grant hash, rotation/revocation and drift + restated-total + short-page rejection verified"
 
 
+def stripe_connector(e):
+    grants = ["read stripe.test/charges", "read stripe.test/subscriptions", "read stripe.test/invoices"]
+    charges = [dict(id=f"ch_{i}", object="charge", amount=1000 * i, currency="usd",
+                    customer="cus_fixture_1", livemode=False, paid=True, created=1767225600 + i)
+               for i in range(1, 6)]
+    subscriptions = [dict(id=f"sub_{i}", object="subscription", customer="cus_fixture_1",
+                          status="active", livemode=False, created=1767225600 + i,
+                          current_period_end=1769904000 + i) for i in range(1, 6)]
+    invoices = [dict(id=f"in_{i}", object="invoice", customer="cus_fixture_1", amount_due=2750,
+                     total=2750, currency="usd", status="open", livemode=False,
+                     created=1767225600 + i) for i in range(1, 6)]
+    seeded = {"charges": charges, "subscriptions": subscriptions, "invoices": invoices}
+    e.broker.connect_reference("crm", STRIPE)
+    e.broker.connect_reference("warehouse", STRIPE)
+    with connection(e.broker.fixture) as db:
+        for resource, objects in seeded.items():
+            db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                           [(STRIPE, resource, i, json.dumps(obj)) for i, obj in enumerate(objects, 1)])
+
+    def call(lane, grant_set, ref, method, rows=None, resource="charges"):
+        with e.broker.session(lane, 1, "c04", grant_set) as (identity, refs):
+            return e.broker.request(identity, refs[ref], STRIPE, method, rows, resource=resource)
+
+    for resource, objects in seeded.items():
+        batch = call("dispatch", grants, "crm", "GET", resource=resource)
+        assert batch["expected"] == 5 and batch["rows"] == objects
+        prefix = {"charges": "ch", "subscriptions": "sub", "invoices": "in"}[resource]
+        assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
+                                 AND path LIKE ? ORDER BY rowid""",
+                           (STRIPE, f"/v1/{resource}%")) == [
+            (f"/v1/{resource}?limit=2",),
+            (f"/v1/{resource}?limit=2&starting_after={prefix}_2",),
+            (f"/v1/{resource}?limit=2&starting_after={prefix}_4",)]
+    # A build-lane (preview) read validates the same shape and lands no
+    # durable effect anywhere.
+    assert call("build", grants, "crm", "GET", resource="charges")["expected"] == 5
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (STRIPE,)) == [(0,)]
+    # Role and grant separation: the read grant cannot write, the write
+    # role cannot read, and a partial grant set cannot read the rest.
+    with refused():
+        call("dispatch", grants, "warehouse", "GET", resource="charges")
+    with refused():
+        call("dispatch", ["read stripe.test/charges"], "crm", "GET", resource="invoices")
+    # The acceptance line of this item: a write attempt under the read
+    # grant fails closed at the broker, before egress — both a POST to a
+    # read resource and the money-adjacent invoice-drafts staging, which
+    # still requires its once grant and owner-approved card exactly as
+    # B-06 left it.
+    with refused():
+        call("dispatch", grants, "warehouse", "POST", [charges[0]], resource="charges")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST", [INVOICE], resource="invoice-drafts")
+    assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='POST'",
+                       (STRIPE,)) == [(0,)]
+
+    # Restricted-key scope enforcement at the vendor: without the
+    # resource's read scope the double refuses, while other resources
+    # still read. Rotation (the key replacement) restores full scopes.
+    destination(e, "UPDATE stripe_access SET scopes='subscriptions:read invoices:read invoice_items:write'")
+    with refused():
+        call("dispatch", grants, "crm", "GET", resource="charges")
+    assert call("dispatch", grants, "crm", "GET", resource="subscriptions")["expected"] == 5
+    e.broker.rotate_stripe()
+    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+
+    # Rate limits are throttling: two armed 429s on charges are retried
+    # and the read completes; an unbounded arm on invoices surfaces
+    # Throttled after the bounded attempts, with no partial commit.
+    destination(e, "INSERT INTO stripe_throttle VALUES ('charges', 2)")
+    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0
+                             AND path='/v1/charges?limit=2'""", (STRIPE,)) == [(6,)]
+    destination(e, "DELETE FROM stripe_throttle WHERE resource='charges'")
+    destination(e, "INSERT INTO stripe_throttle VALUES ('invoices', 99)")
+    try:
+        call("dispatch", grants, "crm", "GET", resource="invoices")
+    except Throttled as err:
+        assert err.retry_after == 1
+    else:
+        raise AssertionError("Unbounded Stripe rate limiting not surfaced as throttling")
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0
+                             AND path='/v1/invoices?limit=2'""", (STRIPE,)) == [(4,)]
+    destination(e, "DELETE FROM stripe_throttle WHERE resource='invoices'")
+    assert call("dispatch", grants, "crm", "GET", resource="invoices")["expected"] == 5
+
+    def bearer():
+        [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (STRIPE,), "vault.db")
+        assert token.startswith("Bearer fixture-test-")
+        return token
+
+    def stale_bearer(token):
+        conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
+        try:
+            conn.request("GET", "/v1/charges?limit=2", headers={"Host": STRIPE, "Authorization": token})
+            assert conn.getresponse().status == 403
+        finally:
+            conn.close()
+
+    first_token = bearer()
+    e.broker.rotate_stripe()
+    assert bearer() != first_token and call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+    stale_bearer(first_token)
+    current = bearer()
+    e.broker.revoke_stripe()
+    with refused():
+        call("dispatch", grants, "crm", "GET", resource="charges")
+    stale_bearer(current)
+    with refused():
+        e.broker.rotate_stripe()
+    e.broker.connect_reference("crm", STRIPE)
+    e.broker.connect_reference("warehouse", STRIPE)
+    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+    stale_bearer(current)
+
+    # Drift: an object carrying an unexpected field refuses the read.
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (STRIPE, "charges", 6, json.dumps(dict(charges[0], id="ch_6", unexpected=True))))
+    try:
+        call("dispatch", grants, "crm", "GET", resource="charges")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Drifted Stripe charge accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND resource='charges' AND seq=6", (STRIPE,))
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+    def changed_mid_traversal(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after=ch_2" in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("data"), list) and value["data"]:
+            value = dict(value, data=[dict(charges[1], amount=999), value["data"][0]])
+        reply(handler, value, code)
+    with patch.object(handler, "reply", changed_mid_traversal):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Stripe object changed mid-traversal accepted")
+    def looping(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and "starting_after=ch_4" in handler.path \
+                and isinstance(value, dict):
+            value = dict(value, data=charges[:2], has_more=True)
+        reply(handler, value, code)
+    with patch.object(handler, "reply", looping):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Looping Stripe continuation accepted")
+    def wrong_list(handler, value, code=200):
+        if handler.path.startswith("/v1/charges") and isinstance(value, dict) and "data" in value:
+            value = dict(value, url="/v1/chargesX")
+        reply(handler, value, code)
+    with patch.object(handler, "reply", wrong_list):
+        try:
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Stripe list for the wrong resource accepted")
+    with connection(e.broker.fixture) as db:
+        recording = "\n".join(db.iterdump())
+    assert first_token not in recording and current not in recording and bearer() not in recording
+    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, restricted-key scope refusal per resource, rate limiting retried then surfaced as throttling, rotation/revocation verified, drift + mid-traversal change + looping cursor + wrong-list rejection verified"
+
+
 CASES = (
     ("REST / scheduled contacts", 1, REST, REST, rest_schedule),
     ("REST / polling contacts", 3, REST, REST, rest_poll),
@@ -864,7 +1033,14 @@ def main():
             with engine(root) as e:
                 detail = sheets_connector(e)
                 print(f"PASS Sheets / library connector C-03 | {detail}", flush=True)
-    print("3/3 local connector contracts passed; GitHub, Slack and Sheets library connectors passed")
+        with tempfile.TemporaryDirectory(dir=base) as case:
+            root, authority = Path(case) / "tenant", Path(case) / "authority"
+            init(root, 3600)
+            activate(root, authority)
+            with engine(root) as e:
+                detail = stripe_connector(e)
+                print(f"PASS Stripe / library connector C-04 | {detail}", flush=True)
+    print("3/3 local connector contracts passed; GitHub, Slack, Sheets and Stripe library connectors passed")
 
 
 if __name__ == "__main__":
