@@ -623,6 +623,24 @@ def sheets_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
                    (SHEETS, "planted:quota-conflict"))
+    # A malformed row in a target sheet (six cells, marker in the fifth)
+    # is ambiguous and must refuse the write, never be skipped over.
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                   (SHEETS, "appends", "planted:quota-wide",
+                    json.dumps({"sheet": "Quota", "values": ["6", "other@example.test", "Member 6",
+                                                             "2026-01-06", marker, "extra"]},
+                               sort_keys=True)))
+    try:
+        call("dispatch", grants, "warehouse", "POST", [row])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Malformed Sheets row in append target accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
+                   (SHEETS, "planted:quota-wide"))
+    assert call("dispatch", grants, "warehouse", "POST", [row]) == first
     clash = [{"key": "batch-1", "sheet": "Appends", "id": "7", "email": "e@example.test",
               "name": "Member 7", "updated_at": "2026-01-07"},
              {"key": "batch-1", "sheet": "Appends", "id": "8", "email": "f@example.test",
@@ -735,6 +753,20 @@ def sheets_connector(e):
         db.execute("DELETE FROM source_rows WHERE origin=? AND seq=6", (SHEETS,))
     handler = e.broker.server.RequestHandlerClass
     reply = handler.reply
+    def wrong_range(handler, value, code=200):
+        if handler.path.startswith("/v4/spreadsheets/") and ":append" in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("updates"), dict):
+            value = dict(value, updates=dict(value["updates"], updatedRange="Quota!A1:E1"))
+        reply(handler, value, code)
+    fresh = {"key": "range-1", "sheet": "Appends", "id": "12", "email": "j@example.test",
+             "name": "Member 12", "updated_at": "2026-01-12"}
+    with patch.object(handler, "reply", wrong_range):
+        try:
+            call("dispatch", grants, "warehouse", "POST", [fresh])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Sheets append acknowledged against the wrong range")
     def restated_total(handler, value, code=200):
         if handler.path.startswith("/v4/spreadsheets/") and "offset=2" in handler.path \
                 and isinstance(value, dict) and "total_rows" in value:

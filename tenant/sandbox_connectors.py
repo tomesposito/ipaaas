@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 import time
 from urllib.parse import urlencode
 
@@ -477,7 +478,13 @@ def write_sheets(row, send):
         found = sheets_values(send, sheet)
         capped = capped or len(found) >= SHEETS_TRAVERSAL_LIMIT
         for existing in found:
-            if isinstance(existing, list) and len(existing) == 5 and existing[4] == marker:
+            if not (isinstance(existing, list) and len(existing) == 5
+                    and all(isinstance(cell, str) for cell in existing)):
+                # An append-target row that is not exactly the appended
+                # shape is ambiguous: it could conceal this key's marker
+                # in an extra cell, so dedupe cannot be proven. Refuse.
+                raise ValueError("Invalid Sheets row in append target")
+            if existing[4] == marker:
                 if sheet != row["sheet"] or existing != values:
                     raise ValueError("Conflicting sandbox effect")
                 matched = True
@@ -491,12 +498,15 @@ def write_sheets(row, send):
                         + urlencode({"valueInputOption": "RAW"}),
                         body, "application/json", key)
     updates = reply.get("updates")
+    table = re.fullmatch(re.escape(row["sheet"]) + r"!A1:E([0-9]+)", reply.get("tableRange") or "")
+    updated = re.fullmatch(re.escape(row["sheet"]) + r"!A([0-9]+):E([0-9]+)",
+                           (updates or {}).get("updatedRange") or "") \
+        if isinstance(updates, dict) else None
     if (reply.get("spreadsheetId") != SHEETS_SPREADSHEET
-            or not isinstance(reply.get("tableRange"), str)
-            or reply["tableRange"].split("!")[0] != row["sheet"]
+            or table is None or updated is None
+            or updated.group(1) != updated.group(2)
+            or table.group(1) != updated.group(1)
             or not isinstance(updates, dict)
-            or not isinstance(updates.get("updatedRange"), str)
-            or updates["updatedRange"].split("!")[0] != row["sheet"]
             or updates.get("updatedRows") != 1
             or updates.get("updatedColumns") != 5 or updates.get("updatedCells") != 5):
         raise ValueError("Unverified Sheets append")
