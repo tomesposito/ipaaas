@@ -849,21 +849,22 @@ def airtable_reserve_raw(db):
     malformed record (one missing its fields); the ids of its valid
     siblings must already be reserved by then, so a later cleanup
     of the malformed collection can never free them for reuse."""
-    ids = []
+    # Per-row, and inserted as it goes: a payload that cannot be
+    # parsed at all (NULL or numeric in the column, invalid JSON,
+    # or nesting deep enough to exhaust the parser) is skipped
+    # without taking down the scan or the reservations already made
+    # for its valid siblings.
     for query in ("SELECT payload FROM source_rows WHERE origin=? AND resource='records'",
                   "SELECT payload FROM effects WHERE origin=? AND resource='records'"):
         for (raw,) in db.execute(query, (AIRTABLE,)):
             try:
                 payload = json.loads(raw)
-            except ValueError:
+            except (TypeError, ValueError, RecursionError):
                 continue
             if isinstance(payload, dict):
                 usable = airtable_usable_id(payload.get("id"))
                 if usable:
-                    ids.append(usable)
-    if ids:
-        db.executemany("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)",
-                       [(record_id,) for record_id in ids])
+                    db.execute("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)", (usable,))
 
 
 def airtable_observe_ids(db, records):
@@ -1374,7 +1375,12 @@ def serve(handler, path, host):
                 result, status = record_effect(db, host, body, media, key, preview)
             else:
                 result, status = {}, 403
-        except (KeyError, TypeError, ValueError, OverflowError):
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            # RecursionError: a pathologically nested stored payload
+            # exhausts the parser during reconstruction. The request
+            # refuses with 400 and the transaction still commits, so
+            # the id reservations made before reconstruction (the
+            # raw reservation runs first) stay durable.
             result, status = {}, 400
     if status == 429:
         # Slack models throttling as 429 with a Retry-After header, which the
