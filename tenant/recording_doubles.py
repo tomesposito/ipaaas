@@ -931,6 +931,12 @@ def airtable_upsert(db, body, media, preview):
         return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
                 "retry_after": 1}, 429
     universe = airtable_universe(db)
+    # Observe the collection's ids before anything can refuse this
+    # call: the allocator's high-water mark must record every id
+    # that has ever entered the destination, even on a call that is
+    # about to be refused — a rejected PATCH must not leave a
+    # since-deleted record's id available for reassignment.
+    airtable_observe_ids(db, universe)
     # The collection-version precondition: the caller's traversal
     # pinned the fingerprint of the collection it judged from; any
     # change since — a record deleted, replaced, introduced, or
@@ -1171,8 +1177,10 @@ def airtable_upsert(db, body, media, preview):
     # even a never-written seeded id is never reassigned). Suffixes
     # longer than 18 digits are not allocator ids and are never
     # parsed — an unbounded suffix must not crash allocation after
-    # an insert has already landed.
-    airtable_observe_ids(db, universe)
+    # an insert has already landed — and the assignment loop below
+    # additionally skips any candidate id the collection already
+    # holds, at any length, so the counter can never land on an
+    # existing record's id.
     stored_next, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
     ledger_suffixes = []
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records'",
@@ -1225,7 +1233,10 @@ def airtable_upsert(db, body, media, preview):
             record = {"id": would_be,
                       "createdTime": airtable_created(fields["Updated"]), "fields": fields}
         else:
+            taken = {r["id"] for r in universe} | {r["id"] for r in results}
             next_suffix += 1
+            while f"rec{next_suffix}" in taken:
+                next_suffix += 1
             record = {"id": f"rec{next_suffix}",
                       "createdTime": airtable_created(fields["Updated"]), "fields": fields}
         if not preview:
