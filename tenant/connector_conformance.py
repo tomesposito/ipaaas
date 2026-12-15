@@ -1112,7 +1112,10 @@ def stripe_connector(e):
     def malformed_status(handler, value, code=200):
         if handler.path.startswith("/v1/subscriptions") and "starting_after" not in handler.path \
                 and isinstance(value, dict) and isinstance(value.get("data"), list) and value["data"]:
-            value = dict(value, data=[dict(value["data"][0], status=["active"])] + value["data"][1:])
+            patched = [dict(subscriptions[0], status=["active"])] + subscriptions[1:]
+            value = dict(value, data=patched[:2],
+                         collection_version=hashlib.sha256(
+                             json.dumps(patched, sort_keys=True).encode()).hexdigest())
         reply(handler, value, code)
     with patch.object(handler, "reply", malformed_status):
         try:
@@ -1127,7 +1130,13 @@ def stripe_connector(e):
         def malformed(handler, value, code=200, field=field, bad=bad):
             if handler.path.startswith("/v1/charges") and "starting_after" not in handler.path \
                     and isinstance(value, dict) and isinstance(value.get("data"), list) and value["data"]:
-                value = dict(value, data=[dict(value["data"][0], **{field: bad})] + value["data"][1:])
+                # The patched collection carries its own matching
+                # fingerprint, so validation — not the terminal
+                # reconciliation — is the only possible refusal reason.
+                patched = [dict(charges[0], **{field: bad})] + charges[1:]
+                value = dict(value, data=patched[:2],
+                             collection_version=hashlib.sha256(
+                                 json.dumps(patched, sort_keys=True).encode()).hexdigest())
             reply(handler, value, code)
         with patch.object(handler, "reply", malformed):
             try:
