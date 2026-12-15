@@ -728,7 +728,7 @@ def valid_hubspot_object(resource, obj):
     if not (isinstance(obj["id"], str) and obj["id"].isascii() and obj["id"].isdecimal()
             and int(obj["id"]) > 0):
         return False
-    if obj["archived"] is not False or not isinstance(obj["createdAt"], str) or not obj["createdAt"] \
+    if obj["archived"] is not False or hubspot_stamp_key(obj["createdAt"]) is None \
             or hubspot_stamp_key(obj["updatedAt"]) is None:
         return False
     props = obj["properties"]
@@ -957,19 +957,19 @@ def write_hubspot(rows, send):
             # under another business key (a markerless contact is
             # vendor-native data the sync has not claimed yet, and is
             # simply upserted). The search exposes only the current
-            # marker, so supersession is judged on the data itself:
-            # an identical payload is already in place and is
-            # acknowledged without a wire call; a differing payload
-            # lands only when this occurrence is strictly newer than
-            # the one in place — a stale occurrence (including a
-            # replay of a key whose update was itself superseded) is
-            # refused as a conflict, never silently re-applied.
+            # marker, so supersession is judged on the data itself: a
+            # differing payload lands only when this occurrence is
+            # strictly newer than the one in place — a stale
+            # occurrence (including a replay of a key whose update was
+            # itself superseded) is refused as a conflict, never
+            # silently re-applied. An identical payload under a new
+            # key is a new occurrence and is still upserted: the
+            # receipt is only ever acknowledged once its key is
+            # durably bound at the destination, so an acknowledged
+            # key can never be reused for a different payload.
             held = {k: v for k, v in current["properties"].items() if k != "errand_effect"}
             offered = {k: v for k, v in props.items() if k != "errand_effect"}
-            if held == offered:
-                receipts.append(receipt)
-                continue
-            if hubspot_stamp_key(row["updated_at"]) \
+            if held != offered and hubspot_stamp_key(row["updated_at"]) \
                     <= hubspot_stamp_key(current["properties"]["hs_lastmodifieddate"]):
                 raise ValueError("Conflicting sandbox effect")
         plan.append((row, props, receipt))
@@ -984,7 +984,7 @@ def write_hubspot(rows, send):
         if reply.get("status") != "COMPLETE" or not isinstance(results, list) \
                 or len(results) != len(plan) or not set(reply) <= {"status", "results"}:
             raise ValueError("Unverified HubSpot upsert")
-        assigned = set()
+        assigned = {}
         for (row, props, _), result in zip(plan, results):
             if not isinstance(result, dict) or set(result) != {"id", "properties", "updatedAt"} \
                     or result["properties"] != props or result["updatedAt"] != row["updated_at"] \
@@ -997,9 +997,11 @@ def write_hubspot(rows, send):
             holder = by_id.get(result["id"])
             if holder is not None and holder["properties"]["email"] != row["email"]:
                 raise ValueError("Unverified HubSpot upsert")
-            if result["id"] in assigned:
+            # One object id names one contact: two results in this
+            # batch may share an id only when they target the same
+            # email (the same contact, bound under two keys).
+            if assigned.setdefault(result["id"], row["email"]) != row["email"]:
                 raise ValueError("Unverified HubSpot upsert")
-            assigned.add(result["id"])
     return {"committed": len(receipts), "receipts": receipts}
 
 
@@ -1017,13 +1019,21 @@ def request(host, method, resource, rows, after, send):
     if host == HUBSPOT:
         # Validate the whole batch before any wire call, as with Slack:
         # one key with two payloads is refused whole; identical
-        # duplicates collapse to one upserted row.
+        # duplicates collapse to one upserted row. A batch carries at
+        # most one occurrence per email (the vendor keeps one contact
+        # per email, and the search can expose only that contact's
+        # current marker): two rows for one email are refused whole,
+        # whatever their payloads, so the destination can never land
+        # two writes the adapter then has to disown, and every
+        # acknowledged key stays the visible binding for its email.
         unique = []
         for row in rows:
             if any(u["key"] == row["key"] and u != row for u in unique):
                 raise ValueError("Conflicting sandbox effect")
             if all(u != row for u in unique):
                 unique.append(row)
+        if len({row["email"] for row in unique}) != len(unique):
+            raise ValueError("Conflicting sandbox effect")
         return write_hubspot(unique, send)
     if host == SHEETS:
         # Validate the whole batch before any wire call, as with Slack:

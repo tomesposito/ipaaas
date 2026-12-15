@@ -1,4 +1,5 @@
 """Local HTTP peers for B-06. Only the broker has the vault and the numeric socket pin."""
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -8,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from database import connection
 import reference_connectors as reference
 from sandbox_connectors import (GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
-                                HUBSPOT_CONTACT_PROPERTIES, REST, SHEETS, SHEETS_READ_SCOPES,
+                                HUBSPOT_CONTACT_PROPERTIES, hubspot_stamp_key, REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
                                 SLACK, STRIPE, STRIPE_READ_RESOURCES, SLACK_CHANNELS,
                                 SLACK_DIRECTORY_SCOPES, SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS,
@@ -456,12 +457,13 @@ def hubspot_universe(db, resource):
         saved = json.loads(raw)
         # Several effects can share an email (one per business key);
         # the merged universe exposes the latest occurrence, chosen
-        # deterministically by stamp then marker — never by the
-        # ledger's storage order.
+        # deterministically by parsed instant then marker — never by
+        # the ledger's storage order or raw string comparison.
         prior = effects.get(saved["email"])
-        if prior is not None and (prior["properties"]["hs_lastmodifieddate"],
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        if prior is not None and (hubspot_stamp_key(prior["properties"]["hs_lastmodifieddate"]) or epoch,
                                   prior["properties"]["errand_effect"]) \
-                >= (saved["properties"]["hs_lastmodifieddate"],
+                >= (hubspot_stamp_key(saved["properties"]["hs_lastmodifieddate"]) or epoch,
                     saved["properties"]["errand_effect"]):
             continue
         effects[saved["email"]] = {"id": saved["id"], "properties": saved["properties"],
@@ -575,6 +577,17 @@ def hubspot_upsert(db, body, media, preview):
     by_email = {}
     for obj in universe:
         by_email.setdefault(obj["properties"]["email"], obj)
+    # Validate the whole batch against the marker ledger before any
+    # insert: a conflict on a later input must not leave earlier
+    # inputs of the same call committed.
+    for item in data["inputs"]:
+        props = item["properties"]
+        prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
+                           "AND business_key=?", (HUBSPOT, "marker:" + props["errand_effect"])).fetchone()
+        if prior:
+            saved = json.loads(prior[0])
+            if saved["email"] != props["email"] or saved["properties"] != props:
+                return {"status": "error", "message": "Conflicting effect for this key"}, 409
     next_id = max([int(obj["id"]) for obj in universe], default=0)
     results = []
     for item in data["inputs"]:
@@ -584,10 +597,7 @@ def hubspot_upsert(db, body, media, preview):
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
                            "AND business_key=?", (HUBSPOT, key)).fetchone()
         if prior:
-            saved = json.loads(prior[0])
-            if saved["email"] != payload["email"] or saved["properties"] != props:
-                return {"status": "error", "message": "Conflicting effect for this key"}, 409
-            assigned = saved["id"]
+            assigned = json.loads(prior[0])["id"]
         else:
             existing = by_email.get(props["email"])
             if existing is not None:

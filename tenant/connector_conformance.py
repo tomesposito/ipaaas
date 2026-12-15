@@ -1322,7 +1322,52 @@ def hubspot_connector(e):
     same = {"key": "ver-3", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
     assert call("dispatch", grants, "warehouse", "POST", [same]) == \
         {"committed": 1, "receipts": ['["hubspot.test","contacts","ver-3"]']}
-    assert upsert_posts() == posts_before + 1
+    # An identical payload under a new key is a new occurrence: it is
+    # upserted so the key is durably bound (an acknowledged key can
+    # never be reused for a different payload), and its own replay is
+    # then acknowledged from the marker with no further POST.
+    assert upsert_posts() == posts_before + 2
+    assert call("dispatch", grants, "warehouse", "POST", [same]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","ver-3"]']}
+    assert upsert_posts() == posts_before + 2
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(same, email="elsewhere@example.test")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Bound HubSpot key reused under another email")
+    # One batch, one email, differing payloads: refused whole before
+    # any wire call — the destination can never land two writes the
+    # adapter would then have to disown.
+    posts_now = upsert_posts()
+    [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,))
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "twin-1", "email": "twin@example.test", "name": "Member 40",
+               "updated_at": "2026-01-24"},
+              {"key": "twin-2", "email": "twin@example.test", "name": "Member 40b",
+               "updated_at": "2026-01-25"}])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Two occurrences for one email in a batch acknowledged")
+    assert upsert_posts() == posts_now
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now,)]
+    # The same refusal covers two keys with one identical payload:
+    # a batch carries at most one occurrence per email, so every
+    # acknowledged key stays the visible binding for its email.
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "twin-1", "email": "twin@example.test", "name": "Member 40",
+               "updated_at": "2026-01-24"},
+              {"key": "twin-2", "email": "twin@example.test", "name": "Member 40",
+               "updated_at": "2026-01-24"}])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Two occurrences for one email in a batch acknowledged")
+    assert upsert_posts() == posts_now
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now,)]
 
     # The search gate: declared totals reconcile before any write. A
     # restated total refuses the sync with zero upsert wire calls, and
@@ -1353,7 +1398,7 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot sync wrote against an unreconciled search total")
-    assert upsert_posts() == 4
+    assert upsert_posts() == 5
     destination(e, "UPDATE hubspot_meta SET value='3' WHERE key='search_limit'")
     try:
         call("dispatch", grants, "warehouse", "POST", [fresh])
@@ -1363,7 +1408,7 @@ def hubspot_connector(e):
         assert "reconcile" in str(err)
     else:
         raise AssertionError("HubSpot sync wrote past the search ceiling")
-    assert upsert_posts() == 4
+    assert upsert_posts() == 5
     destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
 
     # Rate limits are throttling: armed refusals on the list are
@@ -1385,10 +1430,10 @@ def hubspot_connector(e):
         assert err.retry_after == 1
     else:
         raise AssertionError("Unbounded HubSpot throttling not surfaced")
-    assert upsert_posts() == 4
+    assert upsert_posts() == 5
     destination(e, "DELETE FROM hubspot_rate WHERE resource='search'")
     assert call("dispatch", grants, "warehouse", "POST", [fresh])["committed"] == 1
-    assert upsert_posts() == 5
+    assert upsert_posts() == 6
 
     settled = call("dispatch", grants, "crm", "GET")["expected"]
     assert settled == 7
@@ -1470,6 +1515,19 @@ def hubspot_connector(e):
         raise AssertionError("Drifted HubSpot object accepted")
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM source_rows WHERE origin=? AND seq=6", (HUBSPOT,))
+    with connection(e.broker.fixture) as db:
+        bad_stamp = contact(dict(id="7", email="d@example.test", updated_at="2026-01-07"))
+        bad_stamp["createdAt"] = "bad"
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (HUBSPOT, "contacts", 7, json.dumps(bad_stamp)))
+    try:
+        call("dispatch", grants, "crm", "GET")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("HubSpot object with a non-canonical createdAt accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=7", (HUBSPOT,))
 
     def extra_field(handler, value, code=200):
         if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
@@ -1543,10 +1601,10 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot sync wrote against a malformed search total")
-    # Five landed upserts (sync, batch-2, ver-1, ver-2, gate-1) plus
-    # the one wire POST the vendor itself refused on scope in the
-    # auth segment.
-    assert upsert_posts() == 6
+    # Six landed upserts (sync, batch-2, ver-1, ver-2, ver-3,
+    # gate-1) plus the one wire POST the vendor itself refused on
+    # scope in the auth segment.
+    assert upsert_posts() == 7
 
     def shared_id(handler, value, code=200):
         if handler.path == "/crm/v3/objects/contacts/batch/upsert" and isinstance(value, dict) \
@@ -1566,10 +1624,33 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot upsert reply sharing one object id accepted")
+    # Batch atomicity at the double: a ledger conflict on a later
+    # input (a superseded key reused with a newer stamp and a changed
+    # payload — invisible to the adapter's search, which exposes only
+    # the current marker) refuses the whole call before any insert,
+    # so the fresh first input does not commit either.
+    old = {"key": "old-1", "email": "multi@example.test", "name": "Member 50",
+           "updated_at": "2026-01-26"}
+    newer = {"key": "new-1", "email": "multi@example.test", "name": "Member 50b",
+             "updated_at": "2026-01-28"}
+    assert call("dispatch", grants, "warehouse", "POST", [old])["committed"] == 1
+    assert call("dispatch", grants, "warehouse", "POST", [newer])["committed"] == 1
+    [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,))
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "atomic-1", "email": "atomic@example.test", "name": "Member 52",
+               "updated_at": "2026-01-29"},
+              {"key": "old-1", "email": "multi@example.test", "name": "Member 50c",
+               "updated_at": "2026-01-29"}])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("HubSpot batch with a ledger conflict acknowledged")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now,)]
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, search totals reconciled before any write (total changed between pages and over-ceiling total both refused with zero upsert calls), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total rejected"
+    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (total changed between pages and over-ceiling total both refused with zero upsert calls), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total rejected"
 
 
 CASES = (
