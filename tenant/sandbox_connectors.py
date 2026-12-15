@@ -1,6 +1,5 @@
 """Job-facing adapters for the three B-06 loopback sandboxes."""
 from datetime import datetime, timezone
-from fractions import Fraction
 import hashlib
 import json
 import re
@@ -742,10 +741,12 @@ def hubspot_stamp_key(value):
     offset, a naive time, a malformed string — is not a canonical
     stamp and returns None, so string comparison can never
     silently stand in for instant comparison. The key is the
-    (instant, fraction) pair: the fraction is an exact Fraction,
-    never a float or a microsecond-truncated value, so two stamps
-    differing only beyond microsecond precision still order
-    correctly."""
+    (instant, fraction) pair: the fraction is the exact digit
+    string (trailing zeros stripped, empty for a whole second),
+    whose lexicographic order is the decimal order — no float,
+    no microsecond truncation, and no integer conversion, so
+    stamps differing only beyond microsecond precision, or with
+    absurdly many fractional digits, still order correctly."""
     if not isinstance(value, str) or not HUBSPOT_STAMP.fullmatch(value):
         return None
     try:
@@ -753,9 +754,9 @@ def hubspot_stamp_key(value):
             whole, dot, frac = value.partition(".")
             if dot:
                 instant = datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-                return instant, Fraction(int(frac[:-1]), 10 ** (len(frac) - 1))
-            return datetime.fromisoformat(value.replace("Z", "+00:00")), Fraction(0)
-        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc), Fraction(0)
+                return instant, frac[:-1].rstrip("0")
+            return datetime.fromisoformat(value.replace("Z", "+00:00")), ""
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc), ""
     except ValueError:
         return None
 

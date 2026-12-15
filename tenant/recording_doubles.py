@@ -1,6 +1,5 @@
 """Local HTTP peers for B-06. Only the broker has the vault and the numeric socket pin."""
 from datetime import datetime, timezone
-from fractions import Fraction
 import hashlib
 import json
 import re
@@ -470,7 +469,7 @@ def hubspot_universe(db, resource):
     if resource != "contacts":
         return sorted(objects, key=lambda obj: int(obj["id"]))
     effects, history = {}, {}
-    epoch = (datetime.min.replace(tzinfo=timezone.utc), Fraction(0))
+    epoch = (datetime.min.replace(tzinfo=timezone.utc), "")
     for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
                                  "AND resource='contacts' ORDER BY rowid", (HUBSPOT,)):
         saved = json.loads(raw)
@@ -663,7 +662,7 @@ def hubspot_upsert(db, body, media, preview):
     # Validate the whole batch against the marker ledger before any
     # insert: a conflict on a later input must not leave earlier
     # inputs of the same call committed.
-    epoch = (datetime.min.replace(tzinfo=timezone.utc), Fraction(0))
+    epoch = (datetime.min.replace(tzinfo=timezone.utc), "")
     latest = {}
     for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
                                  "AND resource='contacts'", (HUBSPOT,)):
@@ -878,68 +877,75 @@ def airtable_universe(db):
             # collection instead of acknowledging a sanitized copy.
             history.setdefault(email, []).extend(seeded)
             continue
-        # Persistence is gated on the history agreeing with the
-        # record that carries it (terminal entry = the record's own
-        # marker and payload digest), exactly as in the raw
-        # reservation: a self-contradicting history binds nothing
-        # durably, so a later correction is not haunted by it.
-        terminal_ok = bool(seeded) and seeded[-1].get("marker") == fields.get("ErrandEffect") \
+        # Binding is gated on the history agreeing with the record
+        # that carries it (terminal entry = the record's own marker,
+        # in binding syntax, and the digest of the payload the
+        # record actually holds), exactly as persistence is in the
+        # raw reservation: a self-contradicting history binds
+        # nothing at all — in memory or durably — so its entries can
+        # never synthesize an apparently valid history that
+        # acknowledges a receipt no durable state attests.
+        terminal_ok = bool(seeded) and airtable_binding_syntax(seeded[-1].get("marker")) \
+            and seeded[-1].get("marker") == fields.get("ErrandEffect") \
             and seeded[-1].get("payload") == airtable_payload_digest(fields)
-        for entry in seeded:
-            if terminal_ok and airtable_binding_syntax(entry["marker"]) \
-                    and airtable_binding_syntax(entry["payload"]):
-                try:
-                    db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
-                               (entry["marker"], email, entry["payload"]))
-                except (UnicodeEncodeError, sqlite3.Error):
-                    pass
-            bind_seeded(email, entry["marker"], entry["payload"])
+        if terminal_ok:
+            for entry in seeded:
+                if airtable_binding_syntax(entry["marker"]) \
+                        and airtable_binding_syntax(entry["payload"]):
+                    try:
+                        db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
+                                   (entry["marker"], email, entry["payload"]))
+                    except (UnicodeEncodeError, sqlite3.Error):
+                        pass
+                bind_seeded(email, entry["marker"], entry["payload"])
     for email, pairs in ledger_pairs.items():
         entries = history.setdefault(email, [])
         for _, marker, digest in pairs:
             if all(not (isinstance(entry, dict) and entry.get("marker") == marker
                         and entry.get("payload") == digest) for entry in entries):
                 entries.append({"marker": marker, "payload": digest})
-    # An effect overlays the record it replaced only while that
-    # record still holds the payload the effect found there (the
-    # pre-image digest recorded at write time): a destination edit
-    # after the write — same id, same email, new payload — breaks
-    # the chain, and the destination's own current record stands
-    # instead of the ledger's stale copy, so the edit is what reads
-    # serve, what the collection fingerprint covers, and what a
-    # replay is judged against. The break is sticky within the
-    # reconstruction: later effects on the same email chain from
-    # the broken state, so none of them overlays either, and a
-    # deleted record does not reappear from its effect. A created
-    # record (no pre-image) only ever appends: it never replaces a
-    # record that stands in the destination now.
+    # An effect overlays the record it wrote, found by that
+    # record's id (an effect keeps the id of the record it replaced,
+    # and a created record's id is its own): the overlay applies
+    # only while the record still holds what the effect expects —
+    # for a replacing effect, the pre-image payload recorded at
+    # write time; for a created record, the payload it was created
+    # with. A destination edit after the write — same id, new
+    # payload — breaks that effect's overlay, and the destination's
+    # own current record stands instead of the ledger's stale copy,
+    # so the edit is what reads serve, what the collection
+    # fingerprint covers, and what a replay is judged against. The
+    # judgment is per effect against the state as it stands when
+    # the effect is reached: an effect written after an edit, whose
+    # pre-image IS the edited state, overlays normally — a break
+    # strands only the effects that chained from the lost state —
+    # and a record deleted after the write does not reappear from
+    # its effect.
     db.execute("CREATE TABLE IF NOT EXISTS airtable_replaced(business_key PRIMARY KEY, digest)")
     replaced = {key: digest for key, digest in db.execute(
         "SELECT business_key, digest FROM airtable_replaced")}
-    broken = set()
     for business_key, raw in db.execute(
             "SELECT business_key, payload FROM effects WHERE origin=? AND resource='records' "
             "ORDER BY rowid", (AIRTABLE,)):
         saved = json.loads(raw)
         email = saved["fields"]["Email"]
-        if email in broken:
-            continue
         merged = {"id": saved["id"], "createdTime": saved["createdTime"],
                   "fields": dict(saved["fields"], ErrandEffectHistory=json.dumps(history[email]))}
         target = next((index for index, record in enumerate(records)
-                       if isinstance(record, dict) and isinstance(record.get("fields"), dict)
-                       and record["fields"].get("Email") == email), None)
-        if business_key not in replaced:
-            records.append(merged)
-            continue
+                       if isinstance(record, dict) and record.get("id") == saved["id"]), None)
         if target is None:
-            broken.add(email)
+            if business_key not in replaced:
+                records.append(merged)
             continue
         current = records[target]
-        if airtable_payload_digest(current["fields"]) != replaced[business_key]:
-            broken.add(email)
-            continue
-        merged["id"] = current["id"]
+        current_fields = current.get("fields") if isinstance(current, dict) else None
+        if not isinstance(current_fields, dict) or current_fields.get("Email") != email:
+            continue  # the id was reused for another record: this effect's record is gone
+        expected = replaced.get(business_key)
+        if expected is None:
+            expected = airtable_payload_digest(saved["fields"])
+        if airtable_payload_digest(current_fields) != expected:
+            continue  # edited since the write: the record stands as it is
         merged["createdTime"] = current["createdTime"]
         records[target] = merged
     # The authoritative bindings speak with two voices: the durable
@@ -1105,6 +1111,7 @@ def airtable_reserve_raw(db):
                 isinstance(entry, dict) and isinstance(entry.get("marker"), str)
                 and isinstance(entry.get("payload"), str) for entry in seeded) \
                 and len({entry["marker"] for entry in seeded}) == len(seeded) \
+                and airtable_binding_syntax(seeded[-1].get("marker")) \
                 and seeded[-1].get("marker") == fields.get("ErrandEffect") \
                 and seeded[-1].get("payload") == airtable_payload_digest(fields):
             for entry in seeded:
@@ -1311,7 +1318,7 @@ def airtable_upsert(db, body, media, preview):
     # The latest binding per email, from the ledger: the occurrence
     # the destination currently holds for that email, chosen by
     # parsed stamp then ledger order, as in the universe merge.
-    epoch = (datetime.min.replace(tzinfo=timezone.utc), Fraction(0))
+    epoch = (datetime.min.replace(tzinfo=timezone.utc), "")
     latest = {}
     for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
                                  "AND resource='records' ORDER BY rowid", (AIRTABLE,)):
