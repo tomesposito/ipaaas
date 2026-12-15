@@ -576,8 +576,10 @@ def hubspot_search(db, body, media):
     # one version, and the adapter can verify that every object it
     # accumulated is a member of the pinned snapshot — a stale
     # object under a genuine version is not.
-    collection_members = [hashlib.sha256(
-        json.dumps(obj, sort_keys=True).encode()).hexdigest() for obj in full_universe]
+    collection_members = [{"id": obj["id"], "email": obj["properties"]["email"],
+                           "hash": hashlib.sha256(
+                               json.dumps(obj, sort_keys=True).encode()).hexdigest()}
+                          for obj in full_universe]
     collection_version = hashlib.sha256(
         json.dumps(collection_members).encode()).hexdigest()
     universe = full_universe

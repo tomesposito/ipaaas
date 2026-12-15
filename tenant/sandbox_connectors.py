@@ -953,9 +953,12 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
     Search declares a total on every page: the first page pins it, a
     restated total is drift, and the accumulated objects must
     reconcile with it exactly. Every page also carries the modeled
-    collection_version (the same snapshot fingerprint as the list):
-    the first page pins it — or the caller's shared pin does, across
-    the fallback's separate filtered searches — and any change is
+    snapshot binding: a collection_version that is the hash of the
+    page's collection_members (per-object id/email/hash records for
+    the whole collection — a different construction from the list's
+    whole-collection fingerprint). The first page pins it — or the
+    caller's shared pin does, across the initial search and the
+    fallback's separate filtered searches — and any change is
     drift, so the evidence behind one write comes from one snapshot.
     A total beyond the vendor's published search ceiling can never
     reconcile — paging stops short of it — so the traversal raises
@@ -985,7 +988,10 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
                 or not (isinstance(page.get("result_version"), str)
                         and HUBSPOT_MARKER.fullmatch(page["result_version"])) \
                 or not (isinstance(page.get("collection_members"), list)
-                        and all(isinstance(member, str) and HUBSPOT_MARKER.fullmatch(member)
+                        and all(isinstance(member, dict) and set(member) == {"id", "email", "hash"}
+                                and isinstance(member["id"], str) and isinstance(member["email"], str)
+                                and isinstance(member["hash"], str)
+                                and HUBSPOT_MARKER.fullmatch(member["hash"])
                                 for member in page["collection_members"])) \
                 or ("search_capped" in page and page["search_capped"] is not True) \
                 or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
@@ -1073,25 +1079,21 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
 
 
 def check_search_membership(members, objects, email):
-    """Bind the accumulated objects to the pinned snapshot: each
-    object's hash must appear in the pinned member list — as the
-    exact sequence for an unfiltered search, as a subsequence for a
-    filtered one. A stale object served under the genuine version
-    and its own stale result fingerprint is not a member of the
-    current snapshot and refuses here."""
+    """Bind the accumulated objects to the pinned snapshot. The
+    member records commit to each object's id, email, and hash, so
+    the expected result set is derivable from the snapshot itself:
+    the whole member sequence for an unfiltered search, exactly the
+    members carrying the filter email for a filtered one. The
+    accumulated hashes must equal that expectation exactly — a
+    stale object is not a member, and an omitted object (a filtered
+    response claiming an empty result for an email the snapshot
+    holds) breaks the equality."""
     hashes = [hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
               for obj in objects]
-    if email is None:
-        if hashes != members:
-            raise ValueError("HubSpot search results are not the pinned collection")
-        return
-    position = 0
-    for digest in hashes:
-        while position < len(members) and members[position] != digest:
-            position += 1
-        if position == len(members):
-            raise ValueError("HubSpot search results are not members of the pinned collection")
-        position += 1
+    expected = [member["hash"] for member in members
+                if email is None or member["email"] == email]
+    if hashes != expected:
+        raise ValueError("HubSpot search results are not the pinned collection")
 
 
 def valid_hubspot_write(row):
@@ -1124,8 +1126,13 @@ def write_hubspot(rows, send):
     re-upserts (in a mixed batch, bound rows ride along as flagged
     inputs for transaction revalidation), and the same key under a
     changed payload or another email is a conflict."""
+    # One snapshot pin for the whole write: created before the
+    # initial search and kept through the ceiling fallback, so the
+    # fallback's filtered searches must agree with the snapshot the
+    # initial search already pinned — never a fresh, older one.
+    snapshot_pin = {}
     try:
-        existing = hubspot_search(send)
+        existing = hubspot_search(send, version_pin=snapshot_pin)
     except SearchCeiling:
         # The collection outgrew the search ceiling, so no full
         # traversal can ever reconcile — including a replay of a
@@ -1135,9 +1142,9 @@ def write_hubspot(rows, send):
         # target whose own result set exceeds the ceiling still
         # refuses, through the same SearchCeiling.
         existing = []
-        shared_owners, shared_pin = {}, {}
+        shared_owners = {}
         for target in sorted({row["email"] for row in rows}):
-            existing.extend(hubspot_search(send, target, shared_owners, shared_pin))
+            existing.extend(hubspot_search(send, target, shared_owners, snapshot_pin))
     by_marker, by_email, by_id = {}, {}, {}
     for obj in existing:
         marker = obj["properties"].get("errand_effect")

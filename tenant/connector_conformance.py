@@ -1662,7 +1662,8 @@ def hubspot_connector(e):
                 and "collection_version" in value:
             search_pages.append(1)
             if len(search_pages) > 1:
-                members = value["collection_members"] + ["0" * 64]
+                members = value["collection_members"] + [
+                    {"id": "9999", "email": "drift@example.test", "hash": "0" * 64}]
                 value = dict(value, collection_members=members,
                              collection_version=hashlib.sha256(
                                  json.dumps(members).encode()).hexdigest())
