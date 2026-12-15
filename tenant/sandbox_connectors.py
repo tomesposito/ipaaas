@@ -1152,6 +1152,13 @@ def write_hubspot(rows, send):
             by_marker[marker] = obj
         by_email.setdefault(obj["properties"]["email"], obj)
         by_id[obj["id"]] = obj
+    # ID ownership for the upsert-reply check comes from the pinned
+    # snapshot's member records — the COMPLETE collection — not just
+    # the searched objects: under the ceiling fallback the filtered
+    # results cover only the target emails, and a reply assigning an
+    # unsearched contact's ID must still refuse.
+    member_owner = {member["id"]: member["email"]
+                    for member in snapshot_pin.get("members", [])}
     receipts, plan, acked = [], [], []
     for row in rows:
         receipt = json.dumps([HUBSPOT, "contacts", row["key"]], separators=(",", ":"))
@@ -1242,6 +1249,8 @@ def write_hubspot(rows, send):
                 raise ValueError("Unverified HubSpot upsert")
             holder = by_id.get(result["id"])
             if holder is not None and holder["properties"]["email"] != row["email"]:
+                raise ValueError("Unverified HubSpot upsert")
+            if member_owner.get(result["id"], row["email"]) != row["email"]:
                 raise ValueError("Unverified HubSpot upsert")
             # One object id names one contact: two results in this
             # batch may share an id only when they target the same

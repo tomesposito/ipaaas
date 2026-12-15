@@ -1450,6 +1450,27 @@ def hubspot_connector(e):
         else:
             raise AssertionError("HubSpot sync wrote on a filtered search returning a foreign object")
     assert upsert_posts() == 6
+
+    def foreign_reply_id(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/batch/upsert" and isinstance(value, dict) \
+                and isinstance(value.get("results"), list):
+            results = []
+            for result in value["results"]:
+                if result["properties"]["email"] == "fb2@example.test":
+                    result = dict(result, id="3")
+                results.append(result)
+            value = dict(value, results=results)
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", foreign_reply_id):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "fb-2", "email": "fb2@example.test", "name": "Member 61",
+                   "updated_at": "2026-03-03"}])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot fallback accepted an upsert reply with a foreign contact id")
     destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
 
     # Rate limits are throttling: armed refusals on the list are
