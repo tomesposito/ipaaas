@@ -1370,10 +1370,9 @@ def hubspot_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now,)]
 
     # The search gate: declared totals reconcile before any write. A
-    # restated total refuses the sync with zero upsert wire calls, and
-    # a total beyond the search ceiling refuses the same way (the
-    # double's modeled ceiling is lowered here; the published limit is
-    # 10,000).
+    # total changed between pages refuses the sync with zero upsert
+    # wire calls; over the search ceiling the sync falls back to
+    # per-email filtered reconciliation (segments below).
     handler = e.broker.server.RequestHandlerClass
     reply = handler.reply
 
@@ -1431,6 +1430,26 @@ def hubspot_connector(e):
     assert upsert_posts() == 6
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM source_rows WHERE origin=? AND seq>=20", (HUBSPOT,))
+
+    def foreign_member(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
+                and value.get("total") == 1 and isinstance(value.get("results"), list) \
+                and value["results"]:
+            obj = value["results"][0]
+            value = dict(value, results=[dict(obj, properties=dict(
+                obj["properties"], email="a@example.test"))])
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", foreign_member):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "gate-9", "email": "g@example.test", "name": "Member 9",
+                   "updated_at": "2026-01-09"}])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot sync wrote on a filtered search returning a foreign object")
+    assert upsert_posts() == 6
     destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
 
     # Rate limits are throttling: armed refusals on the list are
@@ -1660,6 +1679,15 @@ def hubspot_connector(e):
     assert call("dispatch", grants, "warehouse", "POST", [ord_second]) == \
         {"committed": 1, "receipts": ['["hubspot.test","contacts","ord-a"]']}
     assert upsert_posts() == posts_now
+    # The historical binding replays the same way: ord-z is no longer
+    # the visible marker, but the binding history the double exposes
+    # proves its data is exactly what the contact holds, so repeated
+    # replays are acknowledged with no further upsert POSTs.
+    assert call("dispatch", grants, "warehouse", "POST", [ord_first]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","ord-z"]']}
+    assert call("dispatch", grants, "warehouse", "POST", [ord_first]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","ord-z"]']}
+    assert upsert_posts() == posts_now
     # A non-canonical name (trailing space) is refused at the broker
     # before egress: it would project lossily onto firstname/lastname
     # and could share a projected payload with a different name.
@@ -1667,11 +1695,11 @@ def hubspot_connector(e):
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "name-1", "email": "name@example.test", "name": "Member 70 ",
                "updated_at": "2026-02-02"}])
-    # Batch atomicity at the double: a ledger conflict on a later
-    # input (a superseded key reused with a newer stamp and a changed
-    # payload — invisible to the adapter's search, which exposes only
-    # the current marker) refuses the whole call before any insert,
-    # so the fresh first input does not commit either.
+    # Batch atomicity: a superseded key reused with a newer stamp
+    # and a changed payload is refused (the binding history exposes
+    # it to the adapter; the double's own pre-validation is the
+    # backstop exercised by the race case below), and the fresh
+    # first input in the same batch does not commit either.
     old = {"key": "old-1", "email": "multi@example.test", "name": "Member 50",
            "updated_at": "2026-01-26"}
     newer = {"key": "new-1", "email": "multi@example.test", "name": "Member 50b",
@@ -1690,10 +1718,57 @@ def hubspot_connector(e):
     else:
         raise AssertionError("HubSpot batch with a ledger conflict acknowledged")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now,)]
+    # The race the double's revalidation closes: this call's search
+    # is answered, then — before its upsert arrives — two other
+    # dispatches land: the planned occurrence itself, and a strictly
+    # newer one superseding it. The batch must refuse whole at the
+    # double: the stale occurrence is not acknowledged, and the
+    # fresh contact riding in the same batch does not commit.
+    race = {"key": "race-1", "email": "race@example.test", "name": "Member 80",
+            "updated_at": "2026-04-01"}
+    race_marker = hashlib.sha256(b'["hubspot.test","contacts","race-1"]').hexdigest()
+    race2_marker = hashlib.sha256(b'["hubspot.test","contacts","race-2"]').hexdigest()
+
+    def race_props(marker, lastname, stamp):
+        return {"email": race["email"], "firstname": "Member", "lastname": lastname,
+                "hs_lastmodifieddate": stamp, "errand_effect": marker}
+
+    injected = []
+    real_upsert = recording_doubles.hubspot_upsert
+
+    def racing_upsert(db, body, media, preview):
+        if not injected:
+            # Two other dispatches commit inside this call's own
+            # transaction window, after the caller's search: the
+            # planned occurrence, then a newer one superseding it.
+            injected.append(1)
+            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                       (HUBSPOT, "contacts", "marker:" + race_marker,
+                        json.dumps({"email": race["email"], "id": "950",
+                                    "properties": race_props(race_marker, "80", "2026-04-01")},
+                                   sort_keys=True)))
+            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                       (HUBSPOT, "contacts", "marker:" + race2_marker,
+                        json.dumps({"email": race["email"], "id": "950",
+                                    "properties": race_props(race2_marker, "80b", "2026-04-02")},
+                                   sort_keys=True)))
+        return real_upsert(db, body, media, preview)
+
+    [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,))
+    with patch.object(recording_doubles, "hubspot_upsert", racing_upsert):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [race, {"key": "race-fresh", "email": "racefresh@example.test",
+                         "name": "Member 81", "updated_at": "2026-04-01"}])
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("HubSpot batch acknowledged a superseded occurrence")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now + 2,)]
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second upsert POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (a total changed between pages refused with zero upsert calls; over the search ceiling a write and its replay succeeded through the per-email filtered fallback with one upsert POST, and a target email whose own filtered total exceeded the ceiling refused), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, equal-stamp key binding insertion-ordered, a non-canonical name refused at the broker, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total + non-canonical createdAt rejected"
+    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second upsert POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (a total changed between pages refused with zero upsert calls; over the search ceiling a write and its replay succeeded through the per-email filtered fallback with one upsert POST, and a target email whose own filtered total exceeded the ceiling refused), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, equal-stamp key binding insertion-ordered with historical replays acknowledged from the binding history, an occurrence superseded inside the upsert transaction refused with its batch, a filtered search returning a foreign object refused, a non-canonical name refused at the broker, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total + non-canonical createdAt rejected"
 
 
 CASES = (

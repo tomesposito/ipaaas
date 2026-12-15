@@ -451,11 +451,17 @@ def hubspot_universe(db, resource):
         "SELECT payload FROM source_rows WHERE origin=? AND resource=? ORDER BY seq", (HUBSPOT, resource))]
     if resource != "contacts":
         return sorted(objects, key=lambda obj: int(obj["id"]))
-    effects = {}
+    effects, history = {}, {}
     epoch = datetime.min.replace(tzinfo=timezone.utc)
     for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
-                                 "AND resource='contacts'", (HUBSPOT,)):
+                                 "AND resource='contacts' ORDER BY rowid", (HUBSPOT,)):
         saved = json.loads(raw)
+        # The binding history: every marker ever bound for the email,
+        # in binding order. Modeled aid (HubSpot objects carry no
+        # such field): without it the search could expose only the
+        # current marker, and a historical binding's replay could
+        # never be distinguished from a new occurrence.
+        history.setdefault(saved["email"], []).append(saved["properties"]["errand_effect"])
         # Several effects can share an email (one per business key);
         # the merged universe exposes the latest occurrence, chosen
         # deterministically by parsed instant, then by ledger
@@ -473,7 +479,10 @@ def hubspot_universe(db, resource):
                                     "updatedAt": saved["properties"]["hs_lastmodifieddate"],
                                     "archived": False})
     merged = [obj for obj in objects if obj["properties"]["email"] not in effects]
-    merged += [entry[2] for entry in effects.values()]
+    for entry in effects.values():
+        obj = entry[2]
+        obj["errand_effect_history"] = history[obj["properties"]["email"]]
+        merged.append(obj)
     return sorted(merged, key=lambda obj: int(obj["id"]))
 
 
@@ -620,6 +629,20 @@ def hubspot_upsert(db, body, media, preview):
             saved = json.loads(prior[0])
             if saved["email"] != props["email"] or saved["properties"] != props:
                 return {"status": "error", "message": "Conflicting effect for this key"}, 409
+            # An exact replay is a replay only while its occurrence
+            # is still what the destination holds: if a strictly
+            # newer differing occurrence has superseded it since the
+            # caller's search, the batch must not be acknowledged
+            # (and its other inputs must not commit) under a receipt
+            # whose data is no longer in place.
+            current = latest.get(props["email"])
+            if current is not None \
+                    and current[2]["properties"]["errand_effect"] != props["errand_effect"]:
+                held = {k: v for k, v in current[2]["properties"].items() if k != "errand_effect"}
+                offered = {k: v for k, v in props.items() if k != "errand_effect"}
+                if held != offered and current[0] >= (hubspot_stamp_key(
+                        props["hs_lastmodifieddate"]) or epoch):
+                    return {"status": "error", "message": "Superseded effect for this key"}, 409
             continue
         current = latest.get(props["email"])
         if current is not None:

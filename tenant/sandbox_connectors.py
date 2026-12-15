@@ -731,8 +731,23 @@ def valid_hubspot_object(resource, obj):
     whole traversal. A contact may carry the connector's own
     errand_effect custom property (written by the batch upsert);
     nothing else may be added."""
-    if not isinstance(obj, dict) or set(obj) != {"id", "properties", "createdAt", "updatedAt", "archived"}:
+    if not isinstance(obj, dict) or not {"id", "properties", "createdAt", "updatedAt", "archived"} \
+            <= set(obj) <= {"id", "properties", "createdAt", "updatedAt", "archived",
+                            "errand_effect_history"}:
         return False
+    if "errand_effect_history" in obj:
+        # Modeled aid (the double's modeling, like its list
+        # collection_version): every marker ever bound for this
+        # contact's email, in binding order. It must be a list of
+        # distinct markers, and a contact carrying it must be an
+        # effected contact whose current marker it contains.
+        history = obj["errand_effect_history"]
+        if resource != "contacts" or not isinstance(history, list) or not history \
+                or len(set(history)) != len(history) \
+                or not all(isinstance(m, str) and HUBSPOT_MARKER.fullmatch(m) for m in history) \
+                or not isinstance(obj.get("properties"), dict) \
+                or obj["properties"].get("errand_effect") not in history:
+            return False
     if not (isinstance(obj["id"], str) and obj["id"].isascii() and obj["id"].isdecimal()
             and int(obj["id"]) > 0):
         return False
@@ -904,6 +919,11 @@ def hubspot_search(send, email=None):
         for obj in results:
             if not valid_hubspot_object("contacts", obj):
                 raise ValueError("Invalid HubSpot object")
+            if email is not None and obj["properties"]["email"] != email:
+                # A filtered traversal proves something only about
+                # its filter: a result outside the filter means the
+                # declared total described a different set.
+                raise ValueError("HubSpot filtered search returned a foreign object")
             prior = seen.get(obj["id"])
             if prior is not None:
                 if prior != obj:
@@ -989,6 +1009,20 @@ def write_hubspot(rows, send):
             receipts.append(receipt)
             continue
         current = by_email.get(row["email"])
+        if current is not None and marker in current.get("errand_effect_history", []):
+            # This key was bound for this email before and is no
+            # longer the visible marker. Its data is either exactly
+            # what the contact still holds — acknowledged from the
+            # binding history, no wire upsert — or it is not, in
+            # which case the occurrence was superseded or the key is
+            # being reused with a different payload: a conflict,
+            # never a silent re-application or a fresh binding.
+            held = {k: v for k, v in current["properties"].items() if k != "errand_effect"}
+            offered = {k: v for k, v in props.items() if k != "errand_effect"}
+            if held != offered:
+                raise ValueError("Conflicting sandbox effect")
+            receipts.append(receipt)
+            continue
         if current is not None and "errand_effect" in current["properties"]:
             # The email already holds a contact this connector wrote
             # under another business key (a markerless contact is
