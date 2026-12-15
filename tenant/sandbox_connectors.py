@@ -815,6 +815,23 @@ def check_marker_ownership(owners, obj):
             raise ValueError("HubSpot marker claimed under two emails")
 
 
+def check_effect_consistency(effected, obj):
+    """Within one traversal, every effected object for an email
+    must tell the same story: the same current marker and the same
+    binding history. Two individually valid objects that disagree
+    (one presenting history [A], another [A, B] for the same
+    email) are contradictory evidence — either could be used to
+    acknowledge a superseded replay — so the traversal refuses.
+    Markerless source duplicates are unaffected."""
+    props = obj["properties"]
+    if "errand_effect" not in props:
+        return
+    story = (props["errand_effect"],
+             tuple(entry["marker"] for entry in obj["errand_effect_history"]))
+    if effected.setdefault(props["email"], story) != story:
+        raise ValueError("HubSpot effected objects disagree within a traversal")
+
+
 def hubspot_payload_digest(props):
     bound = {k: v for k, v in props.items() if k != "errand_effect"}
     return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
@@ -840,7 +857,7 @@ def hubspot_objects(send, resource):
     mid-traversal drift, an identical repeat means the cursor looped."""
     properties = HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES
     objects, seen, after, version = [], {}, None, None
-    marker_owners = {}
+    marker_owners, effected = {}, {}
     while True:
         query = {"limit": PAGE_SIZE, "properties": ",".join(properties)}
         if after is not None:
@@ -877,6 +894,7 @@ def hubspot_objects(send, resource):
                 raise ValueError("Invalid HubSpot object")
             if resource == "contacts":
                 check_marker_ownership(marker_owners, obj)
+                check_effect_consistency(effected, obj)
             prior = seen.get(obj["id"])
             if prior is not None:
                 if prior != obj:
@@ -940,6 +958,7 @@ def hubspot_search(send, email=None, marker_owners=None):
     objects, seen, after, total = [], {}, None, None
     if marker_owners is None:
         marker_owners = {}
+    effected = {}
     while True:
         body = {"filterGroups": filter_groups, "properties": list(HUBSPOT_CONTACT_PROPERTIES),
                 "limit": PAGE_SIZE}
@@ -986,6 +1005,7 @@ def hubspot_search(send, email=None, marker_owners=None):
                 # declared total described a different set.
                 raise ValueError("HubSpot filtered search returned a foreign object")
             check_marker_ownership(marker_owners, obj)
+            check_effect_consistency(effected, obj)
             prior = seen.get(obj["id"])
             if prior is not None:
                 if prior != obj:

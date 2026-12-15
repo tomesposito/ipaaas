@@ -1595,14 +1595,17 @@ def hubspot_connector(e):
             results = []
             for obj in value["results"]:
                 history = obj.get("errand_effect_history", [])
-                if len(history) >= 2:
+                if obj["properties"]["email"] == "k@example.test" and len(history) >= 2:
                     # Present the FIRST binding as the current object
-                    # (its own properties and marker, the complete
-                    # genuine history): the history itself contradicts
-                    # the presentation, because a later binding won.
+                    # with its COMPLETE original properties (Member
+                    # 20, 2026-01-20 — so the payload digest matches
+                    # and only the winner invariant can refuse): the
+                    # history itself contradicts the presentation,
+                    # because a later binding won.
                     first = history[0]
-                    props = dict(obj["properties"], errand_effect=first["marker"],
-                                 hs_lastmodifieddate=first["stamp"])
+                    props = {"email": "k@example.test", "firstname": "Member",
+                             "lastname": "20", "hs_lastmodifieddate": first["stamp"],
+                             "errand_effect": first["marker"]}
                     obj = dict(obj, properties=props, updatedAt=first["stamp"])
                 results.append(obj)
             value = dict(value, results=results)
@@ -1617,6 +1620,39 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot search presenting a superseded binding as current accepted")
+
+    def contradictory_twin(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
+                and isinstance(value.get("results"), list):
+            results = list(value["results"])
+            for obj in results:
+                if obj["properties"]["email"] == "g@example.test":
+                    # A second, individually valid object for the
+                    # same email presenting ONLY the first binding
+                    # (its complete original properties and a
+                    # one-entry history): the two objects disagree
+                    # about the current binding, so the traversal
+                    # must refuse rather than pick one.
+                    first = obj["errand_effect_history"][0]
+                    twin = dict(obj, id="999", properties={
+                        "email": "g@example.test", "firstname": "Member", "lastname": "9",
+                        "hs_lastmodifieddate": first["stamp"], "errand_effect": first["marker"]},
+                        updatedAt=first["stamp"],
+                        errand_effect_history=[first])
+                    results.append(twin)
+                    value = dict(value, results=results, total=value["total"] + 1)
+                    break
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", contradictory_twin):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "gate-1", "email": "g@example.test", "name": "Member 9",
+                   "updated_at": "2026-01-09"}])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot contradictory effected objects for one email accepted")
 
     def dropped_history(handler, value, code=200):
         if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
