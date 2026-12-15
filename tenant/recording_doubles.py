@@ -47,6 +47,7 @@ def initialize(path):
         # to model an offset expiring mid-traversal).
         db.execute("INSERT OR IGNORE INTO airtable_meta VALUES ('offset_epoch', '0')")
         db.execute("INSERT OR IGNORE INTO airtable_meta VALUES ('expire_next', '0')")
+        db.execute("INSERT OR IGNORE INTO airtable_meta VALUES ('next_suffix', '1')")
         db.execute("CREATE TABLE IF NOT EXISTS wire_headers(request_id INTEGER PRIMARY KEY, content_type, replay_key)")
 
 
@@ -885,8 +886,9 @@ def airtable_upsert(db, body, media, preview):
     if media != "application/json":
         return {}, 400
     data = json.loads(body)
-    if not isinstance(data, dict) or set(data) != {"performUpsert", "records"} \
+    if not isinstance(data, dict) or set(data) != {"performUpsert", "records", "errand_collection_version"} \
             or data["performUpsert"] != {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]} \
+            or not isinstance(data["errand_collection_version"], str) \
             or not isinstance(data["records"], list) or not data["records"] \
             or len(data["records"]) > 10:
         return {}, 400
@@ -913,6 +915,17 @@ def airtable_upsert(db, body, media, preview):
         return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
                 "retry_after": 1}, 429
     universe = airtable_universe(db)
+    # The collection-version precondition: the caller's traversal
+    # pinned the fingerprint of the collection it judged from; any
+    # change since — a record deleted, replaced, introduced, or
+    # rebound, a payload or history altered — refuses the whole
+    # call before anything is validated or inserted, so no decision
+    # made from that snapshot is acted on against a different
+    # destination state.
+    if hashlib.sha256(json.dumps(universe, sort_keys=True).encode()).hexdigest() \
+            != data["errand_collection_version"]:
+        return {"error": {"type": "COLLECTION_CHANGED",
+                          "message": "The collection changed since the traversal"}}, 409
     by_email = {}
     for record in universe:
         by_email.setdefault(record["fields"]["Email"], record)
@@ -1046,17 +1059,19 @@ def airtable_upsert(db, body, media, preview):
             if json.loads(prior[0])["fields"] != fields:
                 return {"error": {"type": "CONFLICTING_EFFECT",
                                   "message": "Conflicting effect for this key"}}, 409
-            # An exact replay is a replay only while its occurrence
-            # is still what the destination holds: if a strictly
-            # newer differing occurrence has superseded it since the
-            # caller's traversal, the batch must not be acknowledged
-            # under a receipt whose data is no longer in place.
+            # A replay is acknowledged only while its payload is
+            # exactly what the destination currently holds for the
+            # email: if a differing occurrence — newer OR older —
+            # has replaced it since, the receipt's data is no longer
+            # in place and the batch must not be acknowledged under
+            # it. (Supersession by stamp governs fresh writes, not
+            # the acknowledgment of an old receipt.)
             current = latest.get(fields["Email"])
             if current is not None \
                     and current[2]["fields"]["ErrandEffect"] != marker:
                 held = {k: v for k, v in current[2]["fields"].items() if k != "ErrandEffect"}
                 offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
-                if held != offered and current[0] >= (hubspot_stamp_key(fields["Updated"]) or epoch):
+                if held != offered:
                     return {"error": {"type": "CONFLICTING_EFFECT",
                                       "message": "Superseded effect for this key"}}, 409
             continue
@@ -1071,10 +1086,18 @@ def airtable_upsert(db, body, media, preview):
                 return {"error": {"type": "CONFLICTING_EFFECT",
                                   "message": "Conflicting effect for this key"}}, 409
             current = latest.get(fields["Email"])
+            if record_h is not first_by_email.get(fields["Email"]):
+                # The binding must live on the first record for its
+                # email — the one the vendor's upsert merges into
+                # and the one the caller's identity precondition
+                # verified. A history that migrated to a duplicate
+                # record is not the binding the caller saw.
+                return {"error": {"type": "CONFLICTING_EFFECT",
+                                  "message": "Seeded binding on a duplicate record"}}, 409
             if current is not None and current[2]["fields"]["ErrandEffect"] != marker:
                 held = {k: v for k, v in current[2]["fields"].items() if k != "ErrandEffect"}
                 offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
-                if held != offered and current[0] >= (hubspot_stamp_key(fields["Updated"]) or epoch):
+                if held != offered:
                     return {"error": {"type": "CONFLICTING_EFFECT",
                                       "message": "Superseded effect for this key"}}, 409
             elif current is None:
@@ -1092,6 +1115,22 @@ def airtable_upsert(db, body, media, preview):
                                       "message": "Superseded effect for this key"}}, 409
             continue
         current = by_email.get(fields["Email"])
+        if current is not None and current["fields"].get("ErrandEffect") == marker:
+            # The destination already wears this exact marker as its
+            # current binding, but neither the ledger, a seeded
+            # binding, nor the record's own history attests it: an
+            # unverifiable claim introduced outside any binding this
+            # connector made, not a replay to acknowledge or
+            # overwrite.
+            try:
+                attested_entries = json.loads(current["fields"].get("ErrandEffectHistory") or "[]")
+            except ValueError:
+                attested_entries = []
+            if marker not in seeded_bindings and not any(
+                    isinstance(entry, dict) and entry.get("marker") == marker
+                    for entry in attested_entries):
+                return {"error": {"type": "CONFLICTING_EFFECT",
+                                  "message": "Unverifiable binding for this key"}}, 409
         if current is not None and "ErrandEffect" in current["fields"] \
                 and current["fields"]["ErrandEffect"] != marker:
             held = {k: v for k, v in current["fields"].items()
@@ -1101,8 +1140,17 @@ def airtable_upsert(db, body, media, preview):
                                     <= hubspot_stamp_key(current["fields"]["Updated"])):
                 return {"error": {"type": "CONFLICTING_EFFECT",
                                   "message": "Superseded effect for this email"}}, 409
+    # The id allocator is durable and non-reusing: the next suffix
+    # is the stored counter, itself advanced past every suffix the
+    # universe and the ledger have ever carried, and persisted
+    # before this call returns — a record deleted later can never
+    # have its id handed to a different record.
+    stored_next, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
     suffixes = [int(record["id"][3:]) for record in universe if record["id"][3:].isdecimal()]
-    next_suffix = max(suffixes, default=0)
+    suffixes += [int(json.loads(raw)["id"][3:]) for (raw,) in db.execute(
+        "SELECT payload FROM effects WHERE origin=? AND resource='records'", (AIRTABLE,))
+        if json.loads(raw)["id"][3:].isdecimal()]
+    next_suffix = max([int(stored_next) - 1] + suffixes)
     results = []
     for item in data["records"]:
         fields = item["fields"]
@@ -1155,6 +1203,9 @@ def airtable_upsert(db, body, media, preview):
                        (AIRTABLE, "records", key, json.dumps(record, sort_keys=True)))
         by_email[fields["Email"]] = record
         results.append(record)
+    if not preview:
+        db.execute("UPDATE airtable_meta SET value=? WHERE key='next_suffix'",
+                   (str(next_suffix + 1),))
     return {"records": results}, 200
 
 

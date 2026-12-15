@@ -1415,7 +1415,7 @@ def airtable_traversal(send):
             if offset is None and nxt is None:
                 if hashlib.sha256(json.dumps([], sort_keys=True).encode()).hexdigest() != version:
                     raise ValueError("Airtable collection changed during traversal")
-                return []
+                return [], version
             raise ValueError("Empty Airtable page during traversal")
         if len(records) > PAGE_SIZE or (nxt is not None and len(records) != PAGE_SIZE):
             raise ValueError("Invalid Airtable page size during traversal")
@@ -1439,7 +1439,7 @@ def airtable_traversal(send):
         if nxt is None:
             if hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() != version:
                 raise ValueError("Airtable traversal does not reconcile with the collection version")
-            return rows
+            return rows, version
         if nxt == offset:
             raise ValueError("Invalid Airtable continuation")
         offset = nxt
@@ -1453,7 +1453,8 @@ def airtable_records(send):
     opaque and expire, and a stale offset restarts the traversal from
     the beginning — it never resumes mid-way, so the records returned
     always come from one complete traversal and each appears once.
-    Restarts are bounded; repeated expiry is a refusal."""
+    Restarts are bounded; repeated expiry is a refusal. Returns the
+    records and the traversal's pinned collection version."""
     restarts = 0
     while True:
         try:
@@ -1465,7 +1466,7 @@ def airtable_records(send):
 
 
 def read_airtable(send):
-    records = airtable_records(send)
+    records, _version = airtable_records(send)
     # Dedupe by the declared key field (Email) on read, as with the
     # HubSpot contacts read: the latest Updated wins, ties go to the
     # record served later in the traversal. A record with no email
@@ -1517,7 +1518,7 @@ def write_airtable(rows, send):
         # an oversized batch — fresh, replayed, or mixed — is
         # refused whole before any wire call, traversal included.
         raise ValueError("Airtable batch exceeds the per-request limit")
-    existing = airtable_records(send)
+    existing, version = airtable_records(send)
     by_marker, by_email, by_id, history_owner = {}, {}, {}, {}
     first_by_email, marked_by_email = {}, {}
     for record in existing:
@@ -1622,7 +1623,15 @@ def write_airtable(rows, send):
         # committing fresh rows the adapter would then reject, or
         # acknowledging a binding under a different record than the
         # one the adapter verified.
+        # The PATCH carries the traversal's pinned collection
+        # version as a modeled precondition: the double recomputes
+        # it inside its transaction and refuses the whole call if
+        # the destination changed in any way since the traversal —
+        # a record deleted, replaced, introduced, or rebound — so
+        # no decision the adapter made from its snapshot can be
+        # acted on against a different destination state.
         body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
+                "errand_collection_version": version,
                 "records": [dict({"fields": fields},
                                  **({} if is_plan else {"errand_require_existing": True}),
                                  errand_expected_id=bound["id"] if bound else None,
