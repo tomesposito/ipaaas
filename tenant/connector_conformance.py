@@ -1302,10 +1302,10 @@ def hubspot_connector(e):
                        (HUBSPOT,)) == [(4,)]
     # Supersession: a strictly newer occurrence for the same email
     # updates the contact; replaying the superseded key afterwards is
-    # a conflict, never a silent re-application (the search exposes
-    # only the current marker, so the adapter judges on the data and
-    # its stamp); an identical payload under a new key is already in
-    # place and is acknowledged with no wire upsert.
+    # a conflict, never a silent re-application (the adapter judges
+    # from the binding history's digests and the data in place); an
+    # identical payload under a new key is a new occurrence and is
+    # upserted so its key is durably bound.
     v1 = {"key": "ver-1", "email": "k@example.test", "name": "Member 20", "updated_at": "2026-01-20"}
     v2 = {"key": "ver-2", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
     assert call("dispatch", grants, "warehouse", "POST", [v1])["committed"] == 1
@@ -1570,6 +1570,24 @@ def hubspot_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM source_rows WHERE origin=? AND seq=7", (HUBSPOT,))
 
+    def dropped_history(handler, value, code=200):
+        if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
+                and isinstance(value.get("results"), list) \
+                and any("errand_effect_history" in obj for obj in value["results"]):
+            value = dict(value, results=[{k: v for k, v in obj.items()
+                                          if k != "errand_effect_history"}
+                                         if "errand_effect_history" in obj else obj
+                                         for obj in value["results"]])
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", dropped_history):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Effected HubSpot object without its binding history accepted")
+
     def extra_field(handler, value, code=200):
         if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
                 and isinstance(value.get("results"), list) and value["results"]:
@@ -1765,6 +1783,57 @@ def hubspot_connector(e):
         else:
             raise AssertionError("HubSpot batch acknowledged a superseded occurrence")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now + 2,)]
+    # A historical key resubmitted with the CURRENT contact's
+    # payload is still key reuse: the binding history's digest for
+    # that key names the payload it was actually bound to, and the
+    # offered payload is not it.
+    key_a = {"key": "hist-a", "email": "hist@example.test", "name": "Member 90",
+             "updated_at": "2026-05-01"}
+    key_b = {"key": "hist-b", "email": "hist@example.test", "name": "Member 91",
+             "updated_at": "2026-05-02"}
+    assert call("dispatch", grants, "warehouse", "POST", [key_a])["committed"] == 1
+    assert call("dispatch", grants, "warehouse", "POST", [key_b])["committed"] == 1
+    posts_now = upsert_posts()
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(key_a, name="Member 91",
+                                                            updated_at="2026-05-02")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Historical HubSpot key acknowledged with another binding's payload")
+    assert upsert_posts() == posts_now
+    # The mixed-batch race: an exact replay riding in a batch with a
+    # fresh write is revalidated by the upsert transaction — when a
+    # newer occurrence supersedes it after the search, the batch
+    # refuses whole and the fresh contact does not commit.
+    gate2_marker = hashlib.sha256(b'["hubspot.test","contacts","gate-2"]').hexdigest()
+    injected2 = []
+
+    def racing_upsert2(db, body, media, preview):
+        if not injected2:
+            injected2.append(1)
+            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
+                       (HUBSPOT, "contacts", "marker:" + gate2_marker,
+                        json.dumps({"email": "g@example.test", "id": "960",
+                                    "properties": {"email": "g@example.test", "firstname": "Member",
+                                                   "lastname": "9b",
+                                                   "hs_lastmodifieddate": "2026-01-10",
+                                                   "errand_effect": gate2_marker}}, sort_keys=True)))
+        return real_upsert(db, body, media, preview)
+
+    [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,))
+    with patch.object(recording_doubles, "hubspot_upsert", racing_upsert2):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "gate-1", "email": "g@example.test", "name": "Member 9",
+                   "updated_at": "2026-01-09"},
+                  {"key": "race2-fresh", "email": "race2fresh@example.test", "name": "Member 82",
+                   "updated_at": "2026-04-03"}])
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Mixed HubSpot batch acknowledged a superseded replay")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now + 1,)]
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording

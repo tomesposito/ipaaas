@@ -457,11 +457,17 @@ def hubspot_universe(db, resource):
                                  "AND resource='contacts' ORDER BY rowid", (HUBSPOT,)):
         saved = json.loads(raw)
         # The binding history: every marker ever bound for the email,
-        # in binding order. Modeled aid (HubSpot objects carry no
-        # such field): without it the search could expose only the
-        # current marker, and a historical binding's replay could
-        # never be distinguished from a new occurrence.
-        history.setdefault(saved["email"], []).append(saved["properties"]["errand_effect"])
+        # in binding order, each with the digest of the payload it
+        # was bound to (the properties minus the marker itself).
+        # Modeled aid (HubSpot objects carry no such field): without
+        # it the search could expose only the current marker, and a
+        # historical binding's replay could never be distinguished
+        # from a new occurrence — or from the same key carrying a
+        # different payload than the one it was bound to.
+        bound = {k: v for k, v in saved["properties"].items() if k != "errand_effect"}
+        history.setdefault(saved["email"], []).append(
+            {"marker": saved["properties"]["errand_effect"],
+             "payload": hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()})
         # Several effects can share an email (one per business key);
         # the merged universe exposes the latest occurrence, chosen
         # deterministically by parsed instant, then by ledger

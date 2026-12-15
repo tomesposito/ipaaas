@@ -737,17 +737,28 @@ def valid_hubspot_object(resource, obj):
         return False
     if "errand_effect_history" in obj:
         # Modeled aid (the double's modeling, like its list
-        # collection_version): every marker ever bound for this
-        # contact's email, in binding order. It must be a list of
-        # distinct markers, and a contact carrying it must be an
+        # collection_version): every binding ever made for this
+        # contact's email, in binding order — the marker and the
+        # digest of the payload it was bound to. Markers must be
+        # distinct, and a contact carrying history must be an
         # effected contact whose current marker it contains.
         history = obj["errand_effect_history"]
         if resource != "contacts" or not isinstance(history, list) or not history \
-                or len(set(history)) != len(history) \
-                or not all(isinstance(m, str) and HUBSPOT_MARKER.fullmatch(m) for m in history) \
+                or not all(isinstance(entry, dict) and set(entry) == {"marker", "payload"}
+                           and isinstance(entry["marker"], str)
+                           and HUBSPOT_MARKER.fullmatch(entry["marker"])
+                           and isinstance(entry["payload"], str)
+                           and HUBSPOT_MARKER.fullmatch(entry["payload"]) for entry in history) \
+                or len({entry["marker"] for entry in history}) != len(history) \
                 or not isinstance(obj.get("properties"), dict) \
-                or obj["properties"].get("errand_effect") not in history:
+                or obj["properties"].get("errand_effect") not in \
+                {entry["marker"] for entry in history}:
             return False
+    elif isinstance(obj.get("properties"), dict) and "errand_effect" in obj["properties"]:
+        # An effected contact without its binding history is
+        # incomplete evidence: its current marker alone cannot prove
+        # what any key was bound to.
+        return False
     if not (isinstance(obj["id"], str) and obj["id"].isascii() and obj["id"].isdecimal()
             and int(obj["id"]) > 0):
         return False
@@ -765,6 +776,25 @@ def valid_hubspot_object(resource, obj):
         keys.add("errand_effect")
     return (set(props) == keys and all(isinstance(props[k], str) for k in keys)
             and props["hs_lastmodifieddate"] == obj["updatedAt"])
+
+
+def check_marker_ownership(owners, obj):
+    """Across one traversal, a business marker — current or
+    historical — belongs to exactly one email. A response that
+    claims the same marker under two emails is contradictory
+    evidence and refuses the traversal."""
+    email = obj["properties"]["email"]
+    markers = [entry["marker"] for entry in obj.get("errand_effect_history", [])]
+    if "errand_effect" in obj["properties"]:
+        markers.append(obj["properties"]["errand_effect"])
+    for marker in markers:
+        if owners.setdefault(marker, email) != email:
+            raise ValueError("HubSpot marker claimed under two emails")
+
+
+def hubspot_payload_digest(props):
+    bound = {k: v for k, v in props.items() if k != "errand_effect"}
+    return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
 
 
 def hubspot_row(resource, obj):
@@ -787,6 +817,7 @@ def hubspot_objects(send, resource):
     mid-traversal drift, an identical repeat means the cursor looped."""
     properties = HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES
     objects, seen, after, version = [], {}, None, None
+    marker_owners = {}
     while True:
         query = {"limit": PAGE_SIZE, "properties": ",".join(properties)}
         if after is not None:
@@ -821,6 +852,8 @@ def hubspot_objects(send, resource):
         for obj in results:
             if not valid_hubspot_object(resource, obj):
                 raise ValueError("Invalid HubSpot object")
+            if resource == "contacts":
+                check_marker_ownership(marker_owners, obj)
             prior = seen.get(obj["id"])
             if prior is not None:
                 if prior != obj:
@@ -882,6 +915,7 @@ def hubspot_search(send, email=None):
     filter_groups = [] if email is None else [
         {"filters": [{"propertyName": "email", "operator": "EQ", "value": email}]}]
     objects, seen, after, total = [], {}, None, None
+    marker_owners = {}
     while True:
         body = {"filterGroups": filter_groups, "properties": list(HUBSPOT_CONTACT_PROPERTIES),
                 "limit": PAGE_SIZE}
@@ -924,6 +958,7 @@ def hubspot_search(send, email=None):
                 # its filter: a result outside the filter means the
                 # declared total described a different set.
                 raise ValueError("HubSpot filtered search returned a foreign object")
+            check_marker_ownership(marker_owners, obj)
             prior = seen.get(obj["id"])
             if prior is not None:
                 if prior != obj:
@@ -997,7 +1032,7 @@ def write_hubspot(rows, send):
             by_marker[marker] = obj
         by_email.setdefault(obj["properties"]["email"], obj)
         by_id[obj["id"]] = obj
-    receipts, plan = [], []
+    receipts, plan, acked = [], [], []
     for row in rows:
         receipt = json.dumps([HUBSPOT, "contacts", row["key"]], separators=(",", ":"))
         marker = wire_key(receipt)
@@ -1007,21 +1042,27 @@ def write_hubspot(rows, send):
             if found["properties"] != props:
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
+            acked.append((row, props, receipt))
             continue
         current = by_email.get(row["email"])
-        if current is not None and marker in current.get("errand_effect_history", []):
+        history = {entry["marker"]: entry["payload"]
+                   for entry in current.get("errand_effect_history", [])} if current else {}
+        if marker in history:
             # This key was bound for this email before and is no
-            # longer the visible marker. Its data is either exactly
-            # what the contact still holds — acknowledged from the
-            # binding history, no wire upsert — or it is not, in
-            # which case the occurrence was superseded or the key is
-            # being reused with a different payload: a conflict,
-            # never a silent re-application or a fresh binding.
+            # longer the visible marker. Acknowledgment from history
+            # needs both proofs: the offered payload is the one this
+            # key was bound to (its digest in the binding history —
+            # anything else is the key reused with a different
+            # payload), and that payload is still exactly what the
+            # contact holds (anything else means the occurrence was
+            # superseded). Either failure is a conflict, never a
+            # silent re-application or a fresh binding.
             held = {k: v for k, v in current["properties"].items() if k != "errand_effect"}
             offered = {k: v for k, v in props.items() if k != "errand_effect"}
-            if held != offered:
+            if history[marker] != hubspot_payload_digest(props) or held != offered:
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
+            acked.append((row, props, receipt))
             continue
         if current is not None and "errand_effect" in current["properties"]:
             # The email already holds a contact this connector wrote
@@ -1046,17 +1087,25 @@ def write_hubspot(rows, send):
         plan.append((row, props, receipt))
         receipts.append(receipt)
     if plan:
+        # Already-bound rows ride along as inputs whenever the batch
+        # also writes: on their own they need no wire call, but in a
+        # mixed batch the upsert transaction is the only place their
+        # continued currency can be revalidated — an occurrence
+        # superseded after the search must refuse the whole batch,
+        # not be acknowledged from stale search results while the
+        # fresh rows commit around it.
+        combined = plan + acked
         inputs = [{"idProperty": "email", "id": row["email"], "properties": props}
-                  for row, props, _ in plan]
+                  for row, props, _ in combined]
         reply = hubspot_send(send, "POST", "/crm/v3/objects/contacts/batch/upsert",
                              json.dumps({"inputs": inputs}), "application/json",
-                             wire_key(json.dumps([r for _, _, r in plan], separators=(",", ":"))))
+                             wire_key(json.dumps([r for _, _, r in combined], separators=(",", ":"))))
         results = reply.get("results")
         if reply.get("status") != "COMPLETE" or not isinstance(results, list) \
-                or len(results) != len(plan) or not set(reply) <= {"status", "results"}:
+                or len(results) != len(combined) or not set(reply) <= {"status", "results"}:
             raise ValueError("Unverified HubSpot upsert")
         assigned = {}
-        for (row, props, _), result in zip(plan, results):
+        for (row, props, _), result in zip(combined, results):
             if not isinstance(result, dict) or set(result) != {"id", "properties", "updatedAt"} \
                     or result["properties"] != props or result["updatedAt"] != row["updated_at"] \
                     or not (isinstance(result["id"], str) and result["id"].isascii()
