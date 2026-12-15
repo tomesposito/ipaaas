@@ -833,11 +833,19 @@ def airtable_observe_ids(db, records):
     call can refuse it — so an id that has ever been visible can
     never be reassigned, even if its record is deleted before the
     next write."""
+    # Reservation is per record and defensive: a malformed sibling
+    # (a record with no usable id at all) must not stop the valid
+    # records' ids from being reserved — the malformed record is
+    # rejected by validation elsewhere, but the ids that ARE
+    # recoverable are reserved first.
+    ids = [record["id"] for record in records
+           if isinstance(record, dict) and isinstance(record.get("id"), str) and record["id"]]
     db.executemany("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)",
-                   [(record["id"],) for record in records])
+                   [(record_id,) for record_id in ids])
     stored, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
-    suffixes = [int(record["id"][3:]) for record in records
-                if record["id"][3:].isdecimal() and len(record["id"][3:]) <= 18]
+    suffixes = [int(record_id[3:]) for record_id in ids
+                if record_id.startswith("rec") and record_id[3:].isdecimal()
+                and len(record_id[3:]) <= 18]
     high = max([int(stored) - 1] + suffixes)
     if high + 1 != int(stored):
         db.execute("UPDATE airtable_meta SET value=? WHERE key='next_suffix'", (str(high + 1),))
