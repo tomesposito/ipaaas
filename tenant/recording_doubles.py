@@ -8,7 +8,7 @@ from database import connection
 import reference_connectors as reference
 from sandbox_connectors import (GITHUB, GITHUB_REPO, REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
-                                SLACK, STRIPE, SLACK_CHANNELS,
+                                SLACK, STRIPE, STRIPE_READ_RESOURCES, SLACK_CHANNELS,
                                 SLACK_DIRECTORY_SCOPES, SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS,
                                 SLACK_POST_SCOPES, valid_contact, wire_key)
 
@@ -23,6 +23,8 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS slack_rate(channel PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS sheets_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
         db.execute("CREATE TABLE IF NOT EXISTS sheets_rate(sheet PRIMARY KEY, attempts INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS stripe_access(origin PRIMARY KEY, scopes)")
+        db.execute("CREATE TABLE IF NOT EXISTS stripe_throttle(resource PRIMARY KEY, remaining INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS wire_headers(request_id INTEGER PRIMARY KEY, content_type, replay_key)")
 
 
@@ -365,6 +367,41 @@ def sheets_append(db, url, sheet, body, media, preview):
                         "updatedColumns": 5, "updatedCells": 5}}, 200
 
 
+def stripe_list(db, url, resource):
+    """One Stripe list page against the double: list-object shape,
+    starting_after cursor over the seeded test-mode objects, and the
+    restricted key's per-resource read scope enforced before any object
+    is served. Rate limiting is modeled only when a test arms it in
+    stripe_throttle: that many attempts on the resource answer 429
+    rate_limit_error with Retry-After, then the resource serves."""
+    query = parse_qs(url.query, keep_blank_values=True)
+    if set(query) - {"limit", "starting_after"} or any(len(v) != 1 for v in query.values()) \
+            or query.get("limit") != [str(reference.PAGE_SIZE)]:
+        return {}, 400
+    row = db.execute("SELECT scopes FROM stripe_access WHERE origin=?", (STRIPE,)).fetchone()
+    if row is None or f"{resource}:read" not in row[0].split():
+        return {"error": {"type": "invalid_request_error", "code": "resource_read_scope_missing",
+                          "message": f"The restricted key lacks read permission for {resource}"}}, 403
+    throttle = db.execute("SELECT remaining FROM stripe_throttle WHERE resource=?", (resource,)).fetchone()
+    if throttle and throttle[0] > 0:
+        db.execute("UPDATE stripe_throttle SET remaining=? WHERE resource=?", (throttle[0] - 1, resource))
+        return {"error": {"type": "rate_limit_error", "code": "rate_limit",
+                          "message": "Too many requests"}, "retry_after": 1}, 429
+    objects = [json.loads(raw) for (raw,) in db.execute(
+        "SELECT payload FROM source_rows WHERE origin=? AND resource=? ORDER BY seq", (STRIPE, resource))]
+    start = 0
+    if "starting_after" in query:
+        cursor = query["starting_after"][0]
+        ids = [obj["id"] for obj in objects]
+        if cursor not in ids:
+            return {"error": {"type": "invalid_request_error", "code": "resource_missing",
+                              "message": f"No such object for starting_after: {cursor}"}}, 400
+        start = ids.index(cursor) + 1
+    visible = objects[start:start + reference.PAGE_SIZE]
+    return {"object": "list", "data": visible, "has_more": start + len(visible) < len(objects),
+            "url": f"/v1/{resource}"}, 200
+
+
 def serve(handler, path, host):
     url = urlsplit(handler.path)
     method = handler.command
@@ -394,6 +431,9 @@ def serve(handler, path, host):
                 result, status = slack_history(db, url)
             elif host == SLACK and method == "POST" and url.path == "/api/chat.postMessage":
                 result, status = slack_post(db, body, media, preview)
+            elif host == STRIPE and method == "GET" and url.path[4:] in STRIPE_READ_RESOURCES \
+                    and url.path.startswith("/v1/"):
+                result, status = stripe_list(db, url, url.path[4:])
             elif host == SHEETS and method == "GET" and sheets_get_match:
                 result, status = sheets_get(db, url, sheets_get_match.group(1))
             elif host == SHEETS and method == "POST" and sheets_append_match:

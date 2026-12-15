@@ -145,6 +145,17 @@ class Broker:
             db.execute("DELETE FROM fixture.sheets_access WHERE origin=?", (sandbox.SHEETS,))
             db.execute("DELETE FROM refresh_tokens WHERE name=?", (sandbox.SHEETS,))
 
+    def rotate_stripe(self):
+        self._enroll(sandbox.STRIPE, rotate=True)
+
+    def revoke_stripe(self):
+        with connection(self.vault) as db:
+            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.STRIPE,)).rowcount:
+                return
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.STRIPE,))
+            db.execute("DELETE FROM fixture.stripe_access WHERE origin=?", (sandbox.STRIPE,))
+
     def rotate_slack(self):
         self._enroll(sandbox.SLACK, rotate=True)
 
@@ -195,6 +206,9 @@ class Broker:
             if name == sandbox.SLACK:
                 db.execute("INSERT OR REPLACE INTO fixture.slack_access VALUES (?,?,?)",
                            (name, " ".join(sorted(sandbox.SLACK_SCOPES)), time.time() + 3600))
+            if name == sandbox.STRIPE:
+                db.execute("INSERT OR REPLACE INTO fixture.stripe_access VALUES (?,?)",
+                           (name, " ".join(sorted(sandbox.STRIPE_SCOPES))))
             if name == sandbox.SHEETS:
                 db.execute("INSERT OR REPLACE INTO fixture.sheets_access VALUES (?,?,?,?)",
                            (name, " ".join(sorted(sandbox.SHEETS_SCOPES)), time.time() + 3600,
@@ -302,7 +316,7 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and host in {sandbox.SLACK, sandbox.SHEETS} and response.status == 429:
+                if adapter and host in {sandbox.SLACK, sandbox.SHEETS, sandbox.STRIPE} and response.status == 429:
                     retry_after = response.getheader("Retry-After")
                     response.read()
                     raise sandbox.Throttled(int(retry_after) if retry_after and retry_after.isdecimal() else 1)

@@ -21,6 +21,7 @@ PAIRS = (
     {"crm": REST, "warehouse": SLACK},
     {"crm": SLACK, "warehouse": SLACK},
     {"crm": SHEETS, "warehouse": SHEETS},
+    {"crm": STRIPE, "warehouse": STRIPE},
 )
 OPERATIONS = {
     ("crm", REST, "GET", "contacts"): "read",
@@ -35,7 +36,17 @@ OPERATIONS = {
     ("warehouse", GITHUB, "POST", "comments"): "comment",
     ("crm", SHEETS, "GET", "values"): "read",
     ("warehouse", SHEETS, "POST", "values"): "append",
+    ("crm", STRIPE, "GET", "charges"): "read",
+    ("crm", STRIPE, "GET", "subscriptions"): "read",
+    ("crm", STRIPE, "GET", "invoices"): "read",
 }
+STRIPE_READ_RESOURCES = {"charges", "subscriptions", "invoices"}
+STRIPE_READ_SCOPES = {"charges:read", "subscriptions:read", "invoices:read"}
+STRIPE_SCOPES = STRIPE_READ_SCOPES | {"invoice_items:write"}
+STRIPE_MAX_ATTEMPTS = 3
+STRIPE_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
+STRIPE_SUBSCRIPTION_STATUSES = {"active", "past_due", "canceled", "trialing", "incomplete"}
+STRIPE_INVOICE_STATUSES = {"draft", "open", "paid", "void", "uncollectible"}
 SHEETS_SPREADSHEET = "errand-fixture-sheet"
 SHEETS_READ_SHEET = "Contacts"
 SHEETS_TARGETS = {"Appends", "Quota", "Flood"}
@@ -513,12 +524,111 @@ def write_sheets(row, send):
     return receipt
 
 
+def stripe_send(send, method, path, *args):
+    """One Stripe wire call with the rate-limit discipline: HTTP 429
+    (rate_limit_error) is classified as throttling, retried after the
+    vendor's Retry-After (capped for the local double) up to
+    STRIPE_MAX_ATTEMPTS total tries, then surfaced as Throttled."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return send(method, path, *args)
+        except Throttled as err:
+            if attempt >= STRIPE_MAX_ATTEMPTS:
+                raise
+            time.sleep(min(err.retry_after, 2))
+
+
+def valid_stripe_object(resource, obj):
+    """One test-mode object from a Stripe list. The shape is exact: any
+    extra or missing field, a live-mode object, or a mistyped amount is
+    drift and refuses the whole traversal."""
+    if not isinstance(obj, dict) or obj.get("livemode") is not False \
+            or type(obj.get("created")) is not int:
+        return False
+    if resource == "charges":
+        return (set(obj) == {"id", "object", "amount", "currency", "customer", "livemode", "paid", "created"}
+                and isinstance(obj["id"], str) and obj["id"].startswith("ch_")
+                and obj["object"] == "charge" and type(obj["amount"]) is int and obj["amount"] >= 0
+                and isinstance(obj["currency"], str) and len(obj["currency"]) == 3
+                and isinstance(obj["customer"], str) and bool(obj["customer"])
+                and type(obj["paid"]) is bool)
+    if resource == "subscriptions":
+        return (set(obj) == {"id", "object", "customer", "status", "livemode", "created", "current_period_end"}
+                and isinstance(obj["id"], str) and obj["id"].startswith("sub_")
+                and obj["object"] == "subscription"
+                and isinstance(obj["customer"], str) and bool(obj["customer"])
+                and obj["status"] in STRIPE_SUBSCRIPTION_STATUSES
+                and type(obj["current_period_end"]) is int)
+    return (set(obj) == {"id", "object", "customer", "amount_due", "total", "currency", "status",
+                         "livemode", "created"}
+            and isinstance(obj["id"], str) and obj["id"].startswith("in_")
+            and obj["object"] == "invoice"
+            and isinstance(obj["customer"], str) and bool(obj["customer"])
+            and type(obj["amount_due"]) is int and obj["amount_due"] >= 0
+            and type(obj["total"]) is int and obj["total"] >= 0
+            and isinstance(obj["currency"], str) and len(obj["currency"]) == 3
+            and obj["status"] in STRIPE_INVOICE_STATUSES)
+
+
+def read_stripe(resource, send):
+    """Traverse one Stripe list with starting_after cursor pagination.
+    Stripe lists carry no declared total, so completeness is proven by
+    the traversal itself: every page must be a well-formed list object
+    for this resource, a non-final page must be full, the cursor must
+    advance to the last object's id, and no object id may repeat — a
+    repeat with different fields is mid-traversal drift, an identical
+    repeat means the cursor looped. Anything else refuses the read
+    before any row commits."""
+    if resource not in STRIPE_READ_RESOURCES:
+        raise ValueError("Unknown Stripe read resource")
+    rows, seen, starting_after, pages = [], {}, None, 0
+    while True:
+        query = {"limit": PAGE_SIZE}
+        if starting_after is not None:
+            query["starting_after"] = starting_after
+        page = stripe_send(send, "GET", f"/v1/{resource}?" + urlencode(query))
+        data = page.get("data")
+        if page.get("object") != "list" or page.get("url") != f"/v1/{resource}" \
+                or not isinstance(data, list) or type(page.get("has_more")) is not bool:
+            raise ValueError("Invalid Stripe list page")
+        if page["has_more"] and len(data) < PAGE_SIZE:
+            # A non-final page is full by construction of the cursor: a
+            # short or empty one means objects were skipped or the
+            # collection moved mid-traversal.
+            raise ValueError("Short Stripe page during traversal")
+        for obj in data:
+            if not valid_stripe_object(resource, obj):
+                raise ValueError("Invalid Stripe object")
+            prior = seen.get(obj["id"])
+            if prior is not None:
+                if prior != obj:
+                    raise ValueError("Stripe object changed during traversal")
+                raise ValueError("Duplicate Stripe object")
+            seen[obj["id"]] = obj
+            rows.append(obj)
+            if len(rows) > STRIPE_TRAVERSAL_LIMIT:
+                raise ValueError("Stripe traversal exceeds limit")
+        if not page["has_more"]:
+            return dict(rows=rows, expected=len(rows))
+        cursor = data[-1]["id"]
+        if cursor == starting_after:
+            raise ValueError("Invalid Stripe continuation")
+        starting_after = cursor
+        pages += 1
+        if pages > 1024:
+            raise ValueError("Invalid Stripe continuation")
+
+
 def request(host, method, resource, rows, after, send):
     if method == "GET":
         if host == GITHUB:
             return read_github(send)
         if host == SHEETS:
             return read_sheets(send)
+        if host == STRIPE:
+            return read_stripe(resource, send)
         return read_slack(send) if host == SLACK else read_rest(resource, after or 0, send)
     if host == SHEETS:
         # Validate the whole batch before any wire call, as with Slack:
