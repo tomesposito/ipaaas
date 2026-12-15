@@ -41,6 +41,7 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS airtable_access(origin PRIMARY KEY, scopes)")
         db.execute("CREATE TABLE IF NOT EXISTS airtable_rate(resource PRIMARY KEY, remaining INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS airtable_meta(key PRIMARY KEY, value)")
+        db.execute("CREATE TABLE IF NOT EXISTS airtable_seen_ids(id PRIMARY KEY)")
         # Offsets carry the epoch they were issued under; bumping the
         # epoch expires every outstanding offset. expire_next arms the
         # expiry of that many freshly issued offsets (a test uses it
@@ -824,11 +825,16 @@ def airtable_universe(db):
 
 
 def airtable_observe_ids(db, records):
-    """Persist the id allocator's high-water mark past every suffix
-    in the given records. Called whenever the double serves or
-    judges a collection, so an id that has ever been visible can
-    never be reassigned — even if its record is deleted before the
-    next write (the counter is not only advanced by writes)."""
+    """Reserve every id in the given records, durably: each is
+    written to airtable_seen_ids (string comparison only, so ids of
+    any length are reserved exactly), and the numeric high-water
+    mark advances past every bounded suffix. Called whenever the
+    double serves or judges a collection — before any check in the
+    call can refuse it — so an id that has ever been visible can
+    never be reassigned, even if its record is deleted before the
+    next write."""
+    db.executemany("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)",
+                   [(record["id"],) for record in records])
     stored, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
     suffixes = [int(record["id"][3:]) for record in records
                 if record["id"][3:].isdecimal() and len(record["id"][3:]) <= 18]
@@ -924,19 +930,19 @@ def airtable_upsert(db, body, media, preview):
                 or "@" not in fields["Email"] or hubspot_stamp_key(fields["Updated"]) is None \
                 or not re.fullmatch(r"[0-9a-f]{64}", fields["ErrandEffect"]):
             return {}, 400
+    # Reserve the collection's ids before anything else in this
+    # call can refuse it — access, throttling, or any validation:
+    # the allocator must record every id that has ever entered the
+    # destination, even on a refused call, so a since-deleted
+    # record's id is never available for reassignment on a retry.
+    universe = airtable_universe(db)
+    airtable_observe_ids(db, universe)
     error = airtable_access_error(db, "data.records:write")
     if error:
         return error
     if airtable_throttled(db, "upsert"):
         return {"error": {"type": "RATE_LIMIT_REACHED", "message": "Rate limit reached"},
                 "retry_after": 1}, 429
-    universe = airtable_universe(db)
-    # Observe the collection's ids before anything can refuse this
-    # call: the allocator's high-water mark must record every id
-    # that has ever entered the destination, even on a call that is
-    # about to be refused — a rejected PATCH must not leave a
-    # since-deleted record's id available for reassignment.
-    airtable_observe_ids(db, universe)
     # The collection-version precondition: the caller's traversal
     # pinned the fingerprint of the collection it judged from; any
     # change since — a record deleted, replaced, introduced, or
@@ -1233,7 +1239,8 @@ def airtable_upsert(db, body, media, preview):
             record = {"id": would_be,
                       "createdTime": airtable_created(fields["Updated"]), "fields": fields}
         else:
-            taken = {r["id"] for r in universe} | {r["id"] for r in results}
+            taken = {r["id"] for r in universe} | {r["id"] for r in results} \
+                | {row[0] for row in db.execute("SELECT id FROM airtable_seen_ids")}
             next_suffix += 1
             while f"rec{next_suffix}" in taken:
                 next_suffix += 1
