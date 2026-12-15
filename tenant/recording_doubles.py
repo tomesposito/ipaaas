@@ -859,7 +859,7 @@ def airtable_universe(db):
             history.setdefault(fields["Email"], []).extend(seeded)
             continue
         for entry in seeded:
-            if airtable_usable_id(entry["marker"]) and airtable_usable_id(entry["payload"]):
+            if airtable_binding_syntax(entry["marker"]) and airtable_binding_syntax(entry["payload"]):
                 try:
                     db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
                                (entry["marker"], fields["Email"], entry["payload"]))
@@ -887,6 +887,41 @@ def airtable_universe(db):
                 break
         else:
             records.append(merged)
+    # The durable bindings table is authoritative for the bindings
+    # it holds: a seeded claim that disagrees with it — a marker it
+    # binds to another email, or to this email with a different
+    # payload digest — is a contradiction in the destination's
+    # evidence. The claiming record must serve that contradiction,
+    # not a sanitized history: the durable entry joins the history
+    # the record serves (below), so validation refuses the
+    # collection rather than acknowledging a replay from the claim.
+    # Without this, replacing a bound record with one that re-claims
+    # its marker under another email (or another payload) would let
+    # the traversal acknowledge the key for the new claim while the
+    # durable binding still names the old one.
+    durable = {marker: (email, digest) for marker, email, digest in db.execute(
+        "SELECT marker, email, digest FROM airtable_bindings")}
+    contradicted = {}
+    for record in records:
+        fields = record.get("fields") if isinstance(record, dict) else None
+        if not isinstance(fields, dict) or not isinstance(fields.get("Email"), str):
+            continue
+        claims = []
+        raw_history = fields.get("ErrandEffectHistory")
+        if isinstance(raw_history, str):
+            try:
+                seeded = json.loads(raw_history)
+            except ValueError:
+                seeded = None
+            if isinstance(seeded, list):
+                claims += [(entry.get("marker"), entry.get("payload")) for entry in seeded
+                           if isinstance(entry, dict)]
+        if isinstance(fields.get("ErrandEffect"), str):
+            claims.append((fields["ErrandEffect"], airtable_payload_digest(fields)))
+        bad = {marker for marker, digest in claims if isinstance(marker, str)
+               and marker in durable and durable[marker] != (fields["Email"], digest)}
+        if bad:
+            contradicted[id(record)] = bad
     # The reconstructed history is attached only to the record that
     # currently HOLDS the binding — the one whose own marker is the
     # history's terminal entry. An unmarked record, or a duplicate
@@ -894,17 +929,40 @@ def airtable_universe(db):
     # fields it was seeded with: a history naming another marker as
     # current would contradict the record carrying it. (A binding
     # whose record is gone entirely stays enforced by the durable
-    # table at write time; see airtable_upsert.)
+    # table at write time; see airtable_upsert.) A record whose own
+    # claims contradict the durable table is the exception: it
+    # serves the reconstructed history with the durable entries for
+    # its contradicted markers joined in, so the contradiction is
+    # what validation sees.
     for record in records:
         fields = record.get("fields") if isinstance(record, dict) else None
         if not isinstance(fields, dict) or not isinstance(fields.get("Email"), str):
             continue
         entries = history.get(fields["Email"])
         marker = fields.get("ErrandEffect")
+        if id(record) in contradicted:
+            served = list(entries or [])
+            for contradicted_marker in contradicted[id(record)]:
+                bound_email, bound_digest = durable[contradicted_marker]
+                if all(not (isinstance(entry, dict) and entry.get("marker") == contradicted_marker
+                            and entry.get("payload") == bound_digest) for entry in served):
+                    served.append({"marker": contradicted_marker, "payload": bound_digest})
+            fields["ErrandEffectHistory"] = json.dumps(served)
+            continue
         if entries and marker is not None and isinstance(entries[-1], dict) \
                 and entries[-1].get("marker") == marker:
             fields["ErrandEffectHistory"] = json.dumps(entries)
     return records
+
+
+def airtable_binding_syntax(value):
+    """A binding's marker or payload digest in the form this
+    connector's bindings actually take: a 64-digit lowercase hex
+    SHA-256. A seeded history entry naming anything else is not a
+    binding worth persisting — persisting it would make the bogus
+    claim durable, so it would keep poisoning the destination even
+    after the seeded record itself was corrected."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def airtable_usable_id(value):
@@ -979,12 +1037,17 @@ def airtable_reserve_raw(db):
                 and isinstance(entry.get("payload"), str) for entry in seeded) \
                 and len({entry["marker"] for entry in seeded}) == len(seeded):
             for entry in seeded:
-                # A binding that cannot be stored (a marker or
-                # digest carrying unpaired surrogates) is skipped,
-                # never raised: this pass runs before the dispatch
+                # A binding that is not in binding syntax (a marker
+                # or digest that is not a SHA-256 hex, or one that
+                # cannot be stored, e.g. carrying unpaired
+                # surrogates) is skipped, never raised and never
+                # persisted: this pass runs before the dispatch
                 # savepoint, and an escaping error would roll back
-                # the id reservations made above with it.
-                if airtable_usable_id(entry["marker"]) and airtable_usable_id(entry["payload"]):
+                # the id reservations made above with it — and a
+                # persisted bogus binding would poison the
+                # destination even after the seeded record itself
+                # was corrected.
+                if airtable_binding_syntax(entry["marker"]) and airtable_binding_syntax(entry["payload"]):
                     try:
                         db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
                                    (entry["marker"], fields["Email"], entry["payload"]))
