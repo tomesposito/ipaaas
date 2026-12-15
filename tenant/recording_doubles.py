@@ -796,22 +796,35 @@ def airtable_universe(db):
     list could expose only the current marker)."""
     records = [json.loads(raw) for (raw,) in db.execute(
         "SELECT payload FROM source_rows WHERE origin=? AND resource='records' ORDER BY seq", (AIRTABLE,))]
-    # Binding history starts from the DURABLE bindings table —
-    # seeded bindings persisted independently of the mutable source
-    # rows (see airtable_reserve_raw) — then the seeded rows' own
-    # modeled histories (also persisted on sight), then the
-    # ledger's entries, deduplicated by marker at every step: a
-    # binding, once acknowledged, can never be erased by replacing
-    # or re-seeding the record that carried it.
+    # Binding history is built in two segments. The SEEDED segment
+    # holds bindings that predate this fixture — the durable
+    # bindings table (seeded bindings persisted independently of
+    # the mutable source rows; see airtable_reserve_raw), then the
+    # seeded rows' own modeled histories, also persisted on sight.
+    # The LEDGER segment follows, in ledger order, and governs any
+    # marker the connector itself wrote: seeded entries naming a
+    # (marker, digest) pair the ledger holds are dropped from the
+    # seeded segment, so a re-seeded history can never reorder or
+    # override the connector's own binding order. A seeded pair
+    # that CONTRADICTS the ledger (same marker, different digest)
+    # is not a ledger pair, so it stays in the seeded segment and
+    # both entries remain visible — validation refuses the
+    # collection rather than letting a changed payload pass as a
+    # replay.
+    ledger_pairs, ledger_pair_set = {}, set()
+    for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
+                             "ORDER BY rowid", (AIRTABLE,)):
+        saved = json.loads(raw)
+        pair = (saved["fields"]["Email"], saved["fields"]["ErrandEffect"],
+                airtable_payload_digest(saved["fields"]))
+        if pair not in ledger_pair_set:
+            ledger_pair_set.add(pair)
+            ledger_pairs.setdefault(pair[0], []).append(pair)
     history = {}
 
-    def bind(email, marker, digest):
-        # Deduplicated only on an exact (marker, digest) pair: the
-        # same marker bound with two different digests is a
-        # contradiction between sources (a re-seeded history against
-        # the connector's own ledger), and both entries stay visible
-        # so validation refuses the collection — never a silent
-        # precedence that lets a changed payload pass as a replay.
+    def bind_seeded(email, marker, digest):
+        if (email, marker, digest) in ledger_pair_set:
+            return
         entries = history.setdefault(email, [])
         if all(not (isinstance(entry, dict) and entry.get("marker") == marker
                     and entry.get("payload") == digest) for entry in entries):
@@ -819,34 +832,50 @@ def airtable_universe(db):
 
     for marker, email, digest in db.execute(
             "SELECT marker, email, digest FROM airtable_bindings ORDER BY rowid"):
-        bind(email, marker, digest)
+        bind_seeded(email, marker, digest)
     for record in records:
         fields = record.get("fields") if isinstance(record, dict) else None
         if not isinstance(fields, dict) or not isinstance(fields.get("Email"), str):
             continue
         raw_history = fields.get("ErrandEffectHistory")
-        if raw_history:
-            try:
-                seeded = json.loads(raw_history)
-            except ValueError:
-                seeded = []
-            if isinstance(seeded, list):
-                for entry in seeded:
-                    if isinstance(entry, dict) and isinstance(entry.get("marker"), str) \
-                            and isinstance(entry.get("payload"), str):
-                        if airtable_usable_id(entry["marker"]) and airtable_usable_id(entry["payload"]):
-                            try:
-                                db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
-                                           (entry["marker"], fields["Email"], entry["payload"]))
-                            except (UnicodeEncodeError, sqlite3.Error):
-                                pass
-                        bind(fields["Email"], entry["marker"], entry["payload"])
+        if not raw_history:
+            continue
+        try:
+            seeded = json.loads(raw_history)
+        except ValueError:
+            continue  # the record keeps its raw field; validation refuses it
+        if not isinstance(seeded, list):
+            continue
+        well_formed = all(isinstance(entry, dict)
+                          and isinstance(entry.get("marker"), str)
+                          and isinstance(entry.get("payload"), str) for entry in seeded) \
+            and len({entry["marker"] for entry in seeded}) == len(seeded)
+        if not well_formed:
+            # A malformed or self-repeating seeded history is drift
+            # evidence, not a binding source: nothing is persisted
+            # or bound from it, and its entries surface verbatim in
+            # the reconstructed history so validation refuses the
+            # collection instead of acknowledging a sanitized copy.
+            history.setdefault(fields["Email"], []).extend(seeded)
+            continue
+        for entry in seeded:
+            if airtable_usable_id(entry["marker"]) and airtable_usable_id(entry["payload"]):
+                try:
+                    db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
+                               (entry["marker"], fields["Email"], entry["payload"]))
+                except (UnicodeEncodeError, sqlite3.Error):
+                    pass
+            bind_seeded(fields["Email"], entry["marker"], entry["payload"])
+    for email, pairs in ledger_pairs.items():
+        entries = history.setdefault(email, [])
+        for _, marker, digest in pairs:
+            if all(not (isinstance(entry, dict) and entry.get("marker") == marker
+                        and entry.get("payload") == digest) for entry in entries):
+                entries.append({"marker": marker, "payload": digest})
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                              "ORDER BY rowid", (AIRTABLE,)):
         saved = json.loads(raw)
         email = saved["fields"]["Email"]
-        bind(email, saved["fields"]["ErrandEffect"],
-             airtable_payload_digest(saved["fields"]))
         merged = {"id": saved["id"], "createdTime": saved["createdTime"],
                   "fields": dict(saved["fields"], ErrandEffectHistory=json.dumps(history[email]))}
         for index, record in enumerate(records):
@@ -858,16 +887,23 @@ def airtable_universe(db):
                 break
         else:
             records.append(merged)
-    # Bindings reach EVERY record carrying the email, not only the
-    # ones the ledger merge touched: a seeded record with no ledger
-    # effect still shows its email's full history — the durable
-    # bindings included — so an acknowledged marker stays visibly
-    # claimed even after the record is replaced by an unmarked one.
+    # The reconstructed history is attached only to the record that
+    # currently HOLDS the binding — the one whose own marker is the
+    # history's terminal entry. An unmarked record, or a duplicate
+    # whose marker an earlier binding superseded, keeps exactly the
+    # fields it was seeded with: a history naming another marker as
+    # current would contradict the record carrying it. (A binding
+    # whose record is gone entirely stays enforced by the durable
+    # table at write time; see airtable_upsert.)
     for record in records:
         fields = record.get("fields") if isinstance(record, dict) else None
-        if isinstance(fields, dict) and isinstance(fields.get("Email"), str) \
-                and history.get(fields["Email"]):
-            fields["ErrandEffectHistory"] = json.dumps(history[fields["Email"]])
+        if not isinstance(fields, dict) or not isinstance(fields.get("Email"), str):
+            continue
+        entries = history.get(fields["Email"])
+        marker = fields.get("ErrandEffect")
+        if entries and marker is not None and isinstance(entries[-1], dict) \
+                and entries[-1].get("marker") == marker:
+            fields["ErrandEffectHistory"] = json.dumps(entries)
     return records
 
 
@@ -934,15 +970,21 @@ def airtable_reserve_raw(db):
             seeded = json.loads(fields.get("ErrandEffectHistory") or "[]")
         except (TypeError, ValueError, RecursionError):
             continue
-        if isinstance(seeded, list):
+        # Only a well-formed history — every entry a binding, no
+        # marker twice — attests bindings worth persisting; a
+        # malformed one is drift the reconstruction surfaces, and
+        # nothing is salvaged from it here either.
+        if isinstance(seeded, list) and seeded and all(
+                isinstance(entry, dict) and isinstance(entry.get("marker"), str)
+                and isinstance(entry.get("payload"), str) for entry in seeded) \
+                and len({entry["marker"] for entry in seeded}) == len(seeded):
             for entry in seeded:
                 # A binding that cannot be stored (a marker or
                 # digest carrying unpaired surrogates) is skipped,
                 # never raised: this pass runs before the dispatch
                 # savepoint, and an escaping error would roll back
                 # the id reservations made above with it.
-                if isinstance(entry, dict) and airtable_usable_id(entry.get("marker")) \
-                        and airtable_usable_id(entry.get("payload")):
+                if airtable_usable_id(entry["marker"]) and airtable_usable_id(entry["payload"]):
                     try:
                         db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
                                    (entry["marker"], fields["Email"], entry["payload"]))
@@ -1166,6 +1208,16 @@ def airtable_upsert(db, body, media, preview):
                     claim(entry["marker"], record["fields"]["Email"])
                     seeded_bindings.setdefault(entry["marker"],
                                                (record["fields"]["Email"], entry.get("payload"), record))
+    # The durable bindings table speaks for bindings whose records
+    # may be gone entirely: a marker it names is claimed for its
+    # email however the visible collection looks now, and a seeded
+    # binding with no surviving record still judges an incoming
+    # replay below (and refuses it — the destination no longer
+    # holds the payload the receipt attests).
+    for marker, email, digest in db.execute(
+            "SELECT marker, email, digest FROM airtable_bindings"):
+        claim(marker, email)
+        seeded_bindings.setdefault(marker, (email, digest, None))
     duplicated_markers = {m for m, emails in marker_claims.items() if len(emails) > 1}
     duplicated_emails = set()
     for m in duplicated_markers:
@@ -1262,6 +1314,13 @@ def airtable_upsert(db, body, media, preview):
             if email_h != fields["Email"] or digest_h != airtable_payload_digest(fields):
                 return {"error": {"type": "CONFLICTING_EFFECT",
                                   "message": "Conflicting effect for this key"}}, 409
+            if record_h is None:
+                # The binding is durable but its record is gone:
+                # the destination no longer holds the payload, so
+                # the receipt cannot be acknowledged and the write
+                # must not silently recreate it under this key.
+                return {"error": {"type": "CONFLICTING_EFFECT",
+                                  "message": "Binding's record no longer present"}}, 409
             current = latest.get(fields["Email"])
             if record_h is not first_by_email.get(fields["Email"]):
                 # The binding must live on the first record for its
