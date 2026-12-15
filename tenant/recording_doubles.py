@@ -796,14 +796,17 @@ def airtable_universe(db):
     # append to it — never replace it.
     history = {}
     for record in records:
-        raw_history = record["fields"].get("ErrandEffectHistory")
+        fields = record.get("fields") if isinstance(record, dict) else None
+        if not isinstance(fields, dict) or not isinstance(fields.get("Email"), str):
+            continue
+        raw_history = fields.get("ErrandEffectHistory")
         if raw_history:
             try:
                 seeded = json.loads(raw_history)
             except ValueError:
                 seeded = []
             if isinstance(seeded, list):
-                history[record["fields"]["Email"]] = seeded
+                history[fields["Email"]] = seeded
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                              "ORDER BY rowid", (AIRTABLE,)):
         saved = json.loads(raw)
@@ -814,7 +817,8 @@ def airtable_universe(db):
         merged = {"id": saved["id"], "createdTime": saved["createdTime"],
                   "fields": dict(saved["fields"], ErrandEffectHistory=json.dumps(history[email]))}
         for index, record in enumerate(records):
-            if record["fields"]["Email"] == email:
+            fields = record.get("fields") if isinstance(record, dict) else None
+            if isinstance(fields, dict) and fields.get("Email") == email:
                 merged["id"] = record["id"]
                 merged["createdTime"] = record["createdTime"]
                 records[index] = merged
@@ -822,6 +826,44 @@ def airtable_universe(db):
         else:
             records.append(merged)
     return records
+
+
+def airtable_usable_id(value):
+    """An id the reservation table can actually store: a non-empty
+    string that encodes as UTF-8 (an id carrying unpaired surrogates
+    cannot be persisted, and must be skipped rather than taking the
+    whole reservation batch down with it)."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def airtable_reserve_raw(db):
+    """Reserve every id recoverable from the raw stored payloads —
+    the seeded source rows and the ledger effects — before the
+    universe is reconstructed. Reconstruction itself can fail on a
+    malformed record (one missing its fields); the ids of its valid
+    siblings must already be reserved by then, so a later cleanup
+    of the malformed collection can never free them for reuse."""
+    ids = []
+    for query in ("SELECT payload FROM source_rows WHERE origin=? AND resource='records'",
+                  "SELECT payload FROM effects WHERE origin=? AND resource='records'"):
+        for (raw,) in db.execute(query, (AIRTABLE,)):
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                usable = airtable_usable_id(payload.get("id"))
+                if usable:
+                    ids.append(usable)
+    if ids:
+        db.executemany("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)",
+                       [(record_id,) for record_id in ids])
 
 
 def airtable_observe_ids(db, records):
@@ -838,8 +880,8 @@ def airtable_observe_ids(db, records):
     # records' ids from being reserved — the malformed record is
     # rejected by validation elsewhere, but the ids that ARE
     # recoverable are reserved first.
-    ids = [record["id"] for record in records
-           if isinstance(record, dict) and isinstance(record.get("id"), str) and record["id"]]
+    ids = [usable for record in records if isinstance(record, dict)
+           for usable in [airtable_usable_id(record.get("id"))] if usable]
     db.executemany("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)",
                    [(record_id,) for record_id in ids])
     stored, = db.execute("SELECT value FROM airtable_meta WHERE key='next_suffix'").fetchone()
@@ -867,7 +909,10 @@ def airtable_list(db, url):
     # checks, exactly as in the upsert: a refused call (401, 403, or
     # 429) must still record every id that has entered the
     # destination, so a since-deleted record's id is never
-    # reassigned on a later retry.
+    # reassigned on a later retry. The raw reservation runs first,
+    # so even a collection whose reconstruction would fail on a
+    # malformed record has its recoverable ids reserved.
+    airtable_reserve_raw(db)
     records = airtable_universe(db)
     airtable_observe_ids(db, records)
     error = airtable_access_error(db, "data.records:read")
@@ -948,6 +993,10 @@ def airtable_upsert(db, body, media, preview):
     # the allocator must record every id that has ever entered the
     # destination, even on a refused call, so a since-deleted
     # record's id is never available for reassignment on a retry.
+    # The raw reservation runs first, so even a collection whose
+    # reconstruction would fail on a malformed record has its
+    # recoverable ids reserved.
+    airtable_reserve_raw(db)
     universe = airtable_universe(db)
     airtable_observe_ids(db, universe)
     error = airtable_access_error(db, "data.records:write")
