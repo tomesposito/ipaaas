@@ -848,6 +848,16 @@ def airtable_universe(db):
     for marker, email, digest in db.execute(
             "SELECT marker, email, digest FROM airtable_bindings ORDER BY rowid"):
         bind_seeded(email, marker, digest)
+    # The authoritative bindings as they stand before any record's
+    # history is considered: a seeded history that contradicts one
+    # of them — claiming a marker for another email or another
+    # payload — binds and persists nothing, exactly as a history
+    # that contradicts its own record binds nothing.
+    authoritative = {marker: (email, digest) for marker, email, digest in db.execute(
+        "SELECT marker, email, digest FROM airtable_bindings")}
+    for bound_email, pairs in ledger_pairs.items():
+        for _, bound_marker, bound_digest in pairs:
+            authoritative.setdefault(bound_marker, (bound_email, bound_digest))
     for record in records:
         fields = record.get("fields") if isinstance(record, dict) else None
         # An omitted Email is the empty key field (the vendor omits
@@ -884,10 +894,28 @@ def airtable_universe(db):
         # raw reservation: a self-contradicting history binds
         # nothing at all — in memory or durably — so its entries can
         # never synthesize an apparently valid history that
-        # acknowledges a receipt no durable state attests.
-        terminal_ok = bool(seeded) and airtable_binding_syntax(seeded[-1].get("marker")) \
+        # acknowledges a receipt no durable state attests. Two
+        # further gates keep the attestation honest: every string
+        # involved must be durably storable (an unencodable email
+        # or entry could never persist, so its binding would live
+        # only in memory, free to change with the next reseeding —
+        # and the record does not even serve its history, so the
+        # collection refuses rather than acknowledging from it),
+        # and no entry may contradict an authoritative binding
+        # that already stands.
+        encodable = airtable_encodable(
+            email, *[text for entry in seeded if isinstance(entry, dict)
+                     for text in (entry.get("marker"), entry.get("payload"))
+                     if isinstance(text, str)])
+        if not encodable:
+            fields.pop("ErrandEffectHistory", None)
+        terminal_ok = bool(seeded) and encodable \
+            and airtable_binding_syntax(seeded[-1].get("marker")) \
             and seeded[-1].get("marker") == fields.get("ErrandEffect") \
-            and seeded[-1].get("payload") == airtable_payload_digest(fields)
+            and seeded[-1].get("payload") == airtable_payload_digest(fields) \
+            and not any(entry["marker"] in authoritative
+                        and authoritative[entry["marker"]] != (email, entry["payload"])
+                        for entry in seeded)
         if terminal_ok:
             for entry in seeded:
                 if airtable_binding_syntax(entry["marker"]) \
@@ -924,6 +952,7 @@ def airtable_universe(db):
     db.execute("CREATE TABLE IF NOT EXISTS airtable_replaced(business_key PRIMARY KEY, digest)")
     replaced = {key: digest for key, digest in db.execute(
         "SELECT business_key, digest FROM airtable_replaced")}
+    voided = set()
     for business_key, raw in db.execute(
             "SELECT business_key, payload FROM effects WHERE origin=? AND resource='records' "
             "ORDER BY rowid", (AIRTABLE,)):
@@ -934,17 +963,33 @@ def airtable_universe(db):
         target = next((index for index, record in enumerate(records)
                        if isinstance(record, dict) and record.get("id") == saved["id"]), None)
         if target is None:
-            if business_key not in replaced:
+            if business_key not in replaced or replaced[business_key].startswith("created:"):
                 records.append(merged)
             continue
         current = records[target]
         current_fields = current.get("fields") if isinstance(current, dict) else None
         if not isinstance(current_fields, dict) or current_fields.get("Email") != email:
+            voided.add(airtable_payload_digest(saved["fields"]))
             continue  # the id was reused for another record: this effect's record is gone
         expected = replaced.get(business_key)
         if expected is None:
-            expected = airtable_payload_digest(saved["fields"])
-        if airtable_payload_digest(current_fields) != expected:
+            # A legacy effect, written before expectations were
+            # recorded: it applies as it was written.
+            merged["createdTime"] = current["createdTime"]
+            records[target] = merged
+            continue
+        if expected.startswith("created:"):
+            expected = expected[len("created:"):]
+        # An expectation produced by an effect that was itself
+        # stranded is void: when an operator restores an earlier
+        # state of the record, the later effects that chained from
+        # the stranded effect's output stay stranded even though
+        # the restored state matches their expectation exactly —
+        # only an expectation no stranded effect produced (the
+        # original record, or a state an operator introduced
+        # outside the ledger) lets an effect apply.
+        if expected in voided or airtable_payload_digest(current_fields) != expected:
+            voided.add(airtable_payload_digest(saved["fields"]))
             continue  # edited since the write: the record stands as it is
         merged["createdTime"] = current["createdTime"]
         records[target] = merged
@@ -1019,9 +1064,33 @@ def airtable_universe(db):
             fields["ErrandEffectHistory"] = json.dumps(served)
             continue
         if entries and marker is not None and isinstance(entries[-1], dict) \
-                and entries[-1].get("marker") == marker:
+                and entries[-1].get("marker") == marker \
+                and not isinstance(fields.get("ErrandEffectHistory"), str):
+            # A record carrying its own history field serves THAT
+            # history, not the reconstruction: the reconstruction
+            # may legitimately hold more (durable entries the raw
+            # field never had), but substituting it would conceal a
+            # change to the record's own attestation — the served
+            # record would stay identical while the destination's
+            # evidence changed underneath the caller's version
+            # precondition. Only a record with no history of its
+            # own takes the reconstructed one.
             fields["ErrandEffectHistory"] = json.dumps(entries)
     return records
+
+
+def airtable_encodable(*values):
+    """Every value is storable text: a string carrying an unpaired
+    surrogate (arriving through a JSON escape) cannot be encoded
+    for durable storage, so a binding attested in such strings
+    could exist only in memory — mutable and unattestable — and
+    must not bind at all."""
+    try:
+        for value in values:
+            value.encode("utf-8")
+    except (UnicodeEncodeError, AttributeError):
+        return False
+    return True
 
 
 def airtable_binding_syntax(value):
@@ -1111,6 +1180,7 @@ def airtable_reserve_raw(db):
                 isinstance(entry, dict) and isinstance(entry.get("marker"), str)
                 and isinstance(entry.get("payload"), str) for entry in seeded) \
                 and len({entry["marker"] for entry in seeded}) == len(seeded) \
+                and airtable_encodable(email) \
                 and airtable_binding_syntax(seeded[-1].get("marker")) \
                 and seeded[-1].get("marker") == fields.get("ErrandEffect") \
                 and seeded[-1].get("payload") == airtable_payload_digest(fields):
@@ -1580,6 +1650,19 @@ def airtable_upsert(db, body, media, preview):
             if len(marked) == 1:
                 saved = {"id": marked[0]["id"], "createdTime": marked[0]["createdTime"],
                          "fields": saved["fields"]}
+            else:
+                # No marked record stands for the email (it was
+                # replaced by an unmarked record holding the same
+                # payload): the reply carries the identity the
+                # destination currently exposes for that payload,
+                # which is what the caller verified and what it
+                # checks the reply against.
+                visible = by_email.get(fields["Email"])
+                if visible is not None and {k: v for k, v in visible["fields"].items()
+                                             if k not in ("ErrandEffect", "ErrandEffectHistory")} \
+                        == {k: v for k, v in saved["fields"].items() if k != "ErrandEffect"}:
+                    saved = {"id": visible["id"], "createdTime": visible["createdTime"],
+                             "fields": saved["fields"]}
             results.append(saved)
             updated_ids.append(saved["id"])
             continue
@@ -1617,14 +1700,21 @@ def airtable_upsert(db, body, media, preview):
         if not preview:
             db.execute("INSERT INTO effects VALUES (?,?,?,?)",
                        (AIRTABLE, "records", key, json.dumps(record, sort_keys=True)))
-            if existing is not None:
-                # The pre-image this effect replaced: reconstruction
-                # overlays the effect only while the destination
-                # still holds exactly this payload, so a later edit
-                # to the record is served as itself rather than
-                # hidden under the ledger's copy.
-                db.execute("INSERT OR REPLACE INTO airtable_replaced VALUES (?,?)",
-                           (key, airtable_payload_digest(existing["fields"])))
+            # The expectation this effect leaves for its record:
+            # reconstruction overlays the effect only while the
+            # destination still holds exactly this payload — the
+            # pre-image a replacing effect found, or the payload a
+            # creating effect wrote (prefixed, so reconstruction
+            # can tell a created record, whose existence IS the
+            # effect, from a replaced one, whose record can be
+            # deleted) — so a later edit to the record is served as
+            # itself rather than hidden under the ledger's copy. An
+            # effect with NO expectation row is a legacy effect,
+            # written before expectations were recorded;
+            # reconstruction applies it as it was written.
+            db.execute("INSERT OR REPLACE INTO airtable_replaced VALUES (?,?)",
+                       (key, airtable_payload_digest(existing["fields"]) if existing is not None
+                        else "created:" + airtable_payload_digest(fields)))
         by_email[fields["Email"]] = record
         results.append(record)
         (updated_ids if existing is not None else created_ids).append(record["id"])
