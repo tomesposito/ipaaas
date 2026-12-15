@@ -1,0 +1,135 @@
+# Errand connector library — catalog
+
+Pre-built connectors a tenant's agent can take off the shelf: an adapter, a
+manifest template, a recording double built from the vendor's published API,
+and conformance cases in `tenant/connector_conformance.py`. Each entry below
+states its operations, effect classes, auth shape, and the vendor quirks the
+connector absorbs, under the rules of the
+[connector contract](CONNECTOR-CONTRACT.md).
+
+Every library connector carries the same verification label, stated once here
+and true of each entry: *verified against a local double built from the
+vendor's published API — live interoperability untested.* No vendor account
+was created and no live credential was used for any of them (Phase 4, D-10:
+doubles-first). Live sandbox verification is a separate later phase on its
+own ruling.
+
+A plain API that is not in this library is covered by the generic
+REST/webhook connector from B-06 (see the connector contract); the library
+exists to absorb each named vendor's quirks once, with proof.
+
+## C-01 — GitHub (`github.test`)
+
+- **Operations:** read issues; create an issue; comment on an issue.
+- **Effect classes:** read; write (standing grant, not money-adjacent).
+- **Auth:** personal access token held in the vault, sent as a Bearer token;
+  rotation replaces the token and invalidates the old one, revocation cuts
+  access.
+- **Quirks absorbed:** Link-header pagination (modeled as a `link_next`
+  field) with the declared `total_count` pinned on the first page and
+  reconciled before commit; primary and secondary rate limits; no
+  idempotency keys on writes — the connector deduplicates on the business
+  receipt (marker search across all issues' comments before creating).
+- **Manifest template:** `tenant/workloads/github-issues-manifest.json`
+- **Report:** `docs/CONNECTORS-C-01-REPORT.md`
+
+## C-02 — Slack (`slack.test`)
+
+- **Operations:** read the user directory; post a message.
+- **Effect classes:** read; write (standing grant, not money-adjacent).
+  A read grant cannot post and a post grant cannot read.
+- **Auth:** scoped, expiring OAuth bearer token in the vault (scopes
+  `users:read`, `users:read.email`, `chat:write`, `channels:history`);
+  the adapter never sees the token.
+- **Quirks absorbed:** cursor pagination on `users.list` and
+  `conversations.history`; tiered rate limits answered 429 with
+  `Retry-After`, classified as throttling with bounded retries; no
+  idempotency keys on `chat.postMessage` — the business key is global
+  (marker searched across every known channel's history before posting);
+  `channel_not_found` and `not_in_channel` classified under those names,
+  never as generic failures; previews land no effects and consume no rate
+  tier.
+- **Manifest template:** `tenant/workloads/slack-messages-manifest.json`
+- **Report:** `docs/CONNECTORS-C-02-REPORT.md`
+
+## C-03 — Google Sheets (`sheets.test`)
+
+- **Operations:** read a sheet range; append rows.
+- **Effect classes:** read; write (standing grant, not money-adjacent).
+- **Auth:** OAuth with refresh — the broker holds the refresh token (the
+  double stores only its hash); the adapter sees only the short-lived
+  access token (scopes `spreadsheets.readonly`, `spreadsheets`).
+- **Quirks absorbed:** chunked range reads with the declared total
+  (`total_rows`) pinned on the first chunk and reconciled before commit;
+  append has no idempotency — appends dedupe on the business receipt
+  (marker cell searched across every target sheet before appending), so a
+  retried append lands each row once; quota errors (429) classified as
+  throttling; a read-only token can read but not append, and an expired
+  access token is refused until the refresh exchange.
+- **Manifest template:** `tenant/workloads/sheets-append-manifest.json`
+- **Report:** `docs/CONNECTORS-C-03-REPORT.md`
+
+## C-04 — Stripe, full read (`stripe.test`)
+
+- **Operations:** read charges, subscriptions, and invoices. Writes stay
+  exactly as B-06 left them: the approval-gated invoice-item staging
+  pattern (`stage` invoice-drafts, money-adjacent, point-of-effect
+  approval) — no new write surface.
+- **Effect classes:** read; money-adjacent write (staging only, unchanged
+  from B-06).
+- **Auth:** test-mode restricted key in the vault with per-resource read
+  scopes (`charges:read`, `subscriptions:read`, `invoices:read`) plus the
+  staging scope; rotation invalidates the old key, revocation deletes it.
+- **Quirks absorbed:** `starting_after` cursor pagination over list objects
+  with no declared total — completeness is proven by the traversal plus a
+  modeled `collection_version` fingerprint pinned on the first page and
+  reconciled at the end (Stripe's real list responses carry no such field);
+  short, empty, or repeating pages refuse; restricted-key scope refusals
+  surface as authorization failures, never as data; a read grant fails
+  closed for writes at the broker; 429 rate limits classified as
+  throttling with bounded retries.
+- **Manifest template:** `tenant/workloads/stripe-read-manifest.json`
+- **Report:** `docs/CONNECTORS-C-04-REPORT.md`
+
+## C-05 — HubSpot (`hubspot.test`)
+
+- **Operations:** read contacts and companies; sync (upsert) contacts.
+- **Effect classes:** read; write (standing grant, not money-adjacent).
+- **Auth:** OAuth with refresh, as in C-03 — the broker holds the refresh
+  token, the adapter sees only the short-lived access token (scopes
+  `crm.objects.contacts.read`, `crm.objects.contacts.write`,
+  `crm.objects.companies.read`).
+- **Quirks absorbed:** `after`-cursor pagination with no declared total,
+  proven by traversal plus a modeled `collection_version` reconciliation;
+  contacts deduped by email (latest `hs_lastmodifieddate` wins); the search
+  API's completeness limits — declared totals reconciled before any write,
+  and the published 10,000-result search ceiling handled by a per-email
+  filtered-search fallback that still reconciles before writing; batch
+  upsert keyed on email (`idProperty: "email"`) with no vendor idempotency
+  key — the business receipt travels as the `errand_effect` custom
+  property; 429 rate limits classified as throttling.
+- **Manifest template:** `tenant/workloads/hubspot-sync-manifest.json`
+- **Report:** `docs/CONNECTORS-C-05-REPORT.md`
+
+## C-06 — Airtable (`airtable.test`)
+
+- **Operations:** list records; upsert records in a base.
+- **Effect classes:** read; write (standing grant, not money-adjacent).
+- **Auth:** personal access token scoped per base, held in the vault
+  (modeled scopes `data.records:read`, `data.records:write`); rotation
+  invalidates the old token, revocation deletes it.
+- **Quirks absorbed:** offset pagination — offsets are opaque and expire:
+  a stale offset (422 `LIST_RECORDS_ITERATOR_NOT_AVAILABLE`) restarts the
+  traversal from the beginning, never resumes mid-way, so the destination
+  still ends with each record once; no declared total, proven by traversal
+  plus a modeled `collection_version` reconciliation; the 5-requests-per-
+  second base limit answered 429 and classified as throttling; upsert by a
+  declared key field (`performUpsert` on Email, at most 10 records per
+  request) with no vendor idempotency key — the business receipt travels
+  as the `ErrandEffect` field, gated on a reconciled full traversal before
+  any write. The report names three modeled aids the real vendor does not
+  offer (the collection-version precondition, the synthesized effect-
+  history field, and the ride-along revalidation flag); the traversal
+  discipline itself does not depend on them.
+- **Manifest template:** `tenant/workloads/airtable-records-manifest.json`
+- **Report:** `docs/CONNECTORS-C-06-REPORT.md`
