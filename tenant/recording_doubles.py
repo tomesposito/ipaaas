@@ -806,8 +806,15 @@ def airtable_universe(db):
     history = {}
 
     def bind(email, marker, digest):
+        # Deduplicated only on an exact (marker, digest) pair: the
+        # same marker bound with two different digests is a
+        # contradiction between sources (a re-seeded history against
+        # the connector's own ledger), and both entries stay visible
+        # so validation refuses the collection — never a silent
+        # precedence that lets a changed payload pass as a replay.
         entries = history.setdefault(email, [])
-        if all(entry.get("marker") != marker for entry in entries if isinstance(entry, dict)):
+        if all(not (isinstance(entry, dict) and entry.get("marker") == marker
+                    and entry.get("payload") == digest) for entry in entries):
             entries.append({"marker": marker, "payload": digest})
 
     for marker, email, digest in db.execute(
@@ -827,8 +834,12 @@ def airtable_universe(db):
                 for entry in seeded:
                     if isinstance(entry, dict) and isinstance(entry.get("marker"), str) \
                             and isinstance(entry.get("payload"), str):
-                        db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
-                                   (entry["marker"], fields["Email"], entry["payload"]))
+                        if airtable_usable_id(entry["marker"]) and airtable_usable_id(entry["payload"]):
+                            try:
+                                db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
+                                           (entry["marker"], fields["Email"], entry["payload"]))
+                            except (UnicodeEncodeError, sqlite3.Error):
+                                pass
                         bind(fields["Email"], entry["marker"], entry["payload"])
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                              "ORDER BY rowid", (AIRTABLE,)):
@@ -847,6 +858,16 @@ def airtable_universe(db):
                 break
         else:
             records.append(merged)
+    # Bindings reach EVERY record carrying the email, not only the
+    # ones the ledger merge touched: a seeded record with no ledger
+    # effect still shows its email's full history — the durable
+    # bindings included — so an acknowledged marker stays visibly
+    # claimed even after the record is replaced by an unmarked one.
+    for record in records:
+        fields = record.get("fields") if isinstance(record, dict) else None
+        if isinstance(fields, dict) and isinstance(fields.get("Email"), str) \
+                and history.get(fields["Email"]):
+            fields["ErrandEffectHistory"] = json.dumps(history[fields["Email"]])
     return records
 
 
@@ -915,10 +936,18 @@ def airtable_reserve_raw(db):
             continue
         if isinstance(seeded, list):
             for entry in seeded:
-                if isinstance(entry, dict) and isinstance(entry.get("marker"), str) \
-                        and isinstance(entry.get("payload"), str):
-                    db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
-                               (entry["marker"], fields["Email"], entry["payload"]))
+                # A binding that cannot be stored (a marker or
+                # digest carrying unpaired surrogates) is skipped,
+                # never raised: this pass runs before the dispatch
+                # savepoint, and an escaping error would roll back
+                # the id reservations made above with it.
+                if isinstance(entry, dict) and airtable_usable_id(entry.get("marker")) \
+                        and airtable_usable_id(entry.get("payload")):
+                    try:
+                        db.execute("INSERT OR IGNORE INTO airtable_bindings VALUES (?,?,?)",
+                                   (entry["marker"], fields["Email"], entry["payload"]))
+                    except (UnicodeEncodeError, sqlite3.Error):
+                        continue
 
 
 def airtable_observe_ids(db, records):
