@@ -696,20 +696,40 @@ def hubspot_send(send, method, path, *args):
             time.sleep(min(err.retry_after, 2))
 
 
+HUBSPOT_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?")
+
+
+def hubspot_stamp_key(value):
+    """Ordering key for a canonical HubSpot timestamp: a plain date
+    (midnight UTC) or a full UTC timestamp ending in Z. Anything else
+    — a numeric offset, a naive time, a malformed string — is not a
+    canonical stamp and returns None, so string comparison can never
+    silently stand in for instant comparison."""
+    if not isinstance(value, str) or not HUBSPOT_STAMP.fullmatch(value):
+        return None
+    try:
+        if "T" in value:
+            return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def valid_hubspot_object(resource, obj):
     """One object from a HubSpot list or search page. The shape is
-    exact: any extra or missing field, an archived object, or a
-    last-modified property that disagrees with the object's updatedAt
-    is drift and refuses the whole traversal. A contact may carry the
-    connector's own errand_effect custom property (written by the
-    batch upsert); nothing else may be added."""
+    exact: any extra or missing field, an archived object, a
+    non-canonical timestamp, or a last-modified property that
+    disagrees with the object's updatedAt is drift and refuses the
+    whole traversal. A contact may carry the connector's own
+    errand_effect custom property (written by the batch upsert);
+    nothing else may be added."""
     if not isinstance(obj, dict) or set(obj) != {"id", "properties", "createdAt", "updatedAt", "archived"}:
         return False
     if not (isinstance(obj["id"], str) and obj["id"].isascii() and obj["id"].isdecimal()
             and int(obj["id"]) > 0):
         return False
     if obj["archived"] is not False or not isinstance(obj["createdAt"], str) or not obj["createdAt"] \
-            or not isinstance(obj["updatedAt"], str) or not obj["updatedAt"]:
+            or hubspot_stamp_key(obj["updatedAt"]) is None:
         return False
     props = obj["properties"]
     if not isinstance(props, dict):
@@ -743,21 +763,34 @@ def hubspot_objects(send, resource):
     no object id may repeat — a repeat with different fields is
     mid-traversal drift, an identical repeat means the cursor looped."""
     properties = HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES
-    objects, seen, after = [], {}, None
+    objects, seen, after, version = [], {}, None, None
     while True:
         query = {"limit": PAGE_SIZE, "properties": ",".join(properties)}
         if after is not None:
             query["after"] = after
         page = hubspot_send(send, "GET", f"/crm/v3/objects/{resource}?" + urlencode(query))
         results, paging = page.get("results"), page.get("paging")
-        if not isinstance(results, list) or not set(page) <= {"results", "paging"} \
+        if not isinstance(results, list) or not set(page) <= {"results", "paging", "collection_version"} \
+                or not isinstance(page.get("collection_version"), str) or not page["collection_version"] \
                 or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
                                                and isinstance(paging["next"], dict)
                                                and set(paging["next"]) == {"after"}
                                                and isinstance(paging["next"]["after"], str))):
             raise ValueError("Invalid HubSpot page")
+        if version is None:
+            version = page["collection_version"]
+        elif page["collection_version"] != version:
+            # The double models a collection version on every list
+            # page (a snapshot fingerprint of the full ordered
+            # collection, the same modeling pattern as Stripe's in
+            # C-04; HubSpot's real list responses carry no such
+            # field): the first page pins it, and a page that restates
+            # it means the collection changed mid-traversal.
+            raise ValueError("HubSpot collection changed during traversal")
         if not results:
             if after is None and "paging" not in page:
+                if hashlib.sha256(json.dumps([], sort_keys=True).encode()).hexdigest() != version:
+                    raise ValueError("HubSpot collection changed during traversal")
                 return objects
             raise ValueError("Empty HubSpot page during traversal")
         if len(results) > PAGE_SIZE or ("paging" in page and len(results) != PAGE_SIZE):
@@ -775,6 +808,13 @@ def hubspot_objects(send, resource):
             if len(objects) > HUBSPOT_TRAVERSAL_LIMIT:
                 raise ValueError("HubSpot traversal exceeds limit")
         if "paging" not in page:
+            # Terminal reconciliation: the accumulated ordered objects
+            # must reproduce the pinned collection fingerprint exactly.
+            # A page that ends the traversal early (premature absence
+            # of paging) or omits an object while restating the correct
+            # version is caught here, not silently committed.
+            if hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest() != version:
+                raise ValueError("HubSpot traversal does not reconcile with the collection version")
             return objects
         cursor = paging["next"]["after"]
         if cursor != results[-1]["id"] or cursor == after:
@@ -797,7 +837,8 @@ def read_hubspot(resource, send):
                 kept.append(row)
             elif row["email"] in slot:
                 prior = kept[slot[row["email"]]]
-                if (row["updated_at"], int(row["id"])) > (prior["updated_at"], int(prior["id"])):
+                if (hubspot_stamp_key(row["updated_at"]), int(row["id"])) \
+                        > (hubspot_stamp_key(prior["updated_at"]), int(prior["id"])):
                     kept[slot[row["email"]]] = row
             else:
                 slot[row["email"]] = len(kept)
@@ -851,10 +892,17 @@ def hubspot_search(send):
                 raise ValueError("Duplicate HubSpot object")
             seen[obj["id"]] = obj
             objects.append(obj)
+            if len(objects) > total:
+                # The running count is bounded by the pinned total as
+                # the traversal goes: an over-producing source refuses
+                # on the page that crosses it, not at some later end.
+                raise ValueError("HubSpot search exceeds the declared total")
         if "paging" not in page:
             if len(objects) != total:
                 raise ValueError("HubSpot search does not reconcile with the declared total")
             return objects
+        if len(objects) == total:
+            raise ValueError("HubSpot search continues past the declared total")
         cursor = paging["next"]["after"]
         if cursor != results[-1]["id"] or cursor == after:
             raise ValueError("Invalid HubSpot continuation")
@@ -864,7 +912,7 @@ def hubspot_search(send):
 def valid_hubspot_write(row):
     return (isinstance(row, dict) and set(row) == {"key", "email", "name", "updated_at"}
             and all(isinstance(row[k], str) and row[k] for k in ("key", "email", "name", "updated_at"))
-            and "@" in row["email"])
+            and "@" in row["email"] and hubspot_stamp_key(row["updated_at"]) is not None)
 
 
 def hubspot_properties(row, marker):
@@ -885,12 +933,13 @@ def write_hubspot(rows, send):
     and the same key under a changed payload or another email is a
     conflict."""
     existing = hubspot_search(send)
-    by_marker, by_email = {}, {}
+    by_marker, by_email, by_id = {}, {}, {}
     for obj in existing:
         marker = obj["properties"].get("errand_effect")
         if marker is not None:
             by_marker[marker] = obj
         by_email.setdefault(obj["properties"]["email"], obj)
+        by_id[obj["id"]] = obj
     receipts, plan = [], []
     for row in rows:
         receipt = json.dumps([HUBSPOT, "contacts", row["key"]], separators=(",", ":"))
@@ -902,6 +951,27 @@ def write_hubspot(rows, send):
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
             continue
+        current = by_email.get(row["email"])
+        if current is not None and "errand_effect" in current["properties"]:
+            # The email already holds a contact this connector wrote
+            # under another business key (a markerless contact is
+            # vendor-native data the sync has not claimed yet, and is
+            # simply upserted). The search exposes only the current
+            # marker, so supersession is judged on the data itself:
+            # an identical payload is already in place and is
+            # acknowledged without a wire call; a differing payload
+            # lands only when this occurrence is strictly newer than
+            # the one in place — a stale occurrence (including a
+            # replay of a key whose update was itself superseded) is
+            # refused as a conflict, never silently re-applied.
+            held = {k: v for k, v in current["properties"].items() if k != "errand_effect"}
+            offered = {k: v for k, v in props.items() if k != "errand_effect"}
+            if held == offered:
+                receipts.append(receipt)
+                continue
+            if hubspot_stamp_key(row["updated_at"]) \
+                    <= hubspot_stamp_key(current["properties"]["hs_lastmodifieddate"]):
+                raise ValueError("Conflicting sandbox effect")
         plan.append((row, props, receipt))
         receipts.append(receipt)
     if plan:
@@ -914,6 +984,7 @@ def write_hubspot(rows, send):
         if reply.get("status") != "COMPLETE" or not isinstance(results, list) \
                 or len(results) != len(plan) or not set(reply) <= {"status", "results"}:
             raise ValueError("Unverified HubSpot upsert")
+        assigned = set()
         for (row, props, _), result in zip(plan, results):
             if not isinstance(result, dict) or set(result) != {"id", "properties", "updatedAt"} \
                     or result["properties"] != props or result["updatedAt"] != row["updated_at"] \
@@ -923,6 +994,12 @@ def write_hubspot(rows, send):
             prior = by_email.get(row["email"])
             if prior is not None and result["id"] != prior["id"]:
                 raise ValueError("Unverified HubSpot upsert")
+            holder = by_id.get(result["id"])
+            if holder is not None and holder["properties"]["email"] != row["email"]:
+                raise ValueError("Unverified HubSpot upsert")
+            if result["id"] in assigned:
+                raise ValueError("Unverified HubSpot upsert")
+            assigned.add(result["id"])
     return {"committed": len(receipts), "receipts": receipts}
 
 

@@ -454,6 +454,16 @@ def hubspot_universe(db, resource):
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts'",
                              (HUBSPOT,)):
         saved = json.loads(raw)
+        # Several effects can share an email (one per business key);
+        # the merged universe exposes the latest occurrence, chosen
+        # deterministically by stamp then marker — never by the
+        # ledger's storage order.
+        prior = effects.get(saved["email"])
+        if prior is not None and (prior["properties"]["hs_lastmodifieddate"],
+                                  prior["properties"]["errand_effect"]) \
+                >= (saved["properties"]["hs_lastmodifieddate"],
+                    saved["properties"]["errand_effect"]):
+            continue
         effects[saved["email"]] = {"id": saved["id"], "properties": saved["properties"],
                                    "createdAt": saved["properties"]["hs_lastmodifieddate"],
                                    "updatedAt": saved["properties"]["hs_lastmodifieddate"],
@@ -490,9 +500,17 @@ def hubspot_list(db, url, resource):
         return error
     if hubspot_throttled(db, resource):
         return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
-    result = hubspot_page(db, hubspot_universe(db, resource), query.get("after", [None])[0])
+    universe = hubspot_universe(db, resource)
+    result = hubspot_page(db, universe, query.get("after", [None])[0])
     if result is None:
         return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
+    # The collection version models a snapshot fingerprint of the full
+    # ordered collection (HubSpot's real list responses carry no such
+    # field; this is the double's modeling aid, in the same pattern as
+    # Stripe's collection_version in C-04). Any change to the
+    # collection between pages changes the version.
+    result["collection_version"] = hashlib.sha256(
+        json.dumps(universe, sort_keys=True).encode()).hexdigest()
     return result, 200
 
 
@@ -543,8 +561,9 @@ def hubspot_upsert(db, body, media, preview):
         if not isinstance(item, dict) or set(item) != {"idProperty", "id", "properties"} \
                 or item["idProperty"] != "email" or not isinstance(props, dict) \
                 or set(props) != set(HUBSPOT_CONTACT_PROPERTIES) | {"errand_effect"} \
-                or not all(isinstance(v, str) and v for v in props.values()) \
-                or item["id"] != props["email"] or "@" not in props["email"] \
+                or not all(isinstance(v, str) for v in props.values()) \
+                or not props["email"] or "@" not in props["email"] \
+                or not props["hs_lastmodifieddate"] \
                 or not re.fullmatch(r"[0-9a-f]{64}", props["errand_effect"]):
             return {}, 400
     error = hubspot_access_error(db, "crm.objects.contacts.write")

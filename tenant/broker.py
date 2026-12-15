@@ -208,7 +208,8 @@ class Broker:
                                        (name,)).fetchone()
                     if not stored or not grant \
                             or hashlib.sha256(stored[0].encode()).hexdigest() != grant[0]:
-                        raise PermissionError("OAuth refresh exchange refused")
+                        raise PermissionError("Sheets refresh exchange refused" if name == sandbox.SHEETS
+                                              else "HubSpot refresh exchange refused")
                 elif not stored:
                     fresh = "fixture-refresh-" + secrets.token_urlsafe(32)
                     db.execute("INSERT OR REPLACE INTO refresh_tokens VALUES (?,?)", (name, fresh))

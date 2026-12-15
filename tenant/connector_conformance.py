@@ -1300,6 +1300,29 @@ def hubspot_connector(e):
         {"committed": 1, "receipts": ['["hubspot.test","contacts","batch-2"]']}
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='contacts'",
                        (HUBSPOT,)) == [(4,)]
+    # Supersession: a strictly newer occurrence for the same email
+    # updates the contact; replaying the superseded key afterwards is
+    # a conflict, never a silent re-application (the search exposes
+    # only the current marker, so the adapter judges on the data and
+    # its stamp); an identical payload under a new key is already in
+    # place and is acknowledged with no wire upsert.
+    v1 = {"key": "ver-1", "email": "k@example.test", "name": "Member 20", "updated_at": "2026-01-20"}
+    v2 = {"key": "ver-2", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
+    assert call("dispatch", grants, "warehouse", "POST", [v1])["committed"] == 1
+    posts_before = upsert_posts()
+    assert call("dispatch", grants, "warehouse", "POST", [v2])["committed"] == 1
+    assert upsert_posts() == posts_before + 1
+    try:
+        call("dispatch", grants, "warehouse", "POST", [v1])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Superseded HubSpot occurrence re-applied")
+    assert upsert_posts() == posts_before + 1
+    same = {"key": "ver-3", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
+    assert call("dispatch", grants, "warehouse", "POST", [same]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","ver-3"]']}
+    assert upsert_posts() == posts_before + 1
 
     # The search gate: declared totals reconcile before any write. A
     # restated total refuses the sync with zero upsert wire calls, and
@@ -1309,10 +1332,17 @@ def hubspot_connector(e):
     handler = e.broker.server.RequestHandlerClass
     reply = handler.reply
 
+    search_replies = []
+
     def restated_total(handler, value, code=200):
         if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
                 and type(value.get("total")) is int:
-            value = dict(value, total=value["total"] + 1)
+            search_replies.append(1)
+            if len(search_replies) > 1:
+                # Only later pages restate the total: the first page
+                # pins it, so this is a change between pages, caught
+                # by the pin, not by the terminal count.
+                value = dict(value, total=value["total"] + 1)
         reply(handler, value, code)
 
     fresh = {"key": "gate-1", "email": "g@example.test", "name": "Member 9", "updated_at": "2026-01-09"}
@@ -1323,7 +1353,7 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot sync wrote against an unreconciled search total")
-    assert upsert_posts() == 2
+    assert upsert_posts() == 4
     destination(e, "UPDATE hubspot_meta SET value='3' WHERE key='search_limit'")
     try:
         call("dispatch", grants, "warehouse", "POST", [fresh])
@@ -1333,7 +1363,7 @@ def hubspot_connector(e):
         assert "reconcile" in str(err)
     else:
         raise AssertionError("HubSpot sync wrote past the search ceiling")
-    assert upsert_posts() == 2
+    assert upsert_posts() == 4
     destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
 
     # Rate limits are throttling: armed refusals on the list are
@@ -1343,7 +1373,7 @@ def hubspot_connector(e):
                                        AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
                                  (HUBSPOT,))
     destination(e, "INSERT OR REPLACE INTO hubspot_rate VALUES ('contacts', 2)")
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 6
     [(after_gets,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET'
                                         AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
                                   (HUBSPOT,))
@@ -1355,13 +1385,13 @@ def hubspot_connector(e):
         assert err.retry_after == 1
     else:
         raise AssertionError("Unbounded HubSpot throttling not surfaced")
-    assert upsert_posts() == 2
+    assert upsert_posts() == 4
     destination(e, "DELETE FROM hubspot_rate WHERE resource='search'")
     assert call("dispatch", grants, "warehouse", "POST", [fresh])["committed"] == 1
-    assert upsert_posts() == 3
+    assert upsert_posts() == 5
 
     settled = call("dispatch", grants, "crm", "GET")["expected"]
-    assert settled == 6
+    assert settled == 7
 
     # OAuth scopes at the vendor: a read-only access token cannot
     # upsert; an expired token cannot read until the broker's refresh
@@ -1471,9 +1501,9 @@ def hubspot_connector(e):
             raise AssertionError("HubSpot cursor that skips an object accepted")
 
     def empty_page(handler, value, code=200):
-        if handler.path.startswith("/crm/v3/objects/contacts?") and "after=" not in handler.path \
+        if handler.path.startswith("/crm/v3/objects/contacts?") and "after=3" in handler.path \
                 and isinstance(value, dict) and isinstance(value.get("results"), list):
-            value = dict(value, results=[], paging={"next": {"after": "2"}})
+            value = dict(value, results=[], paging={"next": {"after": "5"}})
         reply(handler, value, code)
 
     with patch.object(handler, "reply", empty_page):
@@ -1483,6 +1513,20 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("Empty HubSpot continuation page accepted")
+
+    def premature_end(handler, value, code=200):
+        if handler.path.startswith("/crm/v3/objects/contacts?") and "after=" not in handler.path \
+                and isinstance(value, dict) and isinstance(value.get("results"), list):
+            value = {k: v for k, v in value.items() if k != "paging"}
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", premature_end):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Prematurely terminated HubSpot list accepted")
 
     def bad_total(handler, value, code=200):
         if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
@@ -1499,13 +1543,33 @@ def hubspot_connector(e):
             pass
         else:
             raise AssertionError("HubSpot sync wrote against a malformed search total")
-    # Three landed upserts (sync, batch-2, gate-1) plus the one wire
-    # POST the vendor itself refused on scope in the auth segment.
-    assert upsert_posts() == 4
+    # Five landed upserts (sync, batch-2, ver-1, ver-2, gate-1) plus
+    # the one wire POST the vendor itself refused on scope in the
+    # auth segment.
+    assert upsert_posts() == 6
+
+    def shared_id(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/batch/upsert" and isinstance(value, dict) \
+                and isinstance(value.get("results"), list) and len(value["results"]) == 2:
+            value = dict(value, results=[value["results"][0],
+                                         dict(value["results"][1], id=value["results"][0]["id"])])
+        reply(handler, value, code)
+
+    pair = [{"key": "pair-1", "email": "p@example.test", "name": "Member 30",
+             "updated_at": "2026-01-22"},
+            {"key": "pair-2", "email": "q@example.test", "name": "Member 31",
+             "updated_at": "2026-01-23"}]
+    with patch.object(handler, "reply", shared_id):
+        try:
+            call("dispatch", grants, "warehouse", "POST", pair)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot upsert reply sharing one object id accepted")
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, search totals reconciled before any write (restated total and over-ceiling total both refused with zero upsert calls), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, drift + wrong cursor + empty continuation + malformed search total rejected"
+    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, search totals reconciled before any write (total changed between pages and over-ceiling total both refused with zero upsert calls), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total rejected"
 
 
 CASES = (
