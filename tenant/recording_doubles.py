@@ -569,13 +569,17 @@ def hubspot_search(db, body, media):
     if hubspot_throttled(db, "search"):
         return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
     full_universe = hubspot_universe(db, "contacts")
-    # The same modeled snapshot fingerprint the list carries,
-    # computed over the FULL universe before filtering, so a
+    # Modeled snapshot binding for search: the response carries the
+    # per-object hashes of the FULL universe (before filtering), and
+    # the collection version is the hash of that member list. A
     # filtered and an unfiltered search over the same state share
-    # one version — and any change to the collection between pages
-    # or between the fallback's separate searches changes it.
+    # one version, and the adapter can verify that every object it
+    # accumulated is a member of the pinned snapshot — a stale
+    # object under a genuine version is not.
+    collection_members = [hashlib.sha256(
+        json.dumps(obj, sort_keys=True).encode()).hexdigest() for obj in full_universe]
     collection_version = hashlib.sha256(
-        json.dumps(full_universe, sort_keys=True).encode()).hexdigest()
+        json.dumps(collection_members).encode()).hexdigest()
     universe = full_universe
     if email is not None:
         universe = [obj for obj in universe if obj["properties"]["email"] == email]
@@ -586,6 +590,7 @@ def hubspot_search(db, body, media):
         return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
     result["total"] = len(universe)
     result["collection_version"] = collection_version
+    result["collection_members"] = collection_members
     # A second modeled fingerprint, over the MATCHED result set
     # (after filtering, before the ceiling truncation): the adapter
     # recomputes it over the objects it accumulated, so a response

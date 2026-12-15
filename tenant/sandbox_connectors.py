@@ -979,18 +979,26 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
         results, paging = page.get("results"), page.get("paging")
         if type(page.get("total")) is not int or page["total"] < 0 or not isinstance(results, list) \
                 or not set(page) <= {"total", "results", "paging", "search_capped",
-                                      "collection_version", "result_version"} \
+                                      "collection_version", "result_version", "collection_members"} \
                 or not (isinstance(page.get("collection_version"), str)
                         and HUBSPOT_MARKER.fullmatch(page["collection_version"])) \
                 or not (isinstance(page.get("result_version"), str)
                         and HUBSPOT_MARKER.fullmatch(page["result_version"])) \
+                or not (isinstance(page.get("collection_members"), list)
+                        and all(isinstance(member, str) and HUBSPOT_MARKER.fullmatch(member)
+                                for member in page["collection_members"])) \
                 or ("search_capped" in page and page["search_capped"] is not True) \
                 or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
                                                and isinstance(paging["next"], dict)
                                                and set(paging["next"]) == {"after"}
                                                and isinstance(paging["next"]["after"], str))):
             raise ValueError("Invalid HubSpot search page")
-        if version_pin.setdefault("version", page["collection_version"]) != page["collection_version"]:
+        if hashlib.sha256(json.dumps(page["collection_members"]).encode()).hexdigest() \
+                != page["collection_version"]:
+            raise ValueError("HubSpot collection members do not match the collection version")
+        if version_pin.setdefault("version", page["collection_version"]) != page["collection_version"] \
+                or version_pin.setdefault("members", page["collection_members"]) \
+                != page["collection_members"]:
             raise ValueError("HubSpot collection changed during traversal")
         if result_version is None:
             result_version = page["result_version"]
@@ -1016,6 +1024,7 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
                 if hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest() \
                         != result_version:
                     raise ValueError("HubSpot search does not reconcile with the result version")
+                check_search_membership(version_pin["members"], objects, email)
                 return objects
             raise ValueError("Empty HubSpot search page during traversal")
         if len(results) > PAGE_SIZE or ("paging" in page and len(results) != PAGE_SIZE):
@@ -1053,6 +1062,7 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
             if hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest() \
                     != result_version:
                 raise ValueError("HubSpot search does not reconcile with the result version")
+            check_search_membership(version_pin["members"], objects, email)
             return objects
         if len(objects) == total:
             raise ValueError("HubSpot search continues past the declared total")
@@ -1060,6 +1070,28 @@ def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
         if cursor != results[-1]["id"] or cursor == after:
             raise ValueError("Invalid HubSpot continuation")
         after = cursor
+
+
+def check_search_membership(members, objects, email):
+    """Bind the accumulated objects to the pinned snapshot: each
+    object's hash must appear in the pinned member list — as the
+    exact sequence for an unfiltered search, as a subsequence for a
+    filtered one. A stale object served under the genuine version
+    and its own stale result fingerprint is not a member of the
+    current snapshot and refuses here."""
+    hashes = [hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+              for obj in objects]
+    if email is None:
+        if hashes != members:
+            raise ValueError("HubSpot search results are not the pinned collection")
+        return
+    position = 0
+    for digest in hashes:
+        while position < len(members) and members[position] != digest:
+            position += 1
+        if position == len(members):
+            raise ValueError("HubSpot search results are not members of the pinned collection")
+        position += 1
 
 
 def valid_hubspot_write(row):
