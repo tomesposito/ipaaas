@@ -44,6 +44,7 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS airtable_meta(key PRIMARY KEY, value)")
         db.execute("CREATE TABLE IF NOT EXISTS airtable_seen_ids(id PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS airtable_bindings(marker PRIMARY KEY, email, digest)")
+        db.execute("CREATE TABLE IF NOT EXISTS airtable_replaced(business_key PRIMARY KEY, digest)")
         # Offsets carry the epoch they were issued under; bumping the
         # epoch expires every outstanding offset. expire_next arms the
         # expiry of that many freshly issued offsets (a test uses it
@@ -787,7 +788,10 @@ def airtable_universe(db):
     """The double's records: the seeded source rows with the upsert
     effects applied in ledger order — an effect replaces the first
     record carrying its key-field (Email) value, keeping that
-    record's id and createdTime, or appends a new record. A record
+    record's id and createdTime, or appends a new record, but only
+    while the record it replaces still holds the pre-image payload
+    the effect found there; a destination edit after the write
+    breaks the chain and the edited record stands as itself. A record
     this connector has written also carries the modeled
     ErrandEffectHistory field: every marker ever bound for its
     email, in binding order, each with the digest of the payload it
@@ -872,8 +876,20 @@ def airtable_universe(db):
             if all(not (isinstance(entry, dict) and entry.get("marker") == marker
                         and entry.get("payload") == digest) for entry in entries):
                 entries.append({"marker": marker, "payload": digest})
-    for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
-                             "ORDER BY rowid", (AIRTABLE,)):
+    # An effect overlays the record it replaced only while that
+    # record still holds the payload the effect found there (the
+    # pre-image digest recorded at write time): a destination edit
+    # after the write — same id, same email, new payload — breaks
+    # the chain, and the destination's own current record stands
+    # instead of the ledger's stale copy, so the edit is what reads
+    # serve, what the collection fingerprint covers, and what a
+    # replay is judged against. Later effects on the same email
+    # chain from the same pre-image, so a broken chain stays broken.
+    replaced = {key: digest for key, digest in db.execute(
+        "SELECT business_key, digest FROM airtable_replaced")}
+    for business_key, raw in db.execute(
+            "SELECT business_key, payload FROM effects WHERE origin=? AND resource='records' "
+            "ORDER BY rowid", (AIRTABLE,)):
         saved = json.loads(raw)
         email = saved["fields"]["Email"]
         merged = {"id": saved["id"], "createdTime": saved["createdTime"],
@@ -881,6 +897,9 @@ def airtable_universe(db):
         for index, record in enumerate(records):
             fields = record.get("fields") if isinstance(record, dict) else None
             if isinstance(fields, dict) and fields.get("Email") == email:
+                if business_key in replaced \
+                        and airtable_payload_digest(fields) != replaced[business_key]:
+                    break  # edited since the write: the record stands as it is
                 merged["id"] = record["id"]
                 merged["createdTime"] = record["createdTime"]
                 records[index] = merged
@@ -1525,6 +1544,14 @@ def airtable_upsert(db, body, media, preview):
         if not preview:
             db.execute("INSERT INTO effects VALUES (?,?,?,?)",
                        (AIRTABLE, "records", key, json.dumps(record, sort_keys=True)))
+            if existing is not None:
+                # The pre-image this effect replaced: reconstruction
+                # overlays the effect only while the destination
+                # still holds exactly this payload, so a later edit
+                # to the record is served as itself rather than
+                # hidden under the ledger's copy.
+                db.execute("INSERT OR REPLACE INTO airtable_replaced VALUES (?,?)",
+                           (key, airtable_payload_digest(existing["fields"])))
         by_email[fields["Email"]] = record
         results.append(record)
     if not preview:
