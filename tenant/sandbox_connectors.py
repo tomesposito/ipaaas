@@ -115,7 +115,7 @@ class Throttled(ValueError):
 
 class StaleOffset(ValueError):
     """The vendor refused a list offset as expired (HTTP 422
-    INVALID_OFFSET). Airtable offsets are opaque and expire; the
+    LIST_RECORDS_ITERATOR_NOT_AVAILABLE). Airtable offsets are opaque and expire; the
     traversal restarts from the beginning rather than resuming
     mid-way, so a stale offset is a retryable traversal event, not
     data — bounded restarts, then a refusal."""

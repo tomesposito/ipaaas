@@ -1160,7 +1160,7 @@ def airtable_list(db, url):
     before any record is served, and the base rate limit (5 requests
     per second per base, published) modeled only when a test arms it.
     An offset issued under an older epoch is expired: HTTP 422
-    INVALID_OFFSET, and the caller restarts the traversal."""
+    LIST_RECORDS_ITERATOR_NOT_AVAILABLE, and the caller restarts the traversal."""
     query = parse_qs(url.query, keep_blank_values=True)
     if set(query) - {"pageSize", "offset"} or any(len(v) != 1 for v in query.values()) \
             or query.get("pageSize") != [str(reference.PAGE_SIZE)]:

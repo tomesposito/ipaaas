@@ -35,7 +35,7 @@ The B-04 reference sync workload's shape runs against this connector's double in
 - Airtable API — Update records (`PATCH /v0/{baseId}/{table}`): `performUpsert: {fieldsToMergeOn}` upsert semantics keyed on a declared field, at most 10 records per request, refusal when the key field matches multiple records, and the returned `records` shape with the `createdRecords`/`updatedRecords` id arrays.
 - Airtable API — Authentication: personal access tokens as Bearer tokens, scoped (`data.records:read`, `data.records:write`) and restricted per base.
 - Airtable API — Rate limits: 5 requests per second per base, excess answered with HTTP 429; a 30-second cooldown is documented.
-- Airtable API — Errors: HTTP 422 `INVALID_OFFSET` for an offset that cannot be used (only that type, on a list call, is classified as offset expiry; any other 422 is a plain refusal), and 422 `INVALID_MULTIPLE_MATCHES` when an upsert's key field matches more than one record.
+- Airtable API — Errors: HTTP 422 `LIST_RECORDS_ITERATOR_NOT_AVAILABLE` for an offset that can no longer be used (only that type, on a list call that carried an offset, is classified as offset expiry; any other 422 is a plain refusal), and 422 `INVALID_MULTIPLE_MATCHES` when an upsert's key field matches more than one record.
 
 ## Conformance evidence
 
