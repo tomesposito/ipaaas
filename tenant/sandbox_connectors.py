@@ -1345,7 +1345,11 @@ def valid_airtable_record(record):
         # a list could expose only the current marker, and a
         # historical binding's replay could never be told from a new
         # occurrence. It is a JSON string because Airtable field
-        # values here are text.
+        # values here are text. The history must be exact: string
+        # digests, no marker twice, the terminal entry naming the
+        # record's current marker, and the terminal entry's digest
+        # matching the payload the record actually holds — a history
+        # that contradicts its own record is drift, not evidence.
         if marker is None:
             return False
         try:
@@ -1354,11 +1358,17 @@ def valid_airtable_record(record):
             return False
         if not isinstance(entries, list) or not entries \
                 or any(not isinstance(entry, dict) or set(entry) != {"marker", "payload"}
-                       or HUBSPOT_MARKER.fullmatch(str(entry["marker"])) is None
-                       or HUBSPOT_MARKER.fullmatch(str(entry["payload"])) is None
+                       or not isinstance(entry["marker"], str)
+                       or not isinstance(entry["payload"], str)
+                       or HUBSPOT_MARKER.fullmatch(entry["marker"]) is None
+                       or HUBSPOT_MARKER.fullmatch(entry["payload"]) is None
                        for entry in entries):
             return False
+        if len({entry["marker"] for entry in entries}) != len(entries):
+            return False
         if entries[-1]["marker"] != marker:
+            return False
+        if entries[-1]["payload"] != airtable_payload_digest(fields):
             return False
     return True
 
@@ -1410,7 +1420,12 @@ def airtable_traversal(send):
         if len(records) > PAGE_SIZE or (nxt is not None and len(records) != PAGE_SIZE):
             raise ValueError("Invalid Airtable page size during traversal")
         for record in records:
-            if not valid_airtable_record(record):
+            if not valid_airtable_record(record) \
+                    or (record["fields"].get("ErrandEffect") is not None
+                        and "ErrandEffectHistory" not in record["fields"]):
+                # A listed record carrying the connector's marker
+                # always carries its binding history (the double
+                # synthesizes it); a marker without one is drift.
                 raise ValueError("Invalid Airtable record")
             prior = seen.get(record["id"])
             if prior is not None:
@@ -1568,9 +1583,15 @@ def write_airtable(rows, send):
         # place their continued currency can be revalidated — an
         # occurrence superseded after the traversal must refuse the
         # whole batch, not be acknowledged from stale results while
-        # the fresh rows commit around it.
-        combined = [(row, fields, receipt, True) for row, fields, receipt in plan] \
-            + [(row, fields, receipt, False) for row, fields, receipt in acked]
+        # the fresh rows commit around it. They ride FIRST: chunks
+        # before the first fresh row insert nothing (a ride-along
+        # never inserts), and a chunk mixing both is validated whole
+        # by the double before any of it inserts, so a stale
+        # ride-along can never be detected only after fresh rows
+        # from an earlier chunk have committed.
+        combined = [(row, fields, receipt, False) for row, fields, receipt in acked] \
+            + [(row, fields, receipt, True) for row, fields, receipt in plan]
+        assigned = {}
         for start in range(0, len(combined), AIRTABLE_BATCH_LIMIT):
             chunk = combined[start:start + AIRTABLE_BATCH_LIMIT]
             body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
@@ -1583,7 +1604,6 @@ def write_airtable(rows, send):
             records = reply.get("records")
             if set(reply) != {"records"} or not isinstance(records, list) or len(records) != len(chunk):
                 raise ValueError("Unverified Airtable upsert")
-            assigned = {}
             for (row, fields, _, _), record in zip(chunk, records):
                 if not valid_airtable_record(record) or record["fields"] != fields:
                     raise ValueError("Unverified Airtable upsert")

@@ -2244,6 +2244,10 @@ def airtable_connector(e):
                if r["email"] == "stamp@example.test"]
     assert stamped == [{"id": stamped[0]["id"], "email": "stamp@example.test",
                         "name": "Member 92", "updated_at": "2026-03-05T10:30:00Z"}]
+    stamp_marker = hashlib.sha256(b'["airtable.test","records","stamp-1"]').hexdigest()
+    [(saved,)] = destination(e, "SELECT payload FROM effects WHERE origin=? AND business_key=?",
+                             (AIRTABLE, "marker:" + stamp_marker))
+    assert json.loads(saved)["createdTime"] == "2026-03-05T10:30:00Z"
 
     # Auth at the vendor: a read-only PAT cannot upsert (403 surfaced
     # as a refusal) while reads still work.

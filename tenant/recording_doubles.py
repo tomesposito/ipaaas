@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 from database import connection
 import reference_connectors as reference
 from sandbox_connectors import (AIRTABLE, AIRTABLE_BASE, AIRTABLE_FIELDS, AIRTABLE_KEY_FIELD,
-                                AIRTABLE_PATH, AIRTABLE_TABLE, airtable_payload_digest,
+                                AIRTABLE_PATH, AIRTABLE_TABLE, AIRTABLE_TRAVERSAL_LIMIT,
+                                airtable_payload_digest,
                                 GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
                                 HUBSPOT_CONTACT_PROPERTIES, hubspot_stamp_key, REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
@@ -787,7 +788,20 @@ def airtable_universe(db):
     list could expose only the current marker)."""
     records = [json.loads(raw) for (raw,) in db.execute(
         "SELECT payload FROM source_rows WHERE origin=? AND resource='records' ORDER BY seq", (AIRTABLE,))]
+    # A seeded record may itself carry binding history (a record the
+    # connector wrote before this fixture was seeded): that history
+    # is the starting point for its email, and the ledger's entries
+    # append to it — never replace it.
     history = {}
+    for record in records:
+        raw_history = record["fields"].get("ErrandEffectHistory")
+        if raw_history:
+            try:
+                seeded = json.loads(raw_history)
+            except ValueError:
+                seeded = []
+            if isinstance(seeded, list):
+                history[record["fields"]["Email"]] = seeded
     for (raw,) in db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                              "ORDER BY rowid", (AIRTABLE,)):
         saved = json.loads(raw)
@@ -909,6 +923,34 @@ def airtable_upsert(db, body, media, preview):
         prior = latest.get(saved["fields"]["Email"])
         if prior is None or (stamp, rowid) > (prior[0], prior[1]):
             latest[saved["fields"]["Email"]] = (stamp, rowid, saved)
+    # Bindings a seeded record's own history attests, for markers
+    # the ledger has never seen: the connector may have written the
+    # record before this fixture existed, and its bindings are as
+    # real as ledger ones — a ride-along naming one must find it,
+    # and its currency is judged the same way.
+    seeded_bindings = {}
+    for record in universe:
+        raw_history = record["fields"].get("ErrandEffectHistory")
+        if not raw_history:
+            continue
+        try:
+            entries = json.loads(raw_history)
+        except ValueError:
+            entries = []
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("marker"):
+                    seeded_bindings.setdefault(entry["marker"],
+                                               (record["fields"]["Email"], entry.get("payload"), record))
+    # The traversal-limit guard, enforced inside this transaction
+    # (the adapter's projection is a snapshot; two writers must not
+    # each pass it and collectively strand the collection past the
+    # limit every later traversal enforces).
+    growth = len({item["fields"]["Email"] for item in data["records"]
+                  if item["fields"]["Email"] not in by_email})
+    if len(universe) + growth > AIRTABLE_TRAVERSAL_LIMIT:
+        return {"error": {"type": "TRAVERSAL_LIMIT",
+                          "message": "Collection would exceed the traversal limit"}}, 409
     # Validate the whole batch against the marker ledger and the
     # destination's current state before any insert: a conflict on a
     # later input must not leave earlier inputs committed.
@@ -922,7 +964,8 @@ def airtable_upsert(db, body, media, preview):
                               "message": "Conflicting occurrences in one batch"}}, 409
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                            "AND business_key=?", (AIRTABLE, "marker:" + marker)).fetchone()
-        if item.get("errand_require_existing") is True and not prior:
+        if item.get("errand_require_existing") is True and not prior \
+                and marker not in seeded_bindings:
             # A ride-along row asserts a binding the caller's
             # traversal already proved. If it is not in the ledger
             # now, it vanished after the traversal: refuse the whole
@@ -947,6 +990,31 @@ def airtable_upsert(db, body, media, preview):
                     return {"error": {"type": "CONFLICTING_EFFECT",
                                       "message": "Superseded effect for this key"}}, 409
             continue
+        if marker in seeded_bindings:
+            # A binding attested only by a seeded record's history:
+            # the email and the bound payload's digest must match,
+            # and the occurrence must still be what the destination
+            # holds (judged against the ledger's latest binding for
+            # the email if there is one, else the visible record).
+            email_h, digest_h, record_h = seeded_bindings[marker]
+            if email_h != fields["Email"] or digest_h != airtable_payload_digest(fields):
+                return {"error": {"type": "CONFLICTING_EFFECT",
+                                  "message": "Conflicting effect for this key"}}, 409
+            current = latest.get(fields["Email"])
+            if current is not None and current[2]["fields"]["ErrandEffect"] != marker:
+                held = {k: v for k, v in current[2]["fields"].items() if k != "ErrandEffect"}
+                offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
+                if held != offered and current[0] >= (hubspot_stamp_key(fields["Updated"]) or epoch):
+                    return {"error": {"type": "CONFLICTING_EFFECT",
+                                      "message": "Superseded effect for this key"}}, 409
+            elif current is None and record_h["fields"].get("ErrandEffect") != marker:
+                held = {k: v for k, v in record_h["fields"].items()
+                        if k not in ("ErrandEffect", "ErrandEffectHistory")}
+                offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
+                if held != offered:
+                    return {"error": {"type": "CONFLICTING_EFFECT",
+                                      "message": "Superseded effect for this key"}}, 409
+            continue
         current = by_email.get(fields["Email"])
         if current is not None and "ErrandEffect" in current["fields"] \
                 and current["fields"]["ErrandEffect"] != marker:
@@ -962,11 +1030,17 @@ def airtable_upsert(db, body, media, preview):
     results = []
     for item in data["records"]:
         fields = item["fields"]
-        key = "marker:" + fields["ErrandEffect"]
+        marker = fields["ErrandEffect"]
+        key = "marker:" + marker
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='records' "
                            "AND business_key=?", (AIRTABLE, key)).fetchone()
         if prior:
             results.append(json.loads(prior[0]))
+            continue
+        if marker in seeded_bindings:
+            _, _, record_h = seeded_bindings[marker]
+            results.append({"id": record_h["id"], "createdTime": record_h["createdTime"],
+                            "fields": fields})
             continue
         existing = by_email.get(fields["Email"])
         if existing is not None:
@@ -977,8 +1051,13 @@ def airtable_upsert(db, body, media, preview):
             # separate preview chunks cannot see each other's
             # would-be records: derive the would-be id from the
             # email, so every chunk of one preview agrees and no two
-            # new emails collide. Dispatch assigns the numeric id.
-            record = {"id": "recp" + hashlib.sha256(fields["Email"].encode()).hexdigest()[:10],
+            # new emails collide, suffixing past any id the collection
+            # already holds. Dispatch assigns the numeric id.
+            would_be = "recp" + hashlib.sha256(fields["Email"].encode()).hexdigest()[:10]
+            taken = {record["id"] for record in universe} | {r["id"] for r in results}
+            while would_be in taken:
+                would_be += "x"
+            record = {"id": would_be,
                       "createdTime": airtable_created(fields["Updated"]), "fields": fields}
         else:
             next_suffix += 1
