@@ -744,15 +744,26 @@ def valid_hubspot_object(resource, obj):
         # effected contact whose current marker it contains.
         history = obj["errand_effect_history"]
         if resource != "contacts" or not isinstance(history, list) or not history \
-                or not all(isinstance(entry, dict) and set(entry) == {"marker", "payload"}
+                or not all(isinstance(entry, dict) and set(entry) == {"marker", "payload", "stamp"}
                            and isinstance(entry["marker"], str)
                            and HUBSPOT_MARKER.fullmatch(entry["marker"])
                            and isinstance(entry["payload"], str)
-                           and HUBSPOT_MARKER.fullmatch(entry["payload"]) for entry in history) \
+                           and HUBSPOT_MARKER.fullmatch(entry["payload"])
+                           and hubspot_stamp_key(entry["stamp"]) is not None for entry in history) \
                 or len({entry["marker"] for entry in history}) != len(history) \
                 or not isinstance(obj.get("properties"), dict) \
                 or obj["properties"].get("errand_effect") not in \
                 {entry["marker"] for entry in history}:
+            return False
+        # The visible occurrence must be the binding the merge
+        # rules expose: the winner by (stamp, binding order) over
+        # the history. A response presenting an older binding as
+        # current — its own original properties, its genuine marker,
+        # the complete history — contradicts the history it carries.
+        winner = max(range(len(history)),
+                     key=lambda i: (hubspot_stamp_key(history[i]["stamp"]), i))
+        if history[winner]["marker"] != obj["properties"].get("errand_effect") \
+                or history[winner]["stamp"] != obj["updatedAt"]:
             return False
     elif isinstance(obj.get("properties"), dict) and "errand_effect" in obj["properties"]:
         # An effected contact without its binding history is
@@ -945,18 +956,21 @@ def hubspot_search(send, email=None, marker_owners=None):
                                                and set(paging["next"]) == {"after"}
                                                and isinstance(paging["next"]["after"], str))):
             raise ValueError("Invalid HubSpot search page")
+        if total is None:
+            total = page["total"]
+            if total > HUBSPOT_SEARCH_LIMIT:
+                raise SearchCeiling("HubSpot search total exceeds the documented completeness limit")
+        elif page["total"] != total:
+            # The pinned total is checked before the ceiling
+            # indication: a collection that changed mid-traversal is
+            # drift, and drift refuses — it never falls back.
+            raise ValueError("HubSpot search total changed during traversal")
         if page.get("search_capped") is True:
             # Modeled aid, labeled like the list's collection_version:
             # the double marks a response whose paging stopped at the
             # search ceiling (HubSpot's real responses carry no such
             # field; the cap itself is the published behavior).
             raise SearchCeiling("HubSpot search total exceeds the documented completeness limit")
-        if total is None:
-            total = page["total"]
-            if total > HUBSPOT_SEARCH_LIMIT:
-                raise SearchCeiling("HubSpot search total exceeds the documented completeness limit")
-        elif page["total"] != total:
-            raise ValueError("HubSpot search total changed during traversal")
         if not results:
             if total == 0 and after is None and "paging" not in page:
                 return objects
@@ -1022,9 +1036,10 @@ def write_hubspot(rows, send):
     batch proceed. HubSpot's batch upsert carries no idempotency key,
     so the adapter owns the business-receipt guarantee: the receipt's
     SHA-256 travels as the errand_effect custom property, a replay
-    finds its own marker in the search results and never re-upserts,
-    and the same key under a changed payload or another email is a
-    conflict."""
+    finds its own marker in the search results and, on its own, never
+    re-upserts (in a mixed batch, bound rows ride along as flagged
+    inputs for transaction revalidation), and the same key under a
+    changed payload or another email is a conflict."""
     try:
         existing = hubspot_search(send)
     except SearchCeiling:

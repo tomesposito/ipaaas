@@ -467,7 +467,8 @@ def hubspot_universe(db, resource):
         bound = {k: v for k, v in saved["properties"].items() if k != "errand_effect"}
         history.setdefault(saved["email"], []).append(
             {"marker": saved["properties"]["errand_effect"],
-             "payload": hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()})
+             "payload": hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest(),
+             "stamp": saved["properties"]["hs_lastmodifieddate"]})
         # Several effects can share an email (one per business key);
         # the merged universe exposes the latest occurrence, chosen
         # deterministically by parsed instant, then by ledger
@@ -629,8 +630,16 @@ def hubspot_upsert(db, body, media, preview):
         prior = latest.get(saved["email"])
         if prior is None or (stamp, rowid) > (prior[0], prior[1]):
             latest[saved["email"]] = (stamp, rowid, saved)
+    seen_inputs = {}
     for item in data["inputs"]:
         props = item["properties"]
+        # Inputs are also validated against each other: one marker
+        # carrying two different occurrences inside a single call is
+        # a conflict, caught here — before any insert — not by the
+        # insertion pass re-reading its own writes.
+        previous = seen_inputs.setdefault(props["errand_effect"], (props["email"], props))
+        if previous != (props["email"], props):
+            return {"status": "error", "message": "Conflicting effect for this key"}, 409
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
                            "AND business_key=?", (HUBSPOT, "marker:" + props["errand_effect"])).fetchone()
         if item.get("errand_require_existing") is True and not prior:

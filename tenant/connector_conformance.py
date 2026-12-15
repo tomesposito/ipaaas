@@ -1589,6 +1589,35 @@ def hubspot_connector(e):
         else:
             raise AssertionError("HubSpot object drifted under a genuine marker accepted")
 
+    def superseded_as_current(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
+                and isinstance(value.get("results"), list):
+            results = []
+            for obj in value["results"]:
+                history = obj.get("errand_effect_history", [])
+                if len(history) >= 2:
+                    # Present the FIRST binding as the current object
+                    # (its own properties and marker, the complete
+                    # genuine history): the history itself contradicts
+                    # the presentation, because a later binding won.
+                    first = history[0]
+                    props = dict(obj["properties"], errand_effect=first["marker"],
+                                 hs_lastmodifieddate=first["stamp"])
+                    obj = dict(obj, properties=props, updatedAt=first["stamp"])
+                results.append(obj)
+            value = dict(value, results=results)
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", superseded_as_current):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "gate-9", "email": "g@example.test", "name": "Member 9",
+                   "updated_at": "2026-01-09"}])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("HubSpot search presenting a superseded binding as current accepted")
+
     def dropped_history(handler, value, code=200):
         if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
                 and isinstance(value.get("results"), list) \
