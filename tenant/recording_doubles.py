@@ -568,7 +568,15 @@ def hubspot_search(db, body, media):
         return error
     if hubspot_throttled(db, "search"):
         return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
-    universe = hubspot_universe(db, "contacts")
+    full_universe = hubspot_universe(db, "contacts")
+    # The same modeled snapshot fingerprint the list carries,
+    # computed over the FULL universe before filtering, so a
+    # filtered and an unfiltered search over the same state share
+    # one version — and any change to the collection between pages
+    # or between the fallback's separate searches changes it.
+    collection_version = hashlib.sha256(
+        json.dumps(full_universe, sort_keys=True).encode()).hexdigest()
+    universe = full_universe
     if email is not None:
         universe = [obj for obj in universe if obj["properties"]["email"] == email]
     limit, = db.execute("SELECT value FROM hubspot_meta WHERE key='search_limit'").fetchone()
@@ -577,6 +585,7 @@ def hubspot_search(db, body, media):
     if result is None:
         return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
     result["total"] = len(universe)
+    result["collection_version"] = collection_version
     if len(universe) > int(limit):
         # Modeled aid (HubSpot's real responses carry no such field):
         # marks that paging stopped at the search ceiling, so the
@@ -630,16 +639,22 @@ def hubspot_upsert(db, body, media, preview):
         prior = latest.get(saved["email"])
         if prior is None or (stamp, rowid) > (prior[0], prior[1]):
             latest[saved["email"]] = (stamp, rowid, saved)
-    seen_inputs = {}
+    seen_inputs, seen_emails = {}, {}
     for item in data["inputs"]:
         props = item["properties"]
         # Inputs are also validated against each other: one marker
         # carrying two different occurrences inside a single call is
         # a conflict, caught here — before any insert — not by the
-        # insertion pass re-reading its own writes.
+        # insertion pass re-reading its own writes. The same holds
+        # for one email carrying two different occurrences: the
+        # batch upsert commits one occurrence per email, so two is
+        # a conflict however the markers differ.
         previous = seen_inputs.setdefault(props["errand_effect"], (props["email"], props))
         if previous != (props["email"], props):
             return {"status": "error", "message": "Conflicting effect for this key"}, 409
+        previous_email = seen_emails.setdefault(props["email"], (props["errand_effect"], props))
+        if previous_email != (props["errand_effect"], props):
+            return {"status": "error", "message": "Conflicting occurrences for this email"}, 409
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
                            "AND business_key=?", (HUBSPOT, "marker:" + props["errand_effect"])).fetchone()
         if item.get("errand_require_existing") is True and not prior:

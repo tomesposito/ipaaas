@@ -947,20 +947,26 @@ def read_hubspot(resource, send):
     return dict(rows=rows, expected=len(rows))
 
 
-def hubspot_search(send, email=None, marker_owners=None):
+def hubspot_search(send, email=None, marker_owners=None, version_pin=None):
     """Traverse the contacts search API, optionally filtered to one
     email (an EQ filter group, as the vendor's search supports).
     Search declares a total on every page: the first page pins it, a
     restated total is drift, and the accumulated objects must
-    reconcile with it exactly. A total beyond the vendor's published
-    search ceiling can never reconcile — paging stops short of it —
-    so the traversal raises SearchCeiling instead of returning
-    unproven data."""
+    reconcile with it exactly. Every page also carries the modeled
+    collection_version (the same snapshot fingerprint as the list):
+    the first page pins it — or the caller's shared pin does, across
+    the fallback's separate filtered searches — and any change is
+    drift, so the evidence behind one write comes from one snapshot.
+    A total beyond the vendor's published search ceiling can never
+    reconcile — paging stops short of it — so the traversal raises
+    SearchCeiling instead of returning unproven data."""
     filter_groups = [] if email is None else [
         {"filters": [{"propertyName": "email", "operator": "EQ", "value": email}]}]
     objects, seen, after, total = [], {}, None, None
     if marker_owners is None:
         marker_owners = {}
+    if version_pin is None:
+        version_pin = {}
     effected = {}
     while True:
         body = {"filterGroups": filter_groups, "properties": list(HUBSPOT_CONTACT_PROPERTIES),
@@ -971,13 +977,17 @@ def hubspot_search(send, email=None, marker_owners=None):
                             json.dumps(body), "application/json")
         results, paging = page.get("results"), page.get("paging")
         if type(page.get("total")) is not int or page["total"] < 0 or not isinstance(results, list) \
-                or not set(page) <= {"total", "results", "paging", "search_capped"} \
+                or not set(page) <= {"total", "results", "paging", "search_capped", "collection_version"} \
+                or not (isinstance(page.get("collection_version"), str)
+                        and HUBSPOT_MARKER.fullmatch(page["collection_version"])) \
                 or ("search_capped" in page and page["search_capped"] is not True) \
                 or ("paging" in page and not (isinstance(paging, dict) and set(paging) == {"next"}
                                                and isinstance(paging["next"], dict)
                                                and set(paging["next"]) == {"after"}
                                                and isinstance(paging["next"]["after"], str))):
             raise ValueError("Invalid HubSpot search page")
+        if version_pin.setdefault("version", page["collection_version"]) != page["collection_version"]:
+            raise ValueError("HubSpot collection changed during traversal")
         if total is None:
             total = page["total"]
             if total > HUBSPOT_SEARCH_LIMIT:
@@ -1074,9 +1084,9 @@ def write_hubspot(rows, send):
         # target whose own result set exceeds the ceiling still
         # refuses, through the same SearchCeiling.
         existing = []
-        shared_owners = {}
+        shared_owners, shared_pin = {}, {}
         for target in sorted({row["email"] for row in rows}):
-            existing.extend(hubspot_search(send, target, shared_owners))
+            existing.extend(hubspot_search(send, target, shared_owners, shared_pin))
     by_marker, by_email, by_id = {}, {}, {}
     for obj in existing:
         marker = obj["properties"].get("errand_effect")

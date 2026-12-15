@@ -1655,6 +1655,26 @@ def hubspot_connector(e):
         else:
             raise AssertionError("HubSpot contradictory effected objects for one email accepted")
 
+    search_pages = []
+
+    def search_version_drift(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/search" and isinstance(value, dict) \
+                and "collection_version" in value:
+            search_pages.append(1)
+            if len(search_pages) > 1:
+                value = dict(value, collection_version="f" * 64)
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", search_version_drift):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "ver-fresh", "email": "ver@example.test", "name": "Member 91",
+                   "updated_at": "2026-04-06"}])
+        except ValueError as err:
+            assert "collection changed" in str(err)
+        else:
+            raise AssertionError("HubSpot search snapshot change between pages accepted")
+
     def dropped_history(handler, value, code=200):
         if handler.path.startswith("/crm/v3/objects/contacts?") and isinstance(value, dict) \
                 and isinstance(value.get("results"), list) \
