@@ -123,6 +123,8 @@ List records and upsert records in a base. Auth: personal access token scoped pe
 A catalog page in the repo (`docs/CONNECTORS.md`, linked from the README) listing every library connector: operations, effect classes, auth shape, the quirks it absorbs, and its verification label. The weekly persona & journey loop gains J-Library: the tenant owner asks for a job on a library connector and it runs off the shelf, end to end.
 *Acceptance:* the catalog lists C-01 to C-06 with no claim beyond their labels; J-Library is added to the persona journey set and the weekly loop's journey list; README links the catalog.
 
+**Phase 4 complete and published, Dec 15, 2026** (C-01..C-07, issues #16–#22, all closed).
+
 ## Parked / out of queue
 
 - Hosted controller, any paid layer — ruled out for v1 (D-07). Not a build item.
