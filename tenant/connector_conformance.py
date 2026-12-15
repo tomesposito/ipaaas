@@ -2285,6 +2285,16 @@ def airtable_connector(e):
              [{"key": "scope-1", "email": "scope@example.test", "name": "Member 91",
                "updated_at": "2026-03-02"}])
     assert call("dispatch", grants, "crm", "GET")["expected"] == 17
+    # Rotation replaces the token, never the grant: rotating while
+    # the PAT is read-only leaves it read-only (the write is still
+    # refused, reads still work) until the grant is widened
+    # explicitly, as it is below for the remaining checks.
+    e.broker.rotate_airtable()
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "scope-1", "email": "scope@example.test", "name": "Member 91",
+               "updated_at": "2026-03-02"}])
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 17
     with connection(e.broker.fixture) as db:
         db.execute("UPDATE airtable_access SET scopes='data.records:read data.records:write'")
 

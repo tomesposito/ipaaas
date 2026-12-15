@@ -60,6 +60,14 @@ class Broker:
                         return self.reply({}, 403)
                 if host in reference.ORIGINS:
                     return reference.serve(self, broker.fixture, host, self.command)
+                # The legacy fixture's surface is the methods it
+                # always had — reads on the crm side, posts on the
+                # warehouse side. A new method handler (PATCH, added
+                # for Airtable) must not widen it: a PATCH to /leads
+                # is refused, never processed as a lead write.
+                if (name == "crm" and self.command != "GET") \
+                        or (name == "warehouse" and self.command != "POST"):
+                    return self.reply({}, 403)
                 if host != HOSTS[name] or self.path != "/leads":
                     return self.reply({}, 403)
                 with connection(broker.fixture) as db:
@@ -129,9 +137,13 @@ class Broker:
     def revoke_airtable(self):
         # Revocation establishes the same final state regardless of
         # which records already exist, as with Stripe: the vault key,
-        # the verifier, and the modeled scope grant all go.
+        # the verifier, and the modeled scope grant all go. The
+        # grant table is the double's schema, created on first use;
+        # revoking before any enrollment must still succeed, so the
+        # table is ensured here first.
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            db.execute("CREATE TABLE IF NOT EXISTS fixture.airtable_access(origin PRIMARY KEY, scopes)")
             db.execute("DELETE FROM keys WHERE name=?", (sandbox.AIRTABLE,))
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.AIRTABLE,))
             db.execute("DELETE FROM fixture.airtable_access WHERE origin=?", (sandbox.AIRTABLE,))
@@ -253,8 +265,18 @@ class Broker:
                            (name, " ".join(sorted(sandbox.HUBSPOT_SCOPES)), time.time() + 3600,
                             refresh_hash))
             if name == sandbox.AIRTABLE:
+                # Rotation replaces the token, never the grant: a
+                # PAT enrolled (or since narrowed) as read-only stays
+                # read-only across rotation — widening the grant is
+                # an explicit act, not a side effect of rotating.
+                scopes = " ".join(sorted(sandbox.AIRTABLE_SCOPES))
+                if rotate:
+                    existing = db.execute("SELECT scopes FROM fixture.airtable_access WHERE origin=?",
+                                          (name,)).fetchone()
+                    if existing and isinstance(existing[0], str) and existing[0]:
+                        scopes = existing[0]
                 db.execute("INSERT OR REPLACE INTO fixture.airtable_access VALUES (?,?)",
-                           (name, " ".join(sorted(sandbox.AIRTABLE_SCOPES))))
+                           (name, scopes))
 
     def connected(self):
         with connection(self.vault) as db:
