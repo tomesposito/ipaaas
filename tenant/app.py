@@ -232,7 +232,9 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                          f'<p>Agent {escape(health["state"])} · {health["incidents"]} paused incidents · '
                          f'{health["waits"]} approvals expiring within an hour · '
                          f'{"dispatcher online" if health["active"] else "dispatch inhibited or stale"}</p></div>')
-                content = (f'<div class="layout"><div class="sidebar"><nav>{links}</nav>{panel}</div>'
+                content = (f'<div class="layout"><div class="sidebar"><nav>{links}</nav>{panel}'
+                           '<div class="health"><p><a href="https://tomesposito.github.io/ipaaas/help/" '
+                           'target="_blank" rel="noopener">Help</a></p></div></div>'
                            f'<main>{body}</main></div>')
             page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
                     '<title>Errand — Tenant workspace</title><link rel="icon" type="image/svg+xml" href="'
