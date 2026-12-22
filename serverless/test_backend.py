@@ -1,0 +1,176 @@
+"""Run after build.py --jobs-only. No AWS connection or vendor account required."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import sys
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from cryptography.exceptions import InvalidTag
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tenant"))
+import backend
+from broker import HOSTS
+from engine import ASK
+from state import Conflict, Store, WorkspaceFull
+
+
+class MemoryTable:
+    class exceptions:
+        class ConditionalCheckFailedException(Exception):
+            pass
+
+    def __init__(self):
+        self.items = {}
+        self.unavailable = False
+
+    def get_item(self, *, Key, **kwargs):
+        return {"Item": self.items.get(Key["id"]["S"])}
+
+    def put_item(self, *, Item, **kwargs):
+        if self.unavailable:
+            raise TimeoutError
+        key = Item["id"]["S"]
+        previous = self.items.get(key, {})
+        if key == "workspace":
+            expected = kwargs.get("ExpressionAttributeValues", {}).get(":old")
+            if expected != previous.get("revision"):
+                raise self.exceptions.ConditionalCheckFailedException
+        self.items[key] = Item
+
+
+class BackendTests(unittest.TestCase):
+    def setUp(self):
+        self.table = MemoryTable()
+        self.store = Store(self.table, "local", secrets.token_bytes(32))
+        self.store.initialize(300)
+        for scope in (patch.dict(os.environ, OWNER_ARN="owner", QUEUE_ARN="queue", QUEUE_URL="url"),
+                      patch.object(backend, "storage", return_value=self.store),
+                      patch.object(backend.boto3, "client")):
+            scope.start()
+            self.addCleanup(scope.stop)
+
+    def request(self, path, status=200, user="owner", **data):
+        method = "POST" if data else "GET"
+        event = {"requestContext": {"authorizer": {"iam": {"userArn": user}},
+                                    "http": {"method": method}}, "rawPath": path,
+                 "body": urlencode({"csrf": self.store.csrf, **data}) if data else ""}
+        response = backend.web(event, None)
+        self.assertEqual(response["statusCode"], status, path)
+        return response["body"]
+
+    def tick(self, message="tick"):
+        backend.worker({"Records": [{"eventSource": "aws:sqs", "eventSourceARN": "queue",
+                                     "body": message}]}, None)
+
+    @contextmanager
+    def transaction(self):
+        with self.store.load() as (workspace, revision):
+            with workspace.tx() as db:
+                yield db
+            self.store.save(workspace.root, revision)
+
+    def rows(self, query, database="registry.db"):
+        with self.store.load() as (workspace, _):
+            db = sqlite3.connect(workspace.root / database)
+            try:
+                return db.execute(query).fetchall()
+            finally:
+                db.close()
+
+    def approve(self, step):
+        [(ident,)] = self.rows("SELECT id FROM cards WHERE state='waiting' AND step='" + step + "'")
+        self.request("/resolve", 303, id=ident, action="approve")
+        return ident
+
+    def pin(self):
+        self.request("/ask", 303, ask=ASK)
+        self.approve("plan")
+        for name, host in HOSTS.items():
+            self.request("/connect", 303, name=name, host=host)
+        first = self.approve("first use")
+        self.tick("wake")
+        self.assertEqual(self.rows("SELECT count(*) FROM leads", "fixtures.db"), [(0,)])
+        self.request("/resolve", 409, id=first, action="approve")
+        self.assertIn("Approve & pin", self.request("/"))
+        self.approve("test")
+        self.approve("pin")
+
+    def test_delivery_after_failed_commit_and_duplicate_tick(self):
+        self.pin()
+        due = time.time() - 640  # two missed ticks plus a 40 second delay
+        with self.transaction() as db:
+            db.execute("UPDATE jobs SET next=?", (due,))
+        self.table.unavailable = True
+        with self.assertRaises(TimeoutError):
+            self.tick()
+        self.table.unavailable = False
+        self.assertFalse(self.rows("SELECT * FROM runs"))
+        self.assertFalse(self.rows("SELECT * FROM leads", "fixtures.db"))
+        self.tick()
+        self.tick()
+        self.assertEqual(self.rows("SELECT next FROM jobs"), [(due + 900,)])
+        [(status, counts, pin)] = self.rows("SELECT status,counts,pin FROM runs")
+        self.assertEqual(status, "complete")
+        self.assertEqual(json.loads(counts), dict(fetched=4, accepted=2, rejected=1, duplicates=1, committed=2))
+        self.assertEqual(self.rows("SELECT count(*) FROM leads", "fixtures.db"), [(2,)])
+        self.assertIn("scheduler active", self.request("/jobs"))
+        self.request("/manual", 303, job=1)
+        self.tick()
+        self.assertIn(("awaiting approval",), self.rows("SELECT status FROM runs"))
+        self.approve("effect")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.rows("SELECT status FROM runs"), [("complete",), ("complete",)])
+        self.request("/remove", 303, job=1, pin=pin, confirm="yes")
+        self.assertFalse(self.rows("SELECT * FROM jobs"))
+        self.assertFalse(self.rows("SELECT * FROM cards"))
+        self.assertIn("No pinned jobs yet", self.request("/jobs"))
+
+    def test_batched_triggers_and_revoked_pending_effect(self):
+        self.pin()
+        for _ in range(2):
+            self.request("/manual", 303, job=1)
+        self.tick()
+        self.assertEqual(self.rows("SELECT status FROM runs"), [("awaiting approval",)] * 2)
+        [(card,)] = self.rows("SELECT id FROM cards WHERE step='effect' LIMIT 1")
+        self.request("/resolve", 303, id=card, action="approve")
+        self.request("/revoke", 303, name="warehouse")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.rows("SELECT state FROM jobs"), [("paused",)])
+        self.assertFalse(self.rows("SELECT * FROM leads", "fixtures.db"))
+
+    def test_owner_boundary_and_queue(self):
+        self.request("/", 403, user="someone else")
+        self.request("/claim", 404, claim="unavailable")
+        self.request("/ask", 403, csrf="invalid", ask=ASK)
+        with self.assertRaises(ValueError):
+            self.tick("run arbitrary operation")
+        self.assertFalse(self.rows("SELECT * FROM jobs"))
+
+    def test_conflicts_never_overwrite_or_reinitialize(self):
+        with self.store.load() as (stale, revision):
+            with self.transaction() as db:
+                db.execute("UPDATE tenant SET interval=900")
+            with self.assertRaises(Conflict):
+                self.store.save(stale.root, revision)
+        with self.assertRaises(Conflict):
+            self.store.initialize(60)
+        self.assertEqual(self.rows("SELECT interval FROM tenant"), [(900,)])
+        with patch("state.MAX_ITEM", 20), self.assertRaises(WorkspaceFull):
+            with self.transaction() as db:
+                db.execute("UPDATE tenant SET interval=300")
+        self.assertEqual(self.rows("SELECT interval FROM tenant"), [(900,)])
+        self.table.items["workspace"]["revision"]["S"] = "tampered"
+        with self.assertRaises(InvalidTag):
+            self.tick()
+
+
+if __name__ == "__main__":
+    unittest.main()
