@@ -1,0 +1,177 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Errand personal workspace, IAM-only UI and queue-driven execution
+Parameters:
+  OwnerArn:
+    Type: String
+  StateTable:
+    Type: String
+  Bucket:
+    Type: String
+  Package:
+    Type: String
+Resources:
+  Failed:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+  Work:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 360
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt Failed.Arn
+        maxReceiveCount: 4
+
+  WebLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-web'
+      RetentionInDays: 7
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-worker'
+      RetentionInDays: 7
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Request
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt Work.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt WebLogs.Arn
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Dispatch
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt Work.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt WorkerLogs.Arn
+  WorkspaceAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: Workspace
+      Roles: [!Ref WebRole, !Ref WorkerRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem]
+            Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StateTable}'
+          - Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/workspace-key'
+
+  Web:
+    Type: AWS::Lambda::Function
+    DependsOn: WorkspaceAccess
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-web'
+      Role: !GetAtt WebRole.Arn
+      Runtime: python3.13
+      Architectures: [x86_64]
+      Code: {S3Bucket: !Ref Bucket, S3Key: !Ref Package}
+      Handler: backend.web
+      Timeout: 30
+      MemorySize: 512
+      ReservedConcurrentExecutions: 2
+      Environment:
+        Variables:
+          STATE_TABLE: !Ref StateTable
+          KEY_PARAMETER: !Sub '/${AWS::StackName}/workspace-key'
+          OWNER_ARN: !Ref OwnerArn
+          QUEUE_URL: !Ref Work
+  Endpoint:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt Web.Arn
+      AuthType: AWS_IAM
+
+  Worker:
+    Type: AWS::Lambda::Function
+    DependsOn: WorkspaceAccess
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-worker'
+      Role: !GetAtt WorkerRole.Arn
+      Runtime: python3.13
+      Architectures: [x86_64]
+      Code: {S3Bucket: !Ref Bucket, S3Key: !Ref Package}
+      Handler: backend.worker
+      Timeout: 60
+      MemorySize: 1024
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          STATE_TABLE: !Ref StateTable
+          KEY_PARAMETER: !Sub '/${AWS::StackName}/workspace-key'
+          QUEUE_ARN: !GetAtt Work.Arn
+  Consume:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt Work.Arn
+      FunctionName: !Ref Worker
+      BatchSize: 10
+  ClockRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default'
+      Policies:
+        - PolicyName: Tick
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt Work.Arn
+  Clock:
+    Type: AWS::Scheduler::Schedule
+    DependsOn: Consume
+    Properties:
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      ScheduleExpression: rate(1 minute)
+      Target:
+        Arn: !GetAtt Work.Arn
+        RoleArn: !GetAtt ClockRole.Arn
+        Input: tick
+        RetryPolicy: {MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 120}
+Outputs:
+  Url:
+    Value: !GetAtt Endpoint.FunctionUrl
+  FailureQueue:
+    Value: !Ref Failed

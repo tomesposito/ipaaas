@@ -14,7 +14,8 @@ import uuid
 import threading
 
 from broker import Broker, HOSTS
-from runtime import Host, Drift, Incomplete, build, digest, environment, verify
+import runtime
+from runtime import Drift, Incomplete, digest
 
 ASK = "Sync CRM leads to the warehouse, dedupe on email"
 SCHEMA = """
@@ -73,7 +74,8 @@ def init(root, interval):
 
 
 class Engine:
-    def __init__(self, root, model=None):
+    def __init__(self, root, model=None, *, execution=runtime):
+        self.execution = execution
         self.model = model
         self.root = root.resolve()
         self.objects = self.root / "objects"
@@ -86,7 +88,7 @@ class Engine:
             if self.broker is None:
                 self.broker = Broker(self.root)
             if self.host is None:
-                self.host = Host()
+                self.host = self.execution.Host()
 
 
     @contextmanager
@@ -114,7 +116,7 @@ class Engine:
         if not row or digest(json.loads(row[0])) != pin:
             raise ValueError("Invalid manifest")
         m = json.loads(row[0])
-        verify(self.objects, m)
+        self.execution.verify(self.objects, m)
         return m
 
     def card(self, db, job, step, data):
@@ -162,8 +164,8 @@ class Engine:
             with self.tx() as db:
                 db.execute("UPDATE tenant SET agent=?", (stage,))
         progress("writing")
-        artifact = build(self.objects, patch, progress)
-        m = dict(**artifact, name="CRM leads sync", language="Go / WASI", runtime=environment(),
+        artifact = self.execution.build(self.objects, patch, progress)
+        m = dict(**artifact, name="CRM leads sync", language="Go / WASI", runtime=self.execution.environment(),
                  connections=HOSTS, grants=["read crm.test/leads",
                     ("once " if snapshot["once_only"] else "")+"upsert warehouse.test/leads"],
                  schedule=snapshot["schedule"], schedule_seconds=86400 if snapshot["schedule"]=="daily 07:00 UTC" else interval,
@@ -366,6 +368,9 @@ class Engine:
                     self.finish_batch(db, key, m, rows, json.loads(effect["checkpoint"]).get("cursor"), receipt)
         return True
 
+    def reschedule(self, manifest, previous):
+        return next_fire(manifest, time.time())
+
     def dispatch(self):
         self.services()
         if self.resume_effect():
@@ -387,7 +392,7 @@ class Engine:
             db.execute("INSERT INTO runs VALUES (?,?,?,?,'claimed',NULL,NULL,0)",
                        (*key, j["pin"], m["artifact"]))
             if not event:
-                db.execute("UPDATE jobs SET next=? WHERE id=?", (next_fire(m, time.time()), j["id"]))
+                db.execute("UPDATE jobs SET next=? WHERE id=?", (self.reschedule(m, j["next"]), j["id"]))
         start = time.monotonic()
         counts = {}
         batch = None

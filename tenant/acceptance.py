@@ -194,18 +194,23 @@ def drill(base):
         time.sleep(1.3)
         assert not eligible(recovered,authority)
         assert query("SELECT COUNT(*) FROM runs", path=recovered) == before
+        completed = "SELECT COUNT(*) FROM runs WHERE status='complete'"
+        before_activation = query(completed, path=recovered)
         activate(recovered,authority)
         until(lambda: time.time()-(recovered/"heartbeat").stat().st_mtime < 1)
         assert not eligible(root,authority)
-        until(lambda: query("SELECT COUNT(*) FROM runs",path=recovered) > before)
+        # This probe tests an idle dispatcher restart. A newly inserted run
+        # can still be claimed. Killing it mid-write must pause the job as
+        # effect unknown, which would prevent the next scheduled occurrence.
+        until(lambda: query(completed, path=recovered) > before_activation)
         def worker_pid():
             children = Path(f"/proc/{standby.pid}/task/{standby.pid}/children").read_text().split()
             return int(children[0]) if children else None
         old_pid = until(worker_pid)
         os.kill(old_pid, signal.SIGKILL)
         until(lambda: worker_pid() and worker_pid()!=old_pid)
-        after_restart = query("SELECT COUNT(*) FROM runs WHERE status='complete'", path=recovered)
-        until(lambda: query("SELECT COUNT(*) FROM runs WHERE status='complete'",path=recovered)>after_restart)
+        after_restart = query(completed, path=recovered)
+        until(lambda: query(completed, path=recovered) > after_restart)
         stop(standby)
         m = json.loads(query("SELECT manifest FROM versions WHERE pin=?",(pin2,),path=recovered)[0][0])
         (recovered/"objects"/m["artifact"]).write_bytes(b"corrupt")

@@ -203,6 +203,23 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
         author = threading.Thread(target=agent, daemon=True)
         author.start()
 
+    class Server(ThreadingHTTPServer):
+        def server_close(self):
+            closing.set()
+            if not offline:
+                author.join()
+            super().server_close()
+
+    handler = tenant_handler(engine, token, authority=authority, offline=offline,
+                             vm_identity=vm_identity, session=session, login_csrf=login_csrf)
+    return Server(("127.0.0.1", port), handler)
+
+
+def tenant_handler(engine, token, *, authority=None, offline=False, vm_identity=None,
+                   session=None, login_csrf=None, scheduled=None):
+    """Share Chat, Jobs, Keys and approval routes across the two transports."""
+    root = engine.root
+
     class UI(BaseHTTPRequestHandler):
         def form(self, route, content):
             return (f'<form method="post" action="/{route}"><input type="hidden" name="csrf" '
@@ -227,11 +244,16 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                     summary, dot = "Attention needed", "warn"
                 else:
                     summary, dot = "Healthy", "ok"
+                dispatch = "dispatcher online" if health["active"] else "dispatch inhibited or stale"
+                if scheduled is not None:
+                    dispatch = "serverless · " + ("scheduler active" if scheduled else "scheduler heartbeat overdue")
                 panel = (f'<div class="health"><p><span class="dot {dot}"></span>'
                          f'<strong>Health: {escape(summary)}</strong></p>'
                          f'<p>Agent {escape(health["state"])} · {health["incidents"]} paused incidents · '
                          f'{health["waits"]} approvals expiring within an hour · '
-                         f'{"dispatcher online" if health["active"] else "dispatch inhibited or stale"}</p></div>')
+                         f'{dispatch}</p></div>')
+                if scheduled is not None:
+                    panel += '<p>Personal workspace · Test connections only</p>'
                 content = (f'<div class="layout"><div class="sidebar"><nav>{links}</nav>{panel}</div>'
                            f'<main>{body}</main></div>')
             page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
@@ -245,6 +267,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
             self.wfile.write(page)
 
         def allowed(self):
+            port = self.server.server_port
             return self.headers.get("Host") in {f"127.0.0.1:{port}", f"localhost:{port}"}
 
         def owner(self):
@@ -280,7 +303,8 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                     cards = db.execute("SELECT * FROM cards ORDER BY rowid DESC").fetchall()
                     waits = sum(c["state"]=="waiting" and time.time()<c["expiry"]<time.time()+3600 for c in cards)
                     try:
-                        active = eligible(root, authority) and time.time()-(root/"heartbeat").stat().st_mtime<4
+                        active = scheduled if scheduled is not None else (
+                            eligible(root, authority) and time.time()-(root/"heartbeat").stat().st_mtime<4)
                     except OSError:
                         active = False
                     state = "offline" if offline else db.execute("SELECT agent FROM tenant").fetchone()[0]
@@ -349,6 +373,8 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                         # inside the job (S-02) as a table in its details.
                         body += "<h1>Jobs</h1>"
                         pinned = [j for j in jobs if j["pin"]]
+                        if scheduled is not None and not pinned:
+                            body += '<p>No pinned jobs yet. <a href="/">Plan and test a job in Chat</a>.</p>'
                         if pinned:
                             rows = ""
                             details = ""
@@ -397,6 +423,13 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                                        f'</tr></thead><tbody>{run_rows}</tbody></table></div>'
                                        if run_rows else "<p>No runs yet</p>")
                                     + "</details>")
+                                if scheduled is not None:
+                                    details += self.form("remove",
+                                        f'<input type="hidden" name="job" value="{j["id"]}">'
+                                        f'<input type="hidden" name="pin" value="{escape(j["pin"])}">'
+                                        '<label><input type="checkbox" name="confirm" value="yes" required>'
+                                        f' Delete job #{j["id"]}, its schedule and history</label> '
+                                        '<button class="danger">Delete job</button>')
                             body += ('<div class="tblwrap"><table class="tbl"><thead><tr><th>Job</th><th>Status</th>'
                                      '<th>Version / digest</th><th>Schedule</th><th>Last run</th><th>Receipts</th>'
                                      f'</tr></thead><tbody>{rows}</tbody></table></div>' + details)
@@ -539,6 +572,8 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
                     if set(data) != {"job","csrf"}:
                         return self.send_error(400)
                     engine.enqueue(int(data["job"]),secrets.token_hex(16),"manual")
+                elif self.path == "/remove" and scheduled is not None and data.get("confirm") == "yes":
+                    engine.remove(int(data["job"]), data["pin"])
                 elif self.path == "/connect":
                     engine.services()
                     engine.broker.connect(data["name"],data["host"])
@@ -564,16 +599,7 @@ def tenant_server(root, authority, port, offline=False, vm_identity=None):
             except (ValueError, KeyError, PermissionError) as exc:
                 self.display("<aside>"+escape(str(exc))+"</aside>",409)
 
-    class Server(ThreadingHTTPServer):
-        def server_close(self):
-            closing.set()
-            if not offline:
-                author.join()
-            super().server_close()
-
-    server = Server(("127.0.0.1",port), UI)
-    port = server.server_port
-    return server
+    return UI
 
 
 def serve(root, authority, port, offline=False):

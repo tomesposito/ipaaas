@@ -89,19 +89,22 @@ class Host:
         self.process = subprocess.Popen(["node", HERE / "host.mjs"], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={"PATH": os.defpath})
 
+    def invoke(self, path, artifact, folder, refs):
+        request = dict(path=str(path), hash=artifact, work=folder, refs=refs)
+        with self.lock:
+            self.process.stdin.write(json.dumps(request) + "\n")
+            self.process.stdin.flush()
+            if not select.select([self.process.stdout], [], [], 15)[0]:
+                self.process.kill()
+                raise RuntimeError("WASM timeout")
+            return json.loads(self.process.stdout.readline())["code"]
+
     def run(self, root, artifact, batch, refs, workload="contacts"):
         rows = batch["rows"]
         with tempfile.TemporaryDirectory(dir=root.parent) as folder:
             work = Path(folder)
             (work / "source.json").write_text(json.dumps(rows))
-            request = dict(path=str(root / artifact), hash=artifact, work=folder, refs=refs)
-            with self.lock:
-                self.process.stdin.write(json.dumps(request) + "\n")
-                self.process.stdin.flush()
-                if not select.select([self.process.stdout], [], [], 15)[0]:
-                    self.process.kill()
-                    raise RuntimeError("WASM timeout")
-                code = json.loads(self.process.stdout.readline())["code"]
+            code = self.invoke(root / artifact, artifact, folder, refs)
             if code == 42:
                 raise Drift()
             if code:

@@ -4,7 +4,9 @@
 
 Errand is an open source integration platform as an agentic service — iPaaS, with an agent for the errands. You describe the job you want in chat. The agent on your machine builds it, shows you the plan and a test run with real sample output, and pins the exact version you approved. From then on the job runs on schedule as compiled code, with no model in the loop. The agent wakes only for a new ask, an exception the job cannot handle, and a drift signal.
 
-Each tenant gets its own virtual machine. The controller that provisions it can start it, stop it, and roll out versions — and cannot see into it. Jobs, data, keys, and logs never leave the tenant's machine.
+The VM edition gives each tenant its own machine. The controller that provisions it can start it, stop it, and roll out versions. Jobs, data, keys, and logs stay on the tenant's machine.
+
+For our own AWS account, use the [personal serverless deployment](serverless/README.md). It runs the Chat, Jobs, and Keys workflow against synthetic CRM and warehouse fixtures on Lambda. The owner trusts the AWS account with workspace state. This mode has a different isolation and recovery model from the VM edition.
 
 Apache-2.0 · No hosted version · No paid layer in v1 · [Operator guide](docs/OPERATOR-GUIDE.md) · [Install report](https://github.com/tomesposito/ipaaas/issues/new)
 
@@ -23,7 +25,7 @@ Apache-2.0 · No hosted version · No paid layer in v1 · [Operator guide](docs/
 
 ![The plan card: reads, writes, transform, trigger, language, effects, and estimated cost, with Approve, Reject, and Change plan](docs/images/chat-plan.png)
 
-## One machine per tenant
+## VM edition — one machine per tenant
 
 ![Architecture: an owner, a lifecycle-only controller, one sovereign tenant VM holding the agent, scheduler, vault, and connector broker, and the source and destination systems](docs/images/architecture.svg)
 
@@ -51,6 +53,8 @@ Errand's claims are the ones its harnesses have passed, on synthetic data and te
 The first connectors were verified against local recording doubles and sandbox fixtures, not live vendor accounts. Vendor interoperability is still untested, and this page will say so until it isn't.
 
 ## Run it
+
+For the personal AWS workspace, follow the [serverless guide](serverless/README.md). The commands below are for the VM edition.
 
 From the repository root:
 
