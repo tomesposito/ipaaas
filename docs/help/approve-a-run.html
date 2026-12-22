@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approve a run · Help center · Errand</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --canvas: #EEF0F5;
+    --card: white;
+    --ink: #18223B;
+    --muted: #526078;
+    --border: #D5DBE8;
+    --link: #344BD4;
+    --success: #087A55;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --canvas: #18223B;
+      --card: #222E48;
+      --ink: #F4F6FC;
+      --muted: #B8C3DA;
+      --border: #43516E;
+      --link: #A9B6FF;
+      --success: #4ADE80;
+    }
+  }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 1rem/1.5 Inter, system-ui, sans-serif; }
+  h1, h2, h3, .brand, strong { margin: 0; font-family: Manrope, system-ui, sans-serif; line-height: 1.3; }
+  h1 { font-size: clamp(1.5rem, 4vw, 1.75rem); letter-spacing: -.025em; }
+  h2 { font-size: 1.25rem; margin: 1.75rem 0 .65rem; }
+  p { margin: 0 0 .65rem; }
+  a { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; color: var(--link); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; text-underline-offset: .2em; }
+  a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); }
+  .bar, main { max-width: 720px; margin: auto; padding: 0 20px; }
+  .bar, .brand, nav { display: flex; align-items: center; }
+  .bar { flex-wrap: wrap; justify-content: space-between; gap: 4px 24px; padding-block: 14px; }
+  .brand { gap: 16px; font-weight: 700; font-size: 1.1rem; }
+  picture { display: flex; padding-right: 16px; border-right: 1px solid var(--border); }
+  .brand img { width: 120px; height: auto; }
+  nav { gap: 24px; font-size: .94rem; }
+  main { padding-block: 32px 56px; }
+  .back { margin-bottom: 12px; }
+  .updated { color: var(--muted); font-size: .9rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 1rem; }
+  ol { margin: 0; padding-left: 1.4rem; }
+  ol li { margin-bottom: .65rem; }
+  ol li:last-child { margin-bottom: 0; }
+  figure { margin: .5rem 0 0; }
+  figure img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 8px; }
+  figcaption { color: var(--muted); font-size: .9rem; margin-top: 6px; }
+  .related a { display: flex; padding: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="../brand/logos/errand-reverse.svg">
+        <img src="../brand/logos/errand-primary.svg" alt="Errand">
+      </picture>
+      Help center
+    </div>
+    <nav>
+      <a href="../index.html">Errand home</a>
+      <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Operator guide</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <a class="back" href="index.html">← All guides</a>
+  <h1>Approve a run</h1>
+  <p>For anyone who runs jobs with Errand. When a job needs your say-so, a card waits in Chat. This guide shows you how to check the card and decide.</p>
+  <p class="updated">Last updated: <time datetime="2026-12-21">December 21, 2026</time></p>
+
+  <section>
+    <h2>Find the card</h2>
+    <div class="card">
+      <ol>
+        <li>Select Chat.</li>
+        <li>Find the card that says Awaiting approval.</li>
+        <li>Read the summary at the top of the card. It says what the job does, when it runs, what it may read and write, the estimated cost, and the checks it runs before anything is saved.</li>
+        <li>Read what the test did (1): how many records were fetched, accepted, rejected, counted as duplicates, and committed.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/approve-annotated.png" alt="The Chat screen with a card waiting for approval, its test results, and the Approve and pin and Reject buttons numbered">
+        <figcaption>A card waiting for approval. The numbered marks match the steps in this guide.</figcaption>
+      </figure>
+      <p>Nothing moves forward while a card waits. The job stays paused until you decide.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Check the exact version</h2>
+    <div class="card">
+      <ol>
+        <li>Look at the code number on the card (the manifest digest). It names the exact version you are about to approve.</li>
+        <li>Select Details on the card to see that version in full: the plan, the permissions, the sample records, and the counts.</li>
+        <li>Check the version in Details matches the code number on the card.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/approve-details.png" alt="The same card with Details open, showing the full version being approved">
+        <figcaption>Details open on the card. The full version sits under the same code number shown in the summary.</figcaption>
+      </figure>
+      <p>Approving always binds the version with that code number. If the job changes later, the new version gets a new number and waits for you again.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Decide</h2>
+    <div class="card">
+      <ol>
+        <li>To let it continue, select Approve &amp; pin (2). Some cards say Approve instead. Both mean the same thing for that step.</li>
+        <li>To stop it, select Reject (3). The step does not run, and the card shows Rejected.</li>
+        <li>To fix the request first, type what should change in the box under the card, then select Change plan. Errand prepares a new card for you to check.</li>
+      </ol>
+      <p>After you approve the last card for a job, the card shows Approved and the job runs with exactly the version you approved. You can see it under Jobs.</p>
+      <figure>
+        <img src="../help-28-screenshots/approve-pin.png" alt="The final card for the job, waiting for approval before the job goes live">
+        <figcaption>The final card for a new job. Approving it makes the job live on the version shown.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>When a card says Denied or Effect unknown</h2>
+    <div class="card">
+      <ol>
+        <li>If a card says Denied, the action was not allowed and did not happen. Check the permissions listed on the card and the connection it names, then try again or change the plan.</li>
+        <li>If a card says Effect unknown, Errand cannot confirm whether the action landed. Do not approve the same step again right away.</li>
+        <li>Check the destination first, or look under Jobs to see what was recorded. Once you know what landed, decide from there.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section>
+    <h2>Related guides</h2>
+    <div class="card related">
+      <a href="create-a-job.html">Create a job</a>
+      <a href="read-a-failure.html">Read a failure</a>
+      <a href="add-a-key.html">Add a key</a>
+    </div>
+  </section>
+</main>
+</body>
+</html>
