@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install Errand · Help center · Errand</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --canvas: #EEF0F5;
+    --card: white;
+    --ink: #18223B;
+    --muted: #526078;
+    --border: #D5DBE8;
+    --link: #344BD4;
+    --success: #087A55;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --canvas: #18223B;
+      --card: #222E48;
+      --ink: #F4F6FC;
+      --muted: #B8C3DA;
+      --border: #43516E;
+      --link: #A9B6FF;
+      --success: #4ADE80;
+    }
+  }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 1rem/1.5 Inter, system-ui, sans-serif; }
+  h1, h2, h3, .brand, strong { margin: 0; font-family: Manrope, system-ui, sans-serif; line-height: 1.3; }
+  h1 { font-size: clamp(1.5rem, 4vw, 1.75rem); letter-spacing: -.025em; }
+  h2 { font-size: 1.25rem; margin: 1.75rem 0 .65rem; }
+  p { margin: 0 0 .65rem; }
+  a { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; color: var(--link); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; text-underline-offset: .2em; }
+  a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); }
+  .bar, main { max-width: 720px; margin: auto; padding: 0 20px; }
+  .bar, .brand, nav { display: flex; align-items: center; }
+  .bar { flex-wrap: wrap; justify-content: space-between; gap: 4px 24px; padding-block: 14px; }
+  .brand { gap: 16px; font-weight: 700; font-size: 1.1rem; }
+  picture { display: flex; padding-right: 16px; border-right: 1px solid var(--border); }
+  .brand img { width: 120px; height: auto; }
+  nav { gap: 24px; font-size: .94rem; }
+  main { padding-block: 32px 56px; }
+  .back { margin-bottom: 12px; }
+  .updated { color: var(--muted); font-size: .9rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 1rem; }
+  ol { margin: 0; padding-left: 1.4rem; }
+  ol li { margin-bottom: .65rem; }
+  ol li:last-child { margin-bottom: 0; }
+  pre { background: var(--canvas); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; overflow-x: auto; font: .85rem/1.55 "IBM Plex Mono", ui-monospace, monospace; white-space: pre; }
+  figure { margin: .5rem 0 0; }
+  figure img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 8px; }
+  figcaption { color: var(--muted); font-size: .9rem; margin-top: 6px; }
+  .related a { display: flex; padding: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="../brand/logos/errand-reverse.svg">
+        <img src="../brand/logos/errand-primary.svg" alt="Errand">
+      </picture>
+      Help center
+    </div>
+    <nav>
+      <a href="../index.html">Errand home</a>
+      <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Operator guide</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <a class="back" href="index.html">← All guides</a>
+  <h1>Install Errand</h1>
+  <p>For the person setting Errand up on their own machine. At the end, Errand is installed, your workspace is claimed by you, and it is running.</p>
+  <p class="updated">Last updated: <time datetime="2026-12-21">December 21, 2026</time></p>
+
+  <section>
+    <h2>Check what you need</h2>
+    <div class="card">
+      <ol>
+        <li>Use an x86-64 Linux machine.</li>
+        <li>Have Python 3.12, Go 1.23, and Node 24 ready, with Go on your PATH.</li>
+        <li>Have OpenSSL ready, with libseccomp and Landlock ABI 3 available.</li>
+        <li>Keep at least 1 GiB of free space in your temporary folder for the install files and builds.</li>
+        <li>For the encrypted-volume exercises, also have QEMU, busybox-static, cpio, gocryptfs, and fusermount3 ready, and set <code>IPAAS_DRILL_KERNEL</code> to the full path of your kernel image.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section>
+    <h2>Get the install files</h2>
+    <div class="card">
+      <ol>
+        <li>Get the <code>platform.zip</code> file and the separate <code>install.py</code> installer.</li>
+        <li>Get the release number (<code>VERSION</code>) and the file fingerprint (<code>SHA-256</code>, called <code>DIGEST</code>) through a trusted channel that is separate from the zip file itself.</li>
+        <li>Open a shell in a fresh folder that holds those files.</li>
+        <li>Export the two values, and keep this shell open until you finish.</li>
+      </ol>
+      <pre>export VERSION=&lt;the release number you were given&gt;
+export DIGEST=&lt;the SHA-256 you were given&gt;</pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Install</h2>
+    <div class="card">
+      <ol>
+        <li>Run the installer. It checks the fingerprint before it unpacks anything, and it prints the folder it installed into.</li>
+        <li>Save that folder as <code>PLATFORM</code>.</li>
+        <li>Check that the control program is in place.</li>
+        <li>Run the installer a second time. It returns the same folder, so running it again is safe.</li>
+        <li>Record the install in your upgrade state file.</li>
+      </ol>
+      <pre>: "${VERSION:?set the initial release number}" "${DIGEST:?set the supplied SHA-256}"
+ROOT="$PWD/installed"
+PLATFORM=$(python3 -B install.py platform.zip "$DIGEST" "$ROOT")
+export ROOT PLATFORM
+test -f "$PLATFORM/tenant/controller.py"
+test "$(python3 -B install.py platform.zip "$DIGEST" "$ROOT")" = "$PLATFORM"
+python3 -B "$PLATFORM/tenant/upgrade_channel.py" init state.json "$PLATFORM" "$VERSION"</pre>
+      <p>Keep <code>state.json</code>, the <code>releases/</code> folder next to it, and this first installation together. Keep them outside your workspace data.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Claim your workspace</h2>
+    <div class="card">
+      <ol>
+        <li>When a workspace is set up for you, you receive an invitation in your mailbox.</li>
+        <li>Open the claim link in the invitation.</li>
+        <li>Check that the machine identity on the claim screen matches the one you were given (1).</li>
+        <li>Paste the one-time claim value from your invitation (2).</li>
+        <li>Choose your owner credential and type it in (3). This is the credential you will sign in with from now on.</li>
+        <li>Select Claim (4).</li>
+        <li>Save the recovery key the screen gives you somewhere safe. If you lose it, a locked workspace cannot be opened again.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/claim-annotated.png" alt="The claim screen with the machine identity, one-time claim value, owner credential, and Claim button numbered">
+        <figcaption>The claim screen. The numbered marks match the steps above. A claiming workspace can only be claimed once.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Sign in</h2>
+    <div class="card">
+      <ol>
+        <li>Open your workspace.</li>
+        <li>Type the owner credential you chose when you claimed it.</li>
+        <li>Select Sign in. You land in Chat, and your workspace is running.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/signin.png" alt="The owner sign in screen with a field for the owner credential and a Sign in button">
+        <figcaption>The sign in screen. The “Claim this tenant” link under the button takes you back to the claim screen.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Related guides</h2>
+    <div class="card related">
+      <a href="add-a-key.html">Add a key</a>
+      <a href="create-a-job.html">Create a job</a>
+      <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Operator guide: upgrades, backup, and restore</a>
+    </div>
+  </section>
+</main>
+</body>
+</html>

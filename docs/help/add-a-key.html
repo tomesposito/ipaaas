@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Add a key · Help center · Errand</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --canvas: #EEF0F5;
+    --card: white;
+    --ink: #18223B;
+    --muted: #526078;
+    --border: #D5DBE8;
+    --link: #344BD4;
+    --success: #087A55;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --canvas: #18223B;
+      --card: #222E48;
+      --ink: #F4F6FC;
+      --muted: #B8C3DA;
+      --border: #43516E;
+      --link: #A9B6FF;
+      --success: #4ADE80;
+    }
+  }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 1rem/1.5 Inter, system-ui, sans-serif; }
+  h1, h2, h3, .brand, strong { margin: 0; font-family: Manrope, system-ui, sans-serif; line-height: 1.3; }
+  h1 { font-size: clamp(1.5rem, 4vw, 1.75rem); letter-spacing: -.025em; }
+  h2 { font-size: 1.25rem; margin: 1.75rem 0 .65rem; }
+  p { margin: 0 0 .65rem; }
+  a { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; color: var(--link); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; text-underline-offset: .2em; }
+  a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); }
+  .bar, main { max-width: 720px; margin: auto; padding: 0 20px; }
+  .bar, .brand, nav { display: flex; align-items: center; }
+  .bar { flex-wrap: wrap; justify-content: space-between; gap: 4px 24px; padding-block: 14px; }
+  .brand { gap: 16px; font-weight: 700; font-size: 1.1rem; }
+  picture { display: flex; padding-right: 16px; border-right: 1px solid var(--border); }
+  .brand img { width: 120px; height: auto; }
+  nav { gap: 24px; font-size: .94rem; }
+  main { padding-block: 32px 56px; }
+  .back { margin-bottom: 12px; }
+  .updated { color: var(--muted); font-size: .9rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 1rem; }
+  ol { margin: 0; padding-left: 1.4rem; }
+  ol li { margin-bottom: .65rem; }
+  ol li:last-child { margin-bottom: 0; }
+  figure { margin: .5rem 0 0; }
+  figure img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 8px; }
+  figcaption { color: var(--muted); font-size: .9rem; margin-top: 6px; }
+  .related a { display: flex; padding: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="../brand/logos/errand-reverse.svg">
+        <img src="../brand/logos/errand-primary.svg" alt="Errand">
+      </picture>
+      Help center
+    </div>
+    <nav>
+      <a href="../index.html">Errand home</a>
+      <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Operator guide</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <a class="back" href="index.html">← All guides</a>
+  <h1>Add a key</h1>
+  <p>For anyone connecting Errand to a service. At the end, the connection shows as connected and Errand can use it in a job.</p>
+  <p class="updated">Last updated: <time datetime="2026-12-21">December 21, 2026</time></p>
+
+  <section>
+    <h2>Find your connection</h2>
+    <div class="card">
+      <ol>
+        <li>Select Keys.</li>
+        <li>Find the row for your service.</li>
+        <li>Check the Destination and Scope columns. They show where Errand will reach and what it may do there.</li>
+        <li>Check the Status column. A connection with no key yet says Not connected.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section>
+    <h2>Add the key</h2>
+    <div class="card">
+      <ol>
+        <li>Tick the box that says Confirm, followed by the destination name (1).</li>
+        <li>Select Create synthetic test key (2).</li>
+        <li>The Status column changes to Connected.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/keys-annotated.png" alt="The Keys screen with the Confirm box and the Create synthetic test key button numbered">
+        <figcaption>The Keys screen before a key is added. The numbered marks match the steps above.</figcaption>
+      </figure>
+      <p>The key itself never appears on this screen, and you never type it in. Errand keeps it out of sight and uses it only for the destination and scope in that row.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Check it worked</h2>
+    <div class="card">
+      <ol>
+        <li>Look at the Status column for your connection.</li>
+        <li>It should say Connected.</li>
+        <li>The row now offers Rotate key and Revoke key instead of the Confirm box.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/keys-after.png" alt="The Keys screen with the first connection showing Connected and Rotate key and Revoke key buttons">
+        <figcaption>The Keys screen after a key is added. The first connection is connected; the second is not connected yet.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Replace or remove a key</h2>
+    <div class="card">
+      <ol>
+        <li>Select Keys.</li>
+        <li>To replace a key with a fresh one, select Rotate key in that connection's row.</li>
+        <li>To disconnect a service, select Revoke key in its row. Jobs that use that connection cannot reach it until you add a key again.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section>
+    <h2>Related guides</h2>
+    <div class="card related">
+      <a href="install-errand.html">Install Errand</a>
+      <a href="create-a-job.html">Create a job</a>
+      <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/CONNECTORS.md">Connector library</a>
+    </div>
+  </section>
+</main>
+</body>
+</html>

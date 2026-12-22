@@ -89,6 +89,8 @@ The [B-04 evidence report](docs/WORKLOADS-B-04-REPORT.md) records the results fo
 
 Run `python3 tenant/connector_conformance.py` with the same prerequisites to exercise the generic REST/webhook, Slack-style directory and Stripe test-mode invoice-item connectors. The five cases use loopback recording doubles and locally generated credentials. See the [connector contract](docs/CONNECTOR-CONTRACT.md) for the supported operations and approval rules.
 
+The pre-built connector library — GitHub, Slack, Google Sheets, Stripe, HubSpot, and Airtable, each verified against a local double built from the vendor's published API, with live interoperability untested — is catalogued in [docs/CONNECTORS.md](docs/CONNECTORS.md), with operations, effect classes, auth shape, and the quirks each connector absorbs.
+
 ### Run the tenant skeleton
 
 Use Linux with Landlock ABI 3 or newer, libseccomp, Python 3.10+, Node 22+ and Go 1.23+ on PATH. The compiler uses an offline cache and the standard library. Run as a dedicated local account. Each initialized tenant needs its own private state directory. The fence authority must be outside the snapshot, shared by the original and any recovery candidate, with working exclusive file locks.

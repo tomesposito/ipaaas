@@ -60,6 +60,14 @@ class Broker:
                         return self.reply({}, 403)
                 if host in reference.ORIGINS:
                     return reference.serve(self, broker.fixture, host, self.command)
+                # The legacy fixture's surface is the methods it
+                # always had — reads on the crm side, posts on the
+                # warehouse side. A new method handler (PATCH, added
+                # for Airtable) must not widen it: a PATCH to /leads
+                # is refused, never processed as a lead write.
+                if (name == "crm" and self.command != "GET") \
+                        or (name == "warehouse" and self.command != "POST"):
+                    return self.reply({}, 403)
                 if host != HOSTS[name] or self.path != "/leads":
                     return self.reply({}, 403)
                 with connection(broker.fixture) as db:
@@ -92,6 +100,9 @@ class Broker:
             def do_POST(self):
                 self.handle_effect("warehouse")
 
+            def do_PATCH(self):
+                self.handle_effect("warehouse")
+
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -119,6 +130,23 @@ class Broker:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
             db.execute("DELETE FROM keys WHERE name=?", (name,))
             db.execute("DELETE FROM fixture.verifiers WHERE name=?", (name,))
+
+    def rotate_airtable(self):
+        self._enroll(sandbox.AIRTABLE, rotate=True)
+
+    def revoke_airtable(self):
+        # Revocation establishes the same final state regardless of
+        # which records already exist, as with Stripe: the vault key,
+        # the verifier, and the modeled scope grant all go. The
+        # grant table is the double's schema, created on first use;
+        # revoking before any enrollment must still succeed, so the
+        # table is ensured here first.
+        with connection(self.vault) as db:
+            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
+            db.execute("CREATE TABLE IF NOT EXISTS fixture.airtable_access(origin PRIMARY KEY, scopes)")
+            db.execute("DELETE FROM keys WHERE name=?", (sandbox.AIRTABLE,))
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.AIRTABLE,))
+            db.execute("DELETE FROM fixture.airtable_access WHERE origin=?", (sandbox.AIRTABLE,))
 
     def rotate_github(self):
         self._enroll(sandbox.GITHUB, rotate=True)
@@ -191,7 +219,7 @@ class Broker:
         addresses = {a[4][0] for a in answers}
         if addresses != {"127.0.0.1"}:
             raise PermissionError("Fixture DNS outside reserved loopback")
-        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB, sandbox.SHEETS, sandbox.HUBSPOT} else "Fixture "
+        prefix = "Bearer fixture-test-" if name in {sandbox.SLACK, sandbox.STRIPE, sandbox.GITHUB, sandbox.SHEETS, sandbox.HUBSPOT, sandbox.AIRTABLE} else "Fixture "
         secret = prefix + secrets.token_urlsafe(32)
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
@@ -236,6 +264,23 @@ class Broker:
                 db.execute("INSERT OR REPLACE INTO fixture.hubspot_access VALUES (?,?,?,?)",
                            (name, " ".join(sorted(sandbox.HUBSPOT_SCOPES)), time.time() + 3600,
                             refresh_hash))
+            if name == sandbox.AIRTABLE:
+                # Rotation replaces the token, never the grant: the
+                # existing per-base grant is preserved verbatim —
+                # read-only stays read-only, and an empty, missing,
+                # or malformed grant is never widened back to full
+                # scopes as a side effect of rotating. Widening is
+                # an explicit act. (No grant row at all: rotation
+                # mints none, and the double refuses cleanly.)
+                if rotate:
+                    existing = db.execute("SELECT scopes FROM fixture.airtable_access WHERE origin=?",
+                                          (name,)).fetchone()
+                    if existing is not None:
+                        db.execute("INSERT OR REPLACE INTO fixture.airtable_access VALUES (?,?)",
+                                   (name, existing[0]))
+                else:
+                    db.execute("INSERT OR REPLACE INTO fixture.airtable_access VALUES (?,?)",
+                               (name, " ".join(sorted(sandbox.AIRTABLE_SCOPES))))
 
     def connected(self):
         with connection(self.vault) as db:
@@ -308,6 +353,10 @@ class Broker:
                 if not isinstance(rows, list) or not rows or not all(
                         sandbox.valid_hubspot_write(row) for row in rows):
                     raise PermissionError("Unclassified HubSpot fields")
+            elif adapter and host == sandbox.AIRTABLE:
+                if not isinstance(rows, list) or not rows or not all(
+                        sandbox.valid_airtable_write(row) for row in rows):
+                    raise PermissionError("Unclassified Airtable fields")
             elif adapter:
                 if not isinstance(rows, list) or not all(sandbox.valid_contact(row) for row in rows):
                     raise PermissionError("Unclassified webhook fields")
@@ -332,6 +381,13 @@ class Broker:
                         raise PermissionError("Once grant parameters differ")
                     db.execute("UPDATE cards SET state='spent' WHERE id=?",(once,))
         def send(method, path, body=None, content_type=None, replay_key=None):
+            # The execution identity is re-checked on every wire
+            # attempt, not only at request entry: a long Retry-After
+            # wait (the vendor's documented cooldown is 30s, and two
+            # can span the identity's 60s) must not let a retry go
+            # out under an identity that has already expired.
+            if time.monotonic() > expiry:
+                raise PermissionError("Execution identity expired")
             headers = {"Host": host, "Authorization": token[0], "X-Fixture-Preview": str(int(lane=="build"))}
             if content_type:
                 headers["Content-Type"] = content_type
@@ -343,7 +399,25 @@ class Broker:
                 response = conn.getresponse()
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
-                if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS, sandbox.HUBSPOT}
+                if adapter and host == sandbox.AIRTABLE and response.status == 422 and method == "GET" \
+                        and "offset=" in path:
+                    # Not every Airtable 422 is an expired offset:
+                    # only a continuation refusal typed
+                    # LIST_RECORDS_ITERATOR_NOT_AVAILABLE (the
+                    # vendor's documented error for an iterator that
+                    # is no longer usable) is, and only on a call
+                    # that actually carried an offset. Any other 422
+                    # is a plain refusal — restarting the traversal
+                    # over it would loop pointlessly, and a PATCH
+                    # 422 is never StaleOffset at all.
+                    try:
+                        etype = json.loads(response.read()).get("error", {}).get("type")
+                    except ValueError:
+                        etype = None
+                    if etype == "LIST_RECORDS_ITERATOR_NOT_AVAILABLE":
+                        raise sandbox.StaleOffset("Airtable offset expired")
+                    raise ValueError("Test connector refused request (422)")
+                if adapter and response.status == 429 and (host in {sandbox.SLACK, sandbox.SHEETS, sandbox.HUBSPOT, sandbox.AIRTABLE}
                                                             or (host == sandbox.STRIPE and method == "GET")):
                     retry_after = response.getheader("Retry-After")
                     response.read()

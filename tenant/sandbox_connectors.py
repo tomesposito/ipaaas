@@ -14,6 +14,7 @@ STRIPE = "stripe.test"
 GITHUB = "github.test"
 SHEETS = "sheets.test"
 HUBSPOT = "hubspot.test"
+AIRTABLE = "airtable.test"
 PAIRS = (
     {"crm": REST, "warehouse": REST},
     {"crm": SLACK, "warehouse": REST},
@@ -24,6 +25,7 @@ PAIRS = (
     {"crm": SHEETS, "warehouse": SHEETS},
     {"crm": STRIPE, "warehouse": STRIPE},
     {"crm": HUBSPOT, "warehouse": HUBSPOT},
+    {"crm": AIRTABLE, "warehouse": AIRTABLE},
 )
 OPERATIONS = {
     ("crm", REST, "GET", "contacts"): "read",
@@ -44,7 +46,21 @@ OPERATIONS = {
     ("crm", HUBSPOT, "GET", "contacts"): "read",
     ("crm", HUBSPOT, "GET", "companies"): "read",
     ("warehouse", HUBSPOT, "POST", "contacts"): "upsert",
+    ("crm", AIRTABLE, "GET", "records"): "read",
+    ("warehouse", AIRTABLE, "POST", "records"): "upsert",
 }
+AIRTABLE_BASE = "appErrandFixture"
+AIRTABLE_TABLE = "Contacts"
+AIRTABLE_PATH = f"/v0/{AIRTABLE_BASE}/{AIRTABLE_TABLE}"
+AIRTABLE_KEY_FIELD = "Email"
+AIRTABLE_FIELDS = {"Name", "Email", "Updated"}
+AIRTABLE_READ_SCOPES = {"data.records:read"}
+AIRTABLE_WRITE_SCOPES = {"data.records:write"}
+AIRTABLE_SCOPES = AIRTABLE_READ_SCOPES | AIRTABLE_WRITE_SCOPES
+AIRTABLE_MAX_ATTEMPTS = 3
+AIRTABLE_MAX_RESTARTS = 3
+AIRTABLE_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
+AIRTABLE_BATCH_LIMIT = 10
 HUBSPOT_CONTACT_PROPERTIES = ("email", "firstname", "lastname", "hs_lastmodifieddate")
 HUBSPOT_COMPANY_PROPERTIES = ("name", "domain", "hs_lastmodifieddate")
 HUBSPOT_READ_SCOPES = {"crm.objects.contacts.read", "crm.objects.companies.read"}
@@ -94,6 +110,14 @@ class Throttled(ValueError):
     def __init__(self, retry_after):
         super().__init__(f"Vendor throttling: retry after {retry_after}s")
         self.retry_after = retry_after
+
+
+class StaleOffset(ValueError):
+    """The vendor refused a list offset as expired (HTTP 422
+    LIST_RECORDS_ITERATOR_NOT_AVAILABLE). Airtable offsets are opaque and expire; the
+    traversal restarts from the beginning rather than resuming
+    mid-way, so a stale offset is a retryable traversal event, not
+    data — bounded restarts, then a refusal."""
 
 
 def wire_key(receipt):
@@ -698,7 +722,7 @@ def hubspot_send(send, method, path, *args):
             time.sleep(min(err.retry_after, 2))
 
 
-HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?")
+HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z)?")
 
 
 class SearchCeiling(ValueError):
@@ -710,17 +734,29 @@ class SearchCeiling(ValueError):
 
 
 def hubspot_stamp_key(value):
-    """Ordering key for a canonical HubSpot timestamp: a plain date
-    (midnight UTC) or a full UTC timestamp ending in Z. Anything else
-    — a numeric offset, a naive time, a malformed string — is not a
-    canonical stamp and returns None, so string comparison can never
-    silently stand in for instant comparison."""
+    """Ordering key for a canonical timestamp: a plain date
+    (midnight UTC) or a full UTC timestamp ending in Z, with or
+    without fractional seconds (the vendor's own creation
+    timestamps carry milliseconds). Anything else — a numeric
+    offset, a naive time, a malformed string — is not a canonical
+    stamp and returns None, so string comparison can never
+    silently stand in for instant comparison. The key is the
+    (instant, fraction) pair: the fraction is the exact digit
+    string (trailing zeros stripped, empty for a whole second),
+    whose lexicographic order is the decimal order — no float,
+    no microsecond truncation, and no integer conversion, so
+    stamps differing only beyond microsecond precision, or with
+    absurdly many fractional digits, still order correctly."""
     if not isinstance(value, str) or not HUBSPOT_STAMP.fullmatch(value):
         return None
     try:
         if "T" in value:
-            return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            whole, dot, frac = value.partition(".")
+            if dot:
+                instant = datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                return instant, frac[:-1].rstrip("0")
+            return datetime.fromisoformat(value.replace("Z", "+00:00")), ""
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc), ""
     except ValueError:
         return None
 
@@ -1270,8 +1306,420 @@ def write_hubspot(rows, send):
     return {"committed": len(receipts), "receipts": receipts}
 
 
+def airtable_send(send, method, path, *args):
+    """One Airtable wire call with the rate-limit discipline: the base
+    limit (5 requests per second per base, published) arrives as HTTP
+    429 with Retry-After, classified as throttling, retried up to
+    AIRTABLE_MAX_ATTEMPTS total tries, then surfaced as Throttled.
+    The delay is honored in full — the vendor documents a 30-second
+    cooldown, and retrying inside it only spends the bounded
+    attempts against a window that has not reopened."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return send(method, path, *args)
+        except Throttled as err:
+            if attempt >= AIRTABLE_MAX_ATTEMPTS:
+                raise
+            time.sleep(err.retry_after)
+
+
+def valid_airtable_record(record):
+    """One record from an Airtable list or upsert reply. The shape is
+    exact: {id, createdTime, fields} with the table's fields (Name,
+    Email, Updated) plus the connector's own ErrandEffect field on
+    records it upserted; any other extra or missing field is drift."""
+    if not isinstance(record, dict) or set(record) != {"id", "createdTime", "fields"}:
+        return False
+    fields = record["fields"]
+    if not isinstance(record["id"], str) or not record["id"].startswith("rec") \
+            or not record["id"][3:].isalnum() or not record["id"][3:]:
+        return False
+    if hubspot_stamp_key(record["createdTime"]) is None \
+            or "T" not in str(record["createdTime"]):
+        return False
+    if not isinstance(fields, dict) or not {"Updated"} <= set(fields) \
+            or not set(fields) <= AIRTABLE_FIELDS | {"ErrandEffect", "ErrandEffectHistory"}:
+        return False
+    if not all(isinstance(v, str) for v in fields.values()):
+        return False
+    # The vendor omits empty cells from list responses: a record
+    # whose Email (or Name) is empty arrives without the field at
+    # all, and is normalized to the empty string at projection —
+    # only Updated, which dedupe and supersession order by, must
+    # always be present and canonical.
+    if not isinstance(fields.get("Name", ""), str) or not isinstance(fields.get("Email", ""), str) \
+            or hubspot_stamp_key(fields["Updated"]) is None:
+        return False
+    marker = fields.get("ErrandEffect")
+    if marker is not None and HUBSPOT_MARKER.fullmatch(marker) is None:
+        return False
+    history = fields.get("ErrandEffectHistory")
+    if history is not None:
+        # Modeled aid (Airtable records carry no such field; the
+        # double synthesizes it on list responses, in the same
+        # pattern as HubSpot's binding history in C-05): every marker
+        # ever bound for this record's email, in binding order, each
+        # with the digest of the payload it was bound to. Without it
+        # a list could expose only the current marker, and a
+        # historical binding's replay could never be told from a new
+        # occurrence. It is a JSON string because Airtable field
+        # values here are text. The history must be exact: string
+        # digests, no marker twice, the terminal entry naming the
+        # record's current marker, and the terminal entry's digest
+        # matching the payload the record actually holds — a history
+        # that contradicts its own record is drift, not evidence.
+        if marker is None:
+            return False
+        try:
+            entries = json.loads(history)
+        except ValueError:
+            return False
+        if not isinstance(entries, list) or not entries \
+                or any(not isinstance(entry, dict) or set(entry) != {"marker", "payload"}
+                       or not isinstance(entry["marker"], str)
+                       or not isinstance(entry["payload"], str)
+                       or HUBSPOT_MARKER.fullmatch(entry["marker"]) is None
+                       or HUBSPOT_MARKER.fullmatch(entry["payload"]) is None
+                       for entry in entries):
+            return False
+        if len({entry["marker"] for entry in entries}) != len(entries):
+            return False
+        if entries[-1]["marker"] != marker:
+            return False
+        if entries[-1]["payload"] != airtable_payload_digest(fields):
+            return False
+    return True
+
+
+def airtable_payload_digest(fields):
+    """Digest of an Airtable payload: the fields minus the marker
+    and the modeled history — what a binding in the history commits
+    to, and what a replay must match to be acknowledged from it."""
+    bound = {k: v for k, v in fields.items() if k not in ("ErrandEffect", "ErrandEffectHistory")}
+    return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
+
+
+def airtable_history(record):
+    raw = record["fields"].get("ErrandEffectHistory")
+    return json.loads(raw) if raw is not None else []
+
+
+def airtable_traversal(send):
+    """One full list traversal over offset pagination. Airtable lists
+    carry no declared total, so completeness is proven by the
+    traversal itself: a non-final page must be exactly full, no
+    continuation page may be empty, no record id may repeat, and the
+    double's modeled collection_version (a snapshot fingerprint of
+    the full ordered collection; Airtable's real list responses carry
+    no such field) is pinned on the first page and recomputed over
+    the accumulated records at the end, so a premature end or an
+    omitted record refuses. A stale offset raises StaleOffset."""
+    rows, seen, offset, version, pages = [], {}, None, None, 0
+    while True:
+        query = {"pageSize": PAGE_SIZE}
+        if offset is not None:
+            query["offset"] = offset
+        page = airtable_send(send, "GET", AIRTABLE_PATH + "?" + urlencode(query))
+        records, ver, nxt = page.get("records"), page.get("collection_version"), page.get("offset")
+        if not set(page) <= {"records", "offset", "collection_version"} \
+                or not isinstance(records, list) or not isinstance(ver, str) or not ver \
+                or (nxt is not None and (not isinstance(nxt, str) or not nxt)):
+            raise ValueError("Invalid Airtable page")
+        if version is None:
+            version = ver
+        elif ver != version:
+            raise ValueError("Airtable collection changed during traversal")
+        if not records:
+            if offset is None and nxt is None:
+                if hashlib.sha256(json.dumps([], sort_keys=True).encode()).hexdigest() != version:
+                    raise ValueError("Airtable collection changed during traversal")
+                return [], version
+            raise ValueError("Empty Airtable page during traversal")
+        if len(records) > PAGE_SIZE or (nxt is not None and len(records) != PAGE_SIZE):
+            raise ValueError("Invalid Airtable page size during traversal")
+        for record in records:
+            if not valid_airtable_record(record) \
+                    or (record["fields"].get("ErrandEffect") is not None
+                        and "ErrandEffectHistory" not in record["fields"]):
+                # A listed record carrying the connector's marker
+                # always carries its binding history (the double
+                # synthesizes it); a marker without one is drift.
+                raise ValueError("Invalid Airtable record")
+            prior = seen.get(record["id"])
+            if prior is not None:
+                if prior != record:
+                    raise ValueError("Airtable record changed during traversal")
+                raise ValueError("Duplicate Airtable record")
+            seen[record["id"]] = record
+            rows.append(record)
+            if len(rows) > AIRTABLE_TRAVERSAL_LIMIT:
+                raise ValueError("Airtable traversal exceeds limit")
+        if nxt is None:
+            if hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() != version:
+                raise ValueError("Airtable traversal does not reconcile with the collection version")
+            return rows, version
+        if nxt == offset:
+            raise ValueError("Invalid Airtable continuation")
+        offset = nxt
+        pages += 1
+        if pages > 1024:
+            raise ValueError("Invalid Airtable continuation")
+
+
+def airtable_records(send):
+    """List records with the expired-offset discipline: offsets are
+    opaque and expire, and a stale offset restarts the traversal from
+    the beginning — it never resumes mid-way, so the records returned
+    always come from one complete traversal and each appears once.
+    Restarts are bounded; repeated expiry is a refusal. Returns the
+    records and the traversal's pinned collection version."""
+    restarts = 0
+    while True:
+        try:
+            return airtable_traversal(send)
+        except StaleOffset:
+            restarts += 1
+            if restarts > AIRTABLE_MAX_RESTARTS:
+                raise ValueError("Airtable offset expired repeatedly during traversal")
+
+
+def read_airtable(send):
+    records, _version = airtable_records(send)
+    # Dedupe by the declared key field (Email) on read, as with the
+    # HubSpot contacts read: the latest Updated wins, ties go to the
+    # record served later in the traversal. A record with no email
+    # has no dedupe key and is kept as served, for the job layer to
+    # reject.
+    winners = {}
+    for index, record in enumerate(records):
+        fields = record["fields"]
+        row = {"id": record["id"], "email": fields.get("Email", ""), "name": fields.get("Name", ""),
+               "updated_at": fields["Updated"]}
+        if not row["email"]:
+            winners[("row", index)] = (index, row)
+            continue
+        prior = winners.get(("email", row["email"]))
+        if prior is None or (hubspot_stamp_key(row["updated_at"]), index) \
+                >= (hubspot_stamp_key(prior[1]["updated_at"]), prior[0]):
+            winners[("email", row["email"])] = (index, row)
+    rows = [row for _, row in sorted(winners.values(), key=lambda entry: entry[0])]
+    return dict(rows=rows, expected=len(rows))
+
+
+def valid_airtable_write(row):
+    # Same canonical-name rule as HubSpot: the name is stored as one
+    # field here, but a non-canonical name would still make two
+    # different accepted rows project to look-alike payloads.
+    return (isinstance(row, dict) and set(row) == {"key", "email", "name", "updated_at"}
+            and all(isinstance(row[k], str) and row[k] for k in ("key", "email", "name", "updated_at"))
+            and row["name"] == " ".join(row["name"].split())
+            and "@" in row["email"] and hubspot_stamp_key(row["updated_at"]) is not None)
+
+
+def airtable_fields(row, marker):
+    return {"Name": row["name"], "Email": row["email"], "Updated": row["updated_at"],
+            "ErrandEffect": marker}
+
+
+def write_airtable(rows, send):
+    """Upsert records by the declared key field (Email), via PATCH
+    performUpsert. Airtable accepts no idempotency key, so the
+    adapter owns the business-receipt guarantee per the contract:
+    the receipt's SHA-256 travels as the ErrandEffect field, a
+    reconciled list traversal runs before any write, a replay finds
+    its own marker there and never re-upserts on its own, and the
+    same key under a changed payload or another email is a conflict.
+    A differing payload for an email this connector already wrote
+    lands only when strictly newer; a stale one is refused."""
+    if len(rows) > AIRTABLE_BATCH_LIMIT:
+        # The batch travels as one PATCH or not at all (see below):
+        # an oversized batch — fresh, replayed, or mixed — is
+        # refused whole before any wire call, traversal included.
+        raise ValueError("Airtable batch exceeds the per-request limit")
+    existing, version = airtable_records(send)
+    by_marker, by_email, by_id, history_owner = {}, {}, {}, {}
+    first_by_email, marked_by_email = {}, {}
+    for record in existing:
+        email = record["fields"].get("Email", "")
+        first_by_email.setdefault(email, record)
+        marker = record["fields"].get("ErrandEffect")
+        if marker is not None:
+            # One marker names one binding: the same marker on two
+            # records is a corrupted destination, never a replay to
+            # acknowledge from whichever record happens to be last.
+            if marker in by_marker:
+                raise ValueError("Conflicting sandbox effect")
+            by_marker[marker] = record
+            marked_by_email.setdefault(email, []).append(record)
+        for entry in airtable_history(record):
+            if entry["marker"] in history_owner \
+                    and history_owner[entry["marker"]] != email:
+                raise ValueError("Conflicting sandbox effect")
+            history_owner[entry["marker"]] = email
+        by_email.setdefault(email, record)
+        by_id[record["id"]] = record
+    # The vendor's upsert merges into the first record matching the
+    # key field, so a binding is unambiguous only when the email's
+    # sole marked record IS that first record. An email whose marked
+    # record sits behind an unmarked duplicate, or with two marked
+    # records, has no single current binding to judge a write
+    # against: rows for such an email are refused, never guessed.
+    ambiguous = {email for email, marked in marked_by_email.items()
+                 if len(marked) > 1 or marked[0] is not first_by_email[email]}
+    # The vendor's upsert itself refuses a key-field value that
+    # matches more than one record — there is no "first match wins"
+    # to merge into — so a row for a multiply-matched email is
+    # refused from the traversal, before any wire call, exactly as
+    # the vendor would refuse the PATCH.
+    matches = {}
+    for record in existing:
+        matches[record["fields"].get("Email", "")] = matches.get(record["fields"].get("Email", ""), 0) + 1
+    receipts, plan, acked = [], [], []
+    for row in rows:
+        if row["email"] in ambiguous:
+            raise ValueError("Conflicting sandbox effect")
+        if matches.get(row["email"], 0) > 1:
+            raise ValueError("Conflicting sandbox effect")
+        receipt = json.dumps([AIRTABLE, "records", row["key"]], separators=(",", ":"))
+        marker = wire_key(receipt)
+        fields = airtable_fields(row, marker)
+        found = by_marker.get(marker)
+        if found is not None:
+            visible = {k: v for k, v in found["fields"].items() if k != "ErrandEffectHistory"}
+            if visible != fields:
+                raise ValueError("Conflicting sandbox effect")
+            receipts.append(receipt)
+            acked.append((row, fields, receipt, found))
+            continue
+        if marker in history_owner:
+            # This key was bound before and is no longer the visible
+            # marker. Acknowledgment from the binding history needs
+            # both proofs: the offered payload is the one this key
+            # was bound to (its digest in the history), and that
+            # payload is still exactly what the record for this email
+            # holds. A marker bound under another email is a
+            # conflict outright.
+            if history_owner[marker] != row["email"]:
+                raise ValueError("Conflicting sandbox effect")
+            current = by_email[row["email"]]
+            entries = {entry["marker"]: entry["payload"] for entry in airtable_history(current)}
+            held = {k: v for k, v in current["fields"].items()
+                    if k not in ("ErrandEffect", "ErrandEffectHistory")}
+            offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
+            if entries.get(marker) != airtable_payload_digest(fields) or held != offered:
+                raise ValueError("Conflicting sandbox effect")
+            receipts.append(receipt)
+            acked.append((row, fields, receipt, current))
+            continue
+        current = by_email.get(row["email"])
+        if current is not None:
+            # Supersession is judged against whatever record the
+            # destination currently holds for the email, marked or
+            # not: a differing payload lands only when strictly
+            # newer, so a stale occurrence can never silently
+            # overwrite a fresher unmarked record either.
+            held = {k: v for k, v in current["fields"].items()
+                    if k not in ("ErrandEffect", "ErrandEffectHistory")}
+            offered = {k: v for k, v in fields.items() if k != "ErrandEffect"}
+            if held != offered and hubspot_stamp_key(row["updated_at"]) \
+                    <= hubspot_stamp_key(current["fields"]["Updated"]):
+                raise ValueError("Conflicting sandbox effect")
+        plan.append((row, fields, receipt))
+        receipts.append(receipt)
+    if plan:
+        projected = len(existing) + sum(1 for row, _, _ in plan if row["email"] not in by_email)
+        if projected > AIRTABLE_TRAVERSAL_LIMIT:
+            raise ValueError("Airtable collection would exceed the traversal limit")
+        # Already-bound rows ride along as flagged inputs whenever
+        # the batch also writes: on their own they need no wire call,
+        # but in a mixed batch the upsert transaction is the only
+        # place their continued currency can be revalidated — an
+        # occurrence superseded after the traversal must refuse the
+        # whole batch, not be acknowledged from stale results while
+        # the fresh rows commit around it. The whole batch — fresh
+        # rows and ride-alongs together — travels as ONE PATCH: the
+        # vendor offers no transaction spanning requests, so a batch
+        # split across calls could commit its early calls before a
+        # later one detects a stale ride-along. A batch whose
+        # combined size exceeds the vendor's 10-records-per-request
+        # limit is therefore refused whole, before any wire call.
+        combined = [(row, fields, receipt, False, bound) for row, fields, receipt, bound in acked] \
+            + [(row, fields, receipt, True, by_email.get(row["email"])) for row, fields, receipt in plan]
+        if len(combined) > AIRTABLE_BATCH_LIMIT:
+            raise ValueError("Airtable batch exceeds the per-request limit")
+        # Every input carries the identity of the record the
+        # traversal saw for its email (modeled precondition fields
+        # the vendor's upsert does not have; null when the traversal
+        # saw no record for the email): if that record's id or
+        # createdTime changed — or a record appeared — before the
+        # PATCH, the double refuses the whole call rather than
+        # committing fresh rows the adapter would then reject, or
+        # acknowledging a binding under a different record than the
+        # one the adapter verified.
+        # The PATCH carries the traversal's pinned collection
+        # version as a modeled precondition: the double recomputes
+        # it inside its transaction and refuses the whole call if
+        # the destination changed in any way since the traversal —
+        # a record deleted, replaced, introduced, or rebound — so
+        # no decision the adapter made from its snapshot can be
+        # acted on against a different destination state.
+        body = {"performUpsert": {"fieldsToMergeOn": [AIRTABLE_KEY_FIELD]},
+                "errand_collection_version": version,
+                "records": [dict({"fields": fields},
+                                 **({} if is_plan else {"errand_require_existing": True}),
+                                 errand_expected_id=bound["id"] if bound else None,
+                                 errand_expected_created=bound["createdTime"] if bound else None)
+                            for _, fields, _, is_plan, bound in combined]}
+        reply = airtable_send(send, "PATCH", AIRTABLE_PATH,
+                              json.dumps(body), "application/json",
+                              wire_key(json.dumps([r for _, _, r, _, _ in combined], separators=(",", ":"))))
+        records = reply.get("records")
+        created_ids, updated_ids = reply.get("createdRecords"), reply.get("updatedRecords")
+        # The vendor's upsert reply carries the created and updated
+        # record ids in their own arrays alongside the records: both
+        # must be present, disjoint, and together name exactly the
+        # returned records — a successful write whose reply cannot
+        # be reconciled is unverified, never committed on faith.
+        if not set(reply) <= {"records", "createdRecords", "updatedRecords"} \
+                or not isinstance(records, list) or len(records) != len(combined) \
+                or not isinstance(created_ids, list) or not isinstance(updated_ids, list) \
+                or not all(isinstance(i, str) for i in created_ids + updated_ids) \
+                or len(created_ids) != len(set(created_ids)) \
+                or len(updated_ids) != len(set(updated_ids)) \
+                or set(created_ids) & set(updated_ids) \
+                or set(created_ids) | set(updated_ids) != {r["id"] for r in records}:
+            raise ValueError("Unverified Airtable upsert")
+        assigned = {}
+        for (row, fields, _, is_plan, bound), record in zip(combined, records):
+            if not valid_airtable_record(record) or record["fields"] != fields:
+                raise ValueError("Unverified Airtable upsert")
+            # The classification must match the traversal: a row
+            # whose email the traversal saw is an update, a row for
+            # a new email is a creation, an acknowledged row is an
+            # update of the record it was judged against.
+            if is_plan and bound is None:
+                if record["id"] not in created_ids:
+                    raise ValueError("Unverified Airtable upsert")
+            elif record["id"] not in updated_ids:
+                raise ValueError("Unverified Airtable upsert")
+            prior = by_email.get(row["email"])
+            if prior is not None and (record["id"] != prior["id"]
+                                      or record["createdTime"] != prior["createdTime"]):
+                raise ValueError("Unverified Airtable upsert")
+            holder = by_id.get(record["id"])
+            if holder is not None and holder["fields"].get("Email", "") != row["email"]:
+                raise ValueError("Unverified Airtable upsert")
+            if assigned.setdefault(record["id"], row["email"]) != row["email"]:
+                raise ValueError("Unverified Airtable upsert")
+    return {"committed": len(receipts), "receipts": receipts}
+
+
 def request(host, method, resource, rows, after, send):
     if method == "GET":
+        if host == AIRTABLE:
+            return read_airtable(send)
         if host == GITHUB:
             return read_github(send)
         if host == SHEETS:
@@ -1300,6 +1748,22 @@ def request(host, method, resource, rows, after, send):
         if len({row["email"] for row in unique}) != len(unique):
             raise ValueError("Conflicting sandbox effect")
         return write_hubspot(unique, send)
+    if host == AIRTABLE:
+        # Validate the whole batch before any wire call, as with
+        # HubSpot: one key with two payloads is refused whole;
+        # identical duplicates collapse to one upserted row; a batch
+        # carries at most one occurrence per email (the upsert key),
+        # so the destination can never land two writes for one key
+        # field value that the adapter then has to disown.
+        unique = []
+        for row in rows:
+            if any(u["key"] == row["key"] and u != row for u in unique):
+                raise ValueError("Conflicting sandbox effect")
+            if all(u != row for u in unique):
+                unique.append(row)
+        if len({row["email"] for row in unique}) != len(unique):
+            raise ValueError("Conflicting sandbox effect")
+        return write_airtable(unique, send)
     if host == SHEETS:
         # Validate the whole batch before any wire call, as with Slack:
         # one key with two payloads is refused whole; identical duplicates

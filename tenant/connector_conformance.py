@@ -19,7 +19,8 @@ from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
-from sandbox_connectors import GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled
+from sandbox_connectors import (AIRTABLE, GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled,
+                                airtable_payload_digest, wire_key)
 from watchdog import activate
 
 
@@ -2019,6 +2020,455 @@ def hubspot_connector(e):
     return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second upsert POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (a total changed between pages refused with zero upsert calls; over the search ceiling a write and its replay succeeded through the per-email filtered fallback with one upsert POST, and a target email whose own filtered total exceeded the ceiling refused), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, equal-stamp key binding insertion-ordered with historical replays acknowledged from the binding history, an occurrence superseded inside the upsert transaction refused with its batch, a filtered search returning a foreign object refused, a non-canonical name refused at the broker, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total + non-canonical createdAt rejected"
 
 
+def airtable_connector(e):
+    grants = ["read airtable.test/records", "upsert airtable.test/records"]
+    members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
+    e.broker.connect_reference("crm", AIRTABLE)
+    e.broker.connect_reference("warehouse", AIRTABLE)
+
+    def record(row):
+        # Served the way the vendor serves: an empty cell is
+        # omitted from the record's fields entirely (rec4 has no
+        # Email), and creation timestamps carry fractional seconds
+        # (rec5) — the adapter must take both shapes as served.
+        fields = {"Name": "Member " + row["id"], "Updated": row["updated_at"]}
+        if row["email"]:
+            fields["Email"] = row["email"]
+        created = row["updated_at"] + ("T00:00:00.000Z" if row["id"] == "5" else "T00:00:00Z")
+        return {"id": "rec" + row["id"], "createdTime": created, "fields": fields}
+
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(AIRTABLE, "records", i, json.dumps(record(row)))
+                        for i, row in enumerate(members, 1)])
+
+    def call(lane, grant_set, ref, method, rows=None, resource="records"):
+        with e.broker.session(lane, 1, "c06", grant_set) as (identity, refs):
+            return e.broker.request(identity, refs[ref], AIRTABLE, method, rows, resource=resource)
+
+    def upsert_calls():
+        return destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='PATCH'
+                                 AND preview=0""", (AIRTABLE,))[0][0]
+
+    def get_calls():
+        return destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET'
+                                 AND preview=0""", (AIRTABLE,))[0][0]
+
+    # Reads: 5 seeded records over 3 offset pages, deduped by Email
+    # (rec2 supersedes rec1 for a@example.test; the empty-email record
+    # is kept for the job layer to reject).
+    batch = call("dispatch", grants, "crm", "GET")
+    assert batch["expected"] == 4 and [r["id"] for r in batch["rows"]] == ["rec2", "rec3", "rec4", "rec5"]
+    assert batch["rows"][0] == {"id": "rec2", "email": "a@example.test", "name": "Member 2",
+                                "updated_at": "2026-01-02"}
+    base = "/v0/appErrandFixture/Contacts"
+    assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
+                             ORDER BY rowid""", (AIRTABLE,)) == [
+        (f"{base}?pageSize=2",), (f"{base}?pageSize=2&offset=0%3A2",), (f"{base}?pageSize=2&offset=0%3A4",)]
+
+    # Grant and role separation at the broker, before any egress.
+    row = {"key": "sync-2", "email": "a@example.test", "name": "Member 2", "updated_at": "2026-01-02"}
+    with refused():
+        call("dispatch", grants, "crm", "POST", [row])
+    with refused():
+        call("dispatch", grants, "warehouse", "GET")
+    with refused():
+        call("dispatch", ["read airtable.test/records"], "warehouse", "POST", [row])
+    with refused():
+        call("dispatch", ["upsert airtable.test/records"], "crm", "GET")
+    assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='PATCH' AND preview=0",
+                       (AIRTABLE,)) == [(0,)]
+
+    # The reference sync workload's shape (B-04): read, dedupe, reject
+    # the empty-email row at the job layer, upsert the rest keyed on
+    # Email. A preview lands zero effects.
+    sync = [{"key": "sync-" + r["id"][3:], "email": r["email"], "name": r["name"],
+             "updated_at": r["updated_at"]} for r in batch["rows"] if r["email"]]
+    assert [r["key"] for r in sync] == ["sync-2", "sync-3", "sync-5"]
+    # The destination still holds two records for a@example.test
+    # (rec1 behind rec2): the vendor's upsert refuses a key-field
+    # value matching more than one record, so the sync is refused
+    # whole — in preview and dispatch alike, with no wire PATCH —
+    # until the duplicate is resolved. The fixture resolves it the
+    # way an operator would (the stale duplicate goes), and the
+    # sync below then runs against unique key-field values.
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", sync)
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Airtable upsert accepted a multiply-matched key field")
+    assert upsert_calls() == 0
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (AIRTABLE,)) == [(0,)]
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND resource='records' AND seq=1",
+                   (AIRTABLE,))
+    assert call("build", grants, "warehouse", "POST", sync)["committed"] == 3
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (AIRTABLE,)) == [(0,)]
+    first = call("dispatch", grants, "warehouse", "POST", sync)
+    assert first == {"committed": 3, "receipts": ['["airtable.test","records","sync-2"]',
+                                                  '["airtable.test","records","sync-3"]',
+                                                  '["airtable.test","records","sync-5"]']}
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(3,)]
+    assert upsert_calls() == 1
+    # A replay finds its markers in the reconciled list traversal and
+    # never reaches the double as a second PATCH.
+    assert call("dispatch", grants, "warehouse", "POST", sync) == first
+    assert upsert_calls() == 1
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(row, name="Changed Member")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Changed Airtable payload acknowledged")
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(row, email="other@example.test")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Airtable key replayed under another email")
+    clash = [{"key": "batch-1", "email": "e@example.test", "name": "Member 7",
+              "updated_at": "2026-01-07"},
+             {"key": "batch-1", "email": "f@example.test", "name": "Member 8",
+              "updated_at": "2026-01-08"}]
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", clash)
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Conflicting Airtable batch acknowledged")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(3,)]
+    dup = {"key": "batch-2", "email": "e@example.test", "name": "Member 7", "updated_at": "2026-01-07"}
+    assert call("dispatch", grants, "warehouse", "POST", [dup, dict(dup)]) == \
+        {"committed": 1, "receipts": ['["airtable.test","records","batch-2"]']}
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(4,)]
+    # One batch, one upsert key (email), differing payloads: refused
+    # whole before any wire call.
+    calls_now = upsert_calls()
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "twin-1", "email": "twin@example.test", "name": "Member 40",
+               "updated_at": "2026-01-24"},
+              {"key": "twin-2", "email": "twin@example.test", "name": "Member 40b",
+               "updated_at": "2026-01-25"}])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Two Airtable occurrences for one email acknowledged")
+    assert upsert_calls() == calls_now
+    # Supersession: a strictly newer occurrence for the same email
+    # updates the record; replaying the superseded key afterwards is
+    # a conflict; an identical payload under a new key is a new
+    # occurrence and is upserted so its key is durably bound.
+    v1 = {"key": "ver-1", "email": "k@example.test", "name": "Member 20", "updated_at": "2026-01-20"}
+    v2 = {"key": "ver-2", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
+    assert call("dispatch", grants, "warehouse", "POST", [v1])["committed"] == 1
+    assert call("dispatch", grants, "warehouse", "POST", [v2])["committed"] == 1
+    calls_now = upsert_calls()
+    try:
+        call("dispatch", grants, "warehouse", "POST", [v1])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Superseded Airtable occurrence re-applied")
+    assert upsert_calls() == calls_now
+    same = {"key": "ver-3", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
+    assert call("dispatch", grants, "warehouse", "POST", [same]) == \
+        {"committed": 1, "receipts": ['["airtable.test","records","ver-3"]']}
+    assert upsert_calls() == calls_now + 1
+    assert call("dispatch", grants, "warehouse", "POST", [same]) == \
+        {"committed": 1, "receipts": ['["airtable.test","records","ver-3"]']}
+    assert upsert_calls() == calls_now + 1
+    try:
+        call("dispatch", grants, "warehouse", "POST", [dict(same, email="elsewhere@example.test")])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Bound Airtable key reused under another email")
+    # A key whose binding was superseded by an identical payload
+    # under a new key is acknowledged from the binding history the
+    # list exposes — its data is exactly what the record still
+    # holds — with no further PATCH.
+    assert call("dispatch", grants, "warehouse", "POST", [v2]) == \
+        {"committed": 1, "receipts": ['["airtable.test","records","ver-2"]']}
+    assert upsert_calls() == calls_now + 1
+
+    # Expired offset mid-traversal: the traversal restarts from the
+    # beginning (never resumes mid-way) and the read still ends with
+    # each record once. The failed attempt costs a first page and the
+    # refused second page; the restart costs a full 3-page traversal
+    # (6 records in the universe by now).
+    gets_now = get_calls()
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE airtable_meta SET value='1' WHERE key='expire_next'")
+    batch = call("dispatch", grants, "crm", "GET")
+    assert batch["expected"] == 6 and len({r["id"] for r in batch["rows"]}) == 6
+    assert get_calls() == gets_now + 5
+    # Offsets that keep expiring refuse after bounded restarts.
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE airtable_meta SET value='99' WHERE key='expire_next'")
+    try:
+        call("dispatch", grants, "crm", "GET")
+    except ValueError as err:
+        assert "expired" in str(err)
+    else:
+        raise AssertionError("Endlessly expiring Airtable offsets accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE airtable_meta SET value='0' WHERE key='expire_next'")
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+
+    # Rate limits (the published 5-requests-per-second base limit,
+    # modeled as armed 429s): two refusals on the list are retried
+    # and the read completes; an unbounded arm on the upsert surfaces
+    # throttling with no effect landed.
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 2)")
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+    # Retry-After is honored in full, never truncated to a local
+    # cap: with the vendor's documented 30-second cooldown modeled,
+    # the adapter waits the whole delay before its retry.
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT OR REPLACE INTO airtable_meta VALUES ('retry_after', '30')")
+        db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 1)")
+    sleeps = []
+    with patch("time.sleep", sleeps.append):
+        assert call("dispatch", grants, "crm", "GET")["expected"] == 6
+    assert sleeps == [30]
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM airtable_meta WHERE key='retry_after'")
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('upsert', 99)")
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "flood-1", "email": "flood@example.test", "name": "Member 90",
+               "updated_at": "2026-03-01"}])
+    except Throttled:
+        pass
+    else:
+        raise AssertionError("Unbounded Airtable throttling not surfaced")
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(7,)]
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM airtable_rate")
+
+    # A write batch travels as ONE PATCH, so its combined size is
+    # capped at the vendor's 10-records-per-request limit: an
+    # 11-row batch is refused whole, in both lanes, with no wire
+    # PATCH and no effect; a 10-row batch lands in exactly one
+    # PATCH, each record once, and its replay needs no further one.
+    chunk = [{"key": f"chunk-{i}", "email": f"chunk{i}@example.test", "name": f"Member C{i}",
+              "updated_at": f"2026-02-{i:02d}"} for i in range(1, 12)]
+    calls_now = upsert_calls()
+    preview_calls_now = destination(e, """SELECT count(*) FROM requests WHERE origin=?
+                                            AND method='PATCH' AND preview=1""", (AIRTABLE,))[0][0]
+    for lane in ("build", "dispatch"):
+        try:
+            call(lane, grants, "warehouse", "POST", chunk)
+        except ValueError as err:
+            assert "per-request limit" in str(err)
+        else:
+            raise AssertionError("Oversized Airtable batch acknowledged")
+    assert upsert_calls() == calls_now
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=?
+                             AND method='PATCH' AND preview=1""", (AIRTABLE,))[0][0] == preview_calls_now
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(7,)]
+    ten = chunk[:10]
+    assert call("build", grants, "warehouse", "POST", ten)["committed"] == 10
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(7,)]
+    assert call("dispatch", grants, "warehouse", "POST", ten)["committed"] == 10
+    assert upsert_calls() == calls_now + 1
+    # The cap is on the batch, not on the fresh rows alone: an
+    # 11-row batch of already-bound rows (ten chunk rows plus the
+    # sync-2 row) is likewise refused whole, before any wire call.
+    try:
+        call("dispatch", grants, "warehouse", "POST", ten + [sync[0]])
+    except ValueError as err:
+        assert "per-request limit" in str(err)
+    else:
+        raise AssertionError("Oversized all-replay Airtable batch acknowledged")
+    assert upsert_calls() == calls_now + 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(17,)]
+    assert call("dispatch", grants, "warehouse", "POST", ten)["committed"] == 10
+    assert upsert_calls() == calls_now + 1
+    # A row whose Updated stamp is a full UTC timestamp writes and
+    # reads back cleanly: the created record's createdTime is that
+    # stamp, not a date with a second timestamp suffixed.
+    stamp_row = {"key": "stamp-1", "email": "stamp@example.test", "name": "Member 92",
+                 "updated_at": "2026-03-05T10:30:00Z"}
+    assert call("dispatch", grants, "warehouse", "POST", [stamp_row])["committed"] == 1
+    stamped = [r for r in call("dispatch", grants, "crm", "GET")["rows"]
+               if r["email"] == "stamp@example.test"]
+    assert stamped == [{"id": stamped[0]["id"], "email": "stamp@example.test",
+                        "name": "Member 92", "updated_at": "2026-03-05T10:30:00Z"}]
+    stamp_marker = hashlib.sha256(b'["airtable.test","records","stamp-1"]').hexdigest()
+    [(saved,)] = destination(e, "SELECT payload FROM effects WHERE origin=? AND business_key=?",
+                             (AIRTABLE, "marker:" + stamp_marker))
+    assert json.loads(saved)["createdTime"] == "2026-03-05T10:30:00Z"
+
+    # Auth at the vendor: a read-only PAT cannot upsert (403 surfaced
+    # as a refusal) while reads still work.
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE airtable_access SET scopes='data.records:read'")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "scope-1", "email": "scope@example.test", "name": "Member 91",
+               "updated_at": "2026-03-02"}])
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 17
+    # Rotation replaces the token, never the grant: rotating while
+    # the PAT is read-only leaves it read-only (the write is still
+    # refused, reads still work) until the grant is widened
+    # explicitly, as it is below for the remaining checks.
+    e.broker.rotate_airtable()
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "scope-1", "email": "scope@example.test", "name": "Member 91",
+               "updated_at": "2026-03-02"}])
+    assert call("dispatch", grants, "crm", "GET")["expected"] == 17
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE airtable_access SET scopes='data.records:read data.records:write'")
+
+    def bearer():
+        [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (AIRTABLE,), "vault.db")
+        assert token.startswith("Bearer fixture-test-")
+        return token
+
+    def stale_bearer(token):
+        conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
+        try:
+            conn.request("GET", f"{base}?pageSize=2",
+                         headers={"Host": AIRTABLE, "Authorization": token})
+            assert conn.getresponse().status == 403
+        finally:
+            conn.close()
+
+    settled = call("dispatch", grants, "crm", "GET")["expected"]
+    first_token = bearer()
+    e.broker.rotate_airtable()
+    assert bearer() != first_token and call("dispatch", grants, "crm", "GET")["expected"] == settled
+    stale_bearer(first_token)
+    current = bearer()
+    e.broker.revoke_airtable()
+    with refused():
+        call("dispatch", grants, "crm", "GET")
+    with refused():
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "revoked-1", "email": "revoked@example.test", "name": "Member 93",
+               "updated_at": "2026-03-03"}])
+    stale_bearer(current)
+    with refused():
+        e.broker.rotate_airtable()
+    e.broker.connect_reference("crm", AIRTABLE)
+    assert call("dispatch", grants, "crm", "GET")["expected"] == settled
+    stale_bearer(current)
+
+    # An email whose only marked record sits behind an unmarked
+    # duplicate has no unambiguous current binding (the vendor's
+    # upsert merges into the first matching record): a write for
+    # that email is refused, while a write for another email still
+    # lands. The seeded marked record carries a well-formed binding
+    # history whose terminal digest matches its fields.
+    dup_fields = {"Name": "Member D2", "Email": "dup@example.test", "Updated": "2026-01-12",
+                  "ErrandEffect": wire_key('["airtable.test","records","dup-seed"]')}
+    dup_history = json.dumps([{"marker": dup_fields["ErrandEffect"],
+                               "payload": airtable_payload_digest(dup_fields)}])
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (AIRTABLE, "records", 20, json.dumps(
+                       {"id": "rec20", "createdTime": "2026-01-11T00:00:00Z",
+                        "fields": {"Name": "Member D1", "Email": "dup@example.test",
+                                   "Updated": "2026-01-11"}})))
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (AIRTABLE, "records", 21, json.dumps(
+                       {"id": "rec21", "createdTime": "2026-01-12T00:00:00Z",
+                        "fields": dict(dup_fields, ErrandEffectHistory=dup_history)})))
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [{"key": "dup-new", "email": "dup@example.test", "name": "Member D3",
+               "updated_at": "2026-01-13"}])
+    except ValueError as err:
+        assert "Conflicting" in str(err)
+    else:
+        raise AssertionError("Write for an ambiguously bound Airtable email acknowledged")
+    assert call("dispatch", grants, "warehouse", "POST",
+                [{"key": "clear-1", "email": "clear@example.test", "name": "Member 94",
+                  "updated_at": "2026-03-04"}])["committed"] == 1
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq IN (20, 21)", (AIRTABLE,))
+
+    # Drift rejection: a seeded record carrying an unexpected field,
+    # a wire page carrying an unexpected top-level field, and a page
+    # that ends the traversal early (dropping its offset while
+    # restating the collection version) all refuse the read.
+    drifted = record(dict(id="900", email="drift@example.test", updated_at="2026-01-09"))
+    drifted["fields"]["Unexpected"] = "x"
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
+                   (AIRTABLE, "records", 900, json.dumps(drifted)))
+    try:
+        call("dispatch", grants, "crm", "GET")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Drifted Airtable record accepted")
+    with connection(e.broker.fixture) as db:
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=900", (AIRTABLE,))
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+
+    def extra_field(handler, value, code=200):
+        if handler.path.startswith(base + "?") and isinstance(value, dict) and "records" in value:
+            value = dict(value, unexpected=True)
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", extra_field):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Airtable page with an unexpected field accepted")
+
+    def premature_end(handler, value, code=200):
+        if handler.path == base + "?pageSize=2" and isinstance(value, dict) and "offset" in value:
+            value = {k: v for k, v in value.items() if k != "offset"}
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", premature_end):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Prematurely terminated Airtable list accepted")
+    with connection(e.broker.fixture) as db:
+        recording = "\n".join(db.iterdump())
+    assert first_token not in recording and current not in recording and bearer() not in recording
+    # The restart discipline inside a write's pre-write traversal:
+    # an offset expiring mid-traversal restarts the traversal, and
+    # the write still lands exactly once — one PATCH, one effect.
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE airtable_meta SET value='1' WHERE key='expire_next'")
+    [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                                   (AIRTABLE,))
+    calls_now = upsert_calls()
+    assert call("dispatch", grants, "warehouse", "POST",
+                [{"key": "expiry-1", "email": "expiry@example.test", "name": "Member 95",
+                  "updated_at": "2026-03-06"}])["committed"] == 1
+    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
+                       (AIRTABLE,)) == [(effects_now + 1,)]
+    assert upsert_calls() == calls_now + 1
+
+    return "5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (a multiply-matched key field refused the sync whole until the duplicate was resolved, preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound and the superseded key's replay then acknowledged from the binding history with no PATCH, an 11-record batch refused whole at the vendor's 10-per-request limit in both lanes (no wire PATCH) and a 10-record batch landed in one PATCH (replay no further PATCH), a write for an email whose marked record sits behind an unmarked duplicate refused as ambiguous while another email's write landed, a full-timestamp row wrote and read back cleanly, an expired offset restarted the traversal cleanly (each record once), endlessly expiring offsets refused after bounded restarts and a write whose traversal restarted still landed exactly once, the base rate limit retried then surfaced as throttling with Retry-After honored in full, a read-only PAT could not upsert, rotation/revocation verified (rotation preserved a read-only grant, revocation refused writes too), drift + unexpected page field + premature end-of-list rejected"
+
+
 CASES = (
     ("REST / scheduled contacts", 1, REST, REST, rest_schedule),
     ("REST / polling contacts", 3, REST, REST, rest_poll),
@@ -2086,7 +2536,14 @@ def main():
             with engine(root) as e:
                 detail = hubspot_connector(e)
                 print(f"PASS HubSpot / library connector C-05 | {detail}", flush=True)
-    print("3/3 local connector contracts passed; GitHub, Slack, Sheets, Stripe and HubSpot library connectors passed")
+        with tempfile.TemporaryDirectory(dir=base) as case:
+            root, authority = Path(case) / "tenant", Path(case) / "authority"
+            init(root, 3600)
+            activate(root, authority)
+            with engine(root) as e:
+                detail = airtable_connector(e)
+                print(f"PASS Airtable / library connector C-06 | {detail}", flush=True)
+    print("3/3 local connector contracts passed; GitHub, Slack, Sheets, Stripe, HubSpot and Airtable library connectors passed")
 
 
 if __name__ == "__main__":
