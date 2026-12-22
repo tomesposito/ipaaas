@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Read a failure · Help center · Errand</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --canvas: #EEF0F5;
+    --card: white;
+    --ink: #18223B;
+    --muted: #526078;
+    --border: #D5DBE8;
+    --link: #344BD4;
+    --success: #087A55;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --canvas: #18223B;
+      --card: #222E48;
+      --ink: #F4F6FC;
+      --muted: #B8C3DA;
+      --border: #43516E;
+      --link: #A9B6FF;
+      --success: #4ADE80;
+    }
+  }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 1rem/1.5 Inter, system-ui, sans-serif; }
+  h1, h2, h3, .brand, strong { margin: 0; font-family: Manrope, system-ui, sans-serif; line-height: 1.3; }
+  h1 { font-size: clamp(1.5rem, 4vw, 1.75rem); letter-spacing: -.025em; }
+  h2 { font-size: 1.25rem; margin: 1.75rem 0 .65rem; }
+  p { margin: 0 0 .65rem; }
+  a { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; color: var(--link); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; text-underline-offset: .2em; }
+  a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); }
+  .bar, main { max-width: 720px; margin: auto; padding: 0 20px; }
+  .bar, .brand, nav { display: flex; align-items: center; }
+  .bar { flex-wrap: wrap; justify-content: space-between; gap: 4px 24px; padding-block: 14px; }
+  .brand { gap: 16px; font-weight: 700; font-size: 1.1rem; }
+  picture { display: flex; padding-right: 16px; border-right: 1px solid var(--border); }
+  .brand img { width: 120px; height: auto; }
+  nav { gap: 24px; font-size: .94rem; }
+  main { padding-block: 32px 56px; }
+  .back { margin-bottom: 12px; }
+  .updated { color: var(--muted); font-size: .9rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 1rem; }
+  ol { margin: 0; padding-left: 1.4rem; }
+  ol li { margin-bottom: .65rem; }
+  ol li:last-child { margin-bottom: 0; }
+  figure { margin: .5rem 0 0; }
+  figure img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 8px; }
+  figcaption { color: var(--muted); font-size: .9rem; margin-top: 6px; }
+  .related a { display: flex; padding: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="../brand/logos/errand-reverse.svg">
+        <img src="../brand/logos/errand-primary.svg" alt="Errand">
+      </picture>
+      Help center
+    </div>
+    <nav>
+      <a href="../index.html">Errand home</a>
+      <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Operator guide</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <a class="back" href="index.html">← All guides</a>
+  <h1>Read a failure</h1>
+  <p>For anyone who runs jobs with Errand. When a run goes wrong, Errand pauses the job and says so in plain sight. This guide shows you where to look and what the common messages mean.</p>
+  <p class="updated">Last updated: <time datetime="2026-12-21">December 21, 2026</time></p>
+
+  <section>
+    <h2>Find the failure</h2>
+    <div class="card">
+      <ol>
+        <li>Look at the top of any screen. A red Failed banner (1) names the job and what went wrong.</li>
+        <li>The health note in the sidebar also counts paused problems, so you can spot one from any screen.</li>
+        <li>Select Jobs to see the job itself.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/failure-annotated.png" alt="The Jobs screen with a red Failed banner naming the job and the problem, the job marked paused in the table, and the job detail line, numbered">
+        <figcaption>The Jobs screen after a failed run. The numbered marks match the steps in this guide.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Read the job's status</h2>
+    <div class="card">
+      <ol>
+        <li>Find the job in the table. Its status (2) says paused and names the problem, such as schema drift.</li>
+        <li>Read the Last run column. It gives the time of the failed run and repeats what went wrong.</li>
+        <li>Note the version code next to the job. It is the exact version that was running when the failure happened.</li>
+      </ol>
+      <p>A paused job does not run again on its schedule. It waits until the problem is dealt with, so a failure never repeats itself quietly.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>See what the run did</h2>
+    <div class="card">
+      <ol>
+        <li>Select the job's detail line (3) to open it.</li>
+        <li>Read the Runs table. Each run shows when it happened, its status, its counts, how long it took, its cost, and its receipts.</li>
+        <li>Compare the failed run with the last run marked complete. The counts on the complete run show what a good run looks like for this job.</li>
+      </ol>
+      <figure>
+        <img src="../help-28-screenshots/failure-detail.png" alt="The job opened on the Jobs screen, with a Runs table showing one run marked schema drift and an earlier run marked complete with its counts">
+        <figcaption>The job opened, with its runs. The failed run sits above the last complete run, so you can compare them.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>What the common problems mean</h2>
+    <div class="card">
+      <ol>
+        <li>Schema drift means the service the job reads changed the shape of its records, so the run could not trust what it found. The job pauses and a card waits in Chat with a fix for you to check. See <a href="approve-a-run.html">Approve a run</a> for how to decide on that card.</li>
+        <li>A completeness discrepancy means the counts did not add up: the service said how many records to expect, and a different number arrived. The job pauses and holds its place, so nothing is skipped or counted twice when it starts again.</li>
+        <li>Denied and Effect unknown appear on cards in Chat, not in Jobs. What they mean and what to do next is covered in <a href="approve-a-run.html">Approve a run</a>.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section>
+    <h2>Related guides</h2>
+    <div class="card related">
+      <a href="approve-a-run.html">Approve a run</a>
+      <a href="create-a-job.html">Create a job</a>
+      <a href="add-a-key.html">Add a key</a>
+    </div>
+  </section>
+</main>
+</body>
+</html>
