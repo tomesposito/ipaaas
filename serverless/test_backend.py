@@ -30,7 +30,11 @@ class MemoryTable:
         self.unavailable = False
 
     def get_item(self, *, Key, **kwargs):
-        return {"Item": self.items.get(Key["id"]["S"])}
+        item = self.items.get(Key["id"]["S"])
+        return {"Item": item} if item else {}
+
+    def delete_item(self, *, Key, **kwargs):
+        self.items.pop(Key["id"]["S"], None)
 
     def put_item(self, *, Item, **kwargs):
         if self.unavailable:

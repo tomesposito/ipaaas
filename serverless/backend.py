@@ -1,4 +1,4 @@
-"""Private Function URL and queue entry points for the personal AWS deployment."""
+"""Browser, private Function URL and queue entry points for the personal AWS deployment."""
 import base64
 from functools import lru_cache
 from io import BytesIO
@@ -7,6 +7,7 @@ import time
 
 import boto3
 
+import browser
 from app import tenant_handler
 from state import Conflict, Store, WorkspaceFull, trim_history
 
@@ -23,9 +24,10 @@ def error(status, message):
             "Cache-Control": "no-store"}, "body": message}
 
 
-def render(workspace, store, method, path, body):
-    """Adapt a verified IAM request to the existing tenant UI, without an HTTP listener."""
-    handler = tenant_handler(workspace, store.csrf, scheduled=store.active())
+def render(workspace, store, method, path, body, csrf):
+    """Adapt an authenticated request to the shared tenant UI."""
+    handler = tenant_handler(workspace, csrf or store.csrf, scheduled=store.active(),
+                             sign_out=csrf is not None)
 
     class Request(handler):
         def __init__(self):
@@ -64,15 +66,13 @@ def render(workspace, store, method, path, body):
 
 def web(event, context):
     request = event.get("requestContext", {})
+    api = os.environ.get("BROWSER_API")
+    via_browser = api and request.get("apiId") == api
     identity = (request.get("authorizer") or {}).get("iam") or {}
-    if identity.get("userArn") != os.environ["OWNER_ARN"]:
+    if not via_browser and identity.get("userArn") != os.environ["OWNER_ARN"]:
         return error(403, "Owner access required.")
     method = request.get("http", {}).get("method")
     path = event.get("rawPath")
-    routes = {"GET": ("/", "/jobs", "/keys"),
-              "POST": ("/connect", "/rotate", "/revoke", "/ask", "/resolve", "/manual", "/remove", "/webhook")}
-    if path not in routes.get(method, ()):
-        return error(404, "Unknown route.")
     body = (event.get("body") or "").encode()
     if len(body) > 6000:
         return error(413, "Form too large.")
@@ -81,10 +81,20 @@ def web(event, context):
             body = base64.b64decode(body, validate=True)
         except ValueError:
             return error(400, "Invalid form.")
+    if via_browser:
+        return browser.handle(event, method, path, body, serve)
+    return serve(method, path, body)
+
+
+def serve(method, path, body, csrf=None):
+    routes = {"GET": ("/", "/jobs", "/keys"),
+              "POST": ("/connect", "/rotate", "/revoke", "/ask", "/resolve", "/manual", "/remove", "/webhook")}
+    if path not in routes.get(method, ()):
+        return error(404, "Unknown route.")
     store = storage()
     try:
         with store.load() as (workspace, revision):
-            response = render(workspace, store, method, path, body)
+            response = render(workspace, store, method, path, body, csrf)
             if method == "GET" or response["statusCode"] not in (202, 303):
                 return response
             store.save(workspace.root, revision)

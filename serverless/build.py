@@ -18,7 +18,7 @@ import runtime
 TENANT_FILES = ("app.py", "broker.py", "database.py", "engine.py", "identity.py",
                 "recording_doubles.py", "reference_connectors.py", "runtime.py",
                 "sandbox_connectors.py", "watchdog.py")
-CLOUD_FILES = ("backend.py", "runner.py", "state.py")
+CLOUD_FILES = ("backend.py", "browser.py", "runner.py", "state.py")
 
 
 def compile_jobs():
