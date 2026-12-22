@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Errand personal workspace, IAM-only UI and queue-driven execution
+Description: Errand personal workspace, Cognito browser access, IAM console and queued execution
 Parameters:
   OwnerArn:
     Type: String
@@ -10,6 +10,76 @@ Parameters:
   Package:
     Type: String
 Resources:
+  BrowserApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-browser'
+      ProtocolType: HTTP
+  Owners:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-owners'
+      UserPoolTier: LITE
+      DeletionProtection: ACTIVE
+      UsernameAttributes: [email]
+      UsernameConfiguration: {CaseSensitive: false}
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: 'Set up your Errand owner account'
+          EmailMessage: !Sub |
+            <p>Open <a href="${BrowserApi.ApiEndpoint}/">your Errand workspace</a> and sign in with this email address.</p>
+            <p>Your temporary password is <strong>{####}</strong>. It expires in seven days.</p>
+            <p>Choose a new password and scan the QR code in your authenticator app. Keep the password and codes private.</p>
+            <p>Account reference {username}</p>
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{Name: verified_email, Priority: 1}]
+      MfaConfiguration: 'ON'
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 14
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+  LoginDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref Owners
+      Domain: !Sub 'errand-${BrowserApi}'
+      ManagedLoginVersion: 1
+  LoginClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: Errand
+      UserPoolId: !Ref Owners
+      GenerateSecret: false
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid]
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+      CallbackURLs: [!Sub '${BrowserApi.ApiEndpoint}/callback']
+      LogoutURLs: [!Sub '${BrowserApi.ApiEndpoint}/signed-out']
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 1
+      TokenValidityUnits: {AccessToken: hours, IdToken: hours, RefreshToken: days}
+  Sessions:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
+
   Failed:
     Type: AWS::SQS::Queue
     Properties:
@@ -48,6 +118,18 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt Sessions.Arn
+              # Only the operator can bind the immutable owner subject.
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !GetAtt Sessions.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ['session/*']
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
               - Effect: Allow
                 Action: sqs:SendMessage
                 Resource: !GetAtt Work.Arn
@@ -107,12 +189,47 @@ Resources:
           STATE_TABLE: !Ref StateTable
           KEY_PARAMETER: !Sub '/${AWS::StackName}/workspace-key'
           OWNER_ARN: !Ref OwnerArn
+          BROWSER_API: !Ref BrowserApi
+          BROWSER_ORIGIN: !GetAtt BrowserApi.ApiEndpoint
+          LOGIN_HOST: !Sub '${LoginDomain}.auth.${AWS::Region}.amazoncognito.com'
+          LOGIN_CLIENT: !Ref LoginClient
+          LOGIN_POOL: !Ref Owners
+          SESSION_TABLE: !Ref Sessions
           QUEUE_URL: !Ref Work
   Endpoint:
     Type: AWS::Lambda::Url
     Properties:
       TargetFunctionArn: !GetAtt Web.Arn
       AuthType: AWS_IAM
+
+  BrowserIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref BrowserApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Web.Arn
+      PayloadFormatVersion: '2.0'
+  BrowserRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref BrowserApi
+      RouteKey: '$default'
+      Target: !Sub 'integrations/${BrowserIntegration}'
+  BrowserInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Web
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${BrowserApi}/*'
+  BrowserStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: [BrowserRoute, BrowserInvoke]
+    Properties:
+      ApiId: !Ref BrowserApi
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 10, ThrottlingRateLimit: 3}
 
   Worker:
     Type: AWS::Lambda::Function
@@ -171,6 +288,14 @@ Resources:
         Input: tick
         RetryPolicy: {MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 120}
 Outputs:
+  BrowserUrl:
+    Value: !Sub '${BrowserApi.ApiEndpoint}/'
+  UserPool:
+    Value: !Ref Owners
+  ClientId:
+    Value: !Ref LoginClient
+  SessionTable:
+    Value: !Ref Sessions
   Url:
     Value: !GetAtt Endpoint.FunctionUrl
   FailureQueue:

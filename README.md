@@ -6,7 +6,7 @@ Errand is an open source integration platform as an agentic service — iPaaS, w
 
 The VM edition gives each tenant its own machine. The controller that provisions it can start it, stop it, and roll out versions. Jobs, data, keys, and logs stay on the tenant's machine.
 
-For our own AWS account, use the [personal serverless deployment](serverless/README.md). It runs the Chat, Jobs, and Keys workflow against synthetic CRM and warehouse fixtures on Lambda. The owner trusts the AWS account with workspace state. This mode has a different isolation and recovery model from the VM edition.
+For our own AWS account, use the [personal serverless deployment](serverless/README.md). Open the workspace link in the owner invitation and sign in with Cognito and an authenticator app. Chat, Jobs, and Keys run against synthetic CRM and warehouse fixtures on Lambda. The owner trusts the AWS account with workspace state. This mode has a different isolation and recovery model from the VM edition.
 
 Apache-2.0 · No hosted version · No paid layer in v1 · [Operator guide](docs/OPERATOR-GUIDE.md) · [Install report](https://github.com/tomesposito/ipaaas/issues/new)
 
