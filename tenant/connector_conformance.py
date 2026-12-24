@@ -10,11 +10,12 @@ import re
 import sys
 import tempfile
 from unittest.mock import patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from broker import ROWS
 from database import connection
 import recording_doubles
+import sandbox_connectors
 from drills import due, engine, sql, ui
 from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
@@ -552,24 +553,68 @@ def sheets_connector(e):
     members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
     e.broker.connect_reference("crm", SHEETS)
     e.broker.connect_reference("warehouse", SHEETS)
+    positions = [1, 4, 9, 10, 11]
+
+    def seed(db, sheet, pos, cells):
+        db.executemany("INSERT INTO sheets_cells VALUES (?,?,?,?)",
+                       [(sheet, pos, i, json.dumps(cell)) for i, cell in enumerate(cells, 1)])
+
     with connection(e.broker.fixture) as db:
-        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
-                       [(SHEETS, "values", i, json.dumps([row["id"], row["email"],
-                                                          "Member " + row["id"], row["updated_at"]]))
-                        for i, row in enumerate(members, 1)])
+        db.execute("UPDATE sheets_grids SET height=11 WHERE sheet='Contacts'")
+        for pos, member in zip(positions, members):
+            seed(db, "Contacts", pos, [member["id"], member["email"],
+                                       "Member " + member["id"], member["updated_at"]])
 
     def call(lane, grant_set, ref, method, rows=None, resource="values"):
         with e.broker.session(lane, 1, "c03", grant_set) as (identity, refs):
             return e.broker.request(identity, refs[ref], SHEETS, method, rows, resource=resource)
 
-    batch = call("dispatch", grants, "crm", "GET")
-    assert batch["expected"] == 5 and [r["id"] for r in batch["rows"]] == ["1", "2", "3", "4", "5"]
-    assert batch["rows"][0] == {"id": "1", "email": "a@example.test", "name": "Member 1",
-                                "updated_at": "2026-01-01"}
-    assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
-                             AND path LIKE '/v4/spreadsheets/%/values/Contacts%' ORDER BY rowid""",
-                       (SHEETS,)) == [
-        (f"/v4/spreadsheets/errand-fixture-sheet/values/Contacts?offset={n}&limit=2",) for n in (0, 2, 4)]
+    handler = e.broker.server.RequestHandlerClass
+    reply = handler.reply
+    observed = []
+    reader = sandbox_connectors.sheets_values
+
+    def capture(*args):
+        rows = reader(*args)
+        observed.extend(rows)
+        return rows
+
+    envelopes = []
+
+    def capture_reply(handler, value, code=200):
+        if "/values/" in handler.path:
+            envelopes.append(value)
+        reply(handler, value, code)
+
+    with patch.object(sandbox_connectors, "sheets_values", capture), patch.object(handler, "reply", capture_reply):
+        batch = call("dispatch", grants, "crm", "GET")
+    assert [pos for pos, _ in observed] == positions
+    assert batch == {"expected": 5, "rows": [dict(m, name="Member " + m["id"]) for m in members]}
+    assert batch["rows"][3]["email"] == ""
+    paths = destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET'
+                             AND path LIKE '/v4/spreadsheets/%/values/%' ORDER BY rowid""", (SHEETS,))
+    assert [unquote(urlsplit(path).path.split("/")[-1]) for path, in paths] == [
+        f"'Contacts'!{bounds}" for bounds in ("A1:D2", "A3:D4", "A5:D6", "A7:D8", "A9:D10", "A11:D11")]
+    assert len(envelopes[0]["values"]) == 1 and envelopes[1]["values"][0] == []
+    assert envelopes[2] == {"range": "Contacts!A5:D6", "majorDimension": "ROWS"}
+    assert envelopes[3] == {"range": "Contacts!A7:D8", "majorDimension": "ROWS", "values": []}
+
+    # Inspect the unformatted layer before the contact schema rejects non-strings.
+    with connection(e.broker.fixture) as db:
+        seed(db, "Contacts", 2, [0])
+        seed(db, "Contacts", 3, ["", False])
+    observed.clear()
+    with patch.object(sandbox_connectors, "sheets_values", capture):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError as err:
+            assert "Invalid Sheets row" in str(err)
+        else:
+            raise AssertionError("Non-string contact accepted")
+    zero, flag = dict(observed)[2][0], dict(observed)[3][1]
+    assert type(zero) is int and zero == 0 and flag is False
+    destination(e, "DELETE FROM sheets_cells WHERE sheet='Contacts' AND pos IN (2,3)")
+
     row = {"key": "lead-1", "sheet": "Appends", "id": "6", "email": "d@example.test",
            "name": "Member 6", "updated_at": "2026-01-06"}
     with refused():
@@ -585,6 +630,10 @@ def sheets_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (SHEETS,)) == [(0,)]
     first = call("dispatch", grants, "warehouse", "POST", [row])
     assert first == {"committed": 1, "receipts": ['["sheets.test","values","lead-1"]']}
+    # Move the durable marker beyond two completely empty windows.
+    with connection(e.broker.fixture) as db:
+        db.execute("UPDATE sheets_grids SET height=5 WHERE sheet IN ('Appends','Quota')")
+        db.execute("UPDATE sheets_cells SET pos=5 WHERE sheet='Appends'")
     assert call("dispatch", grants, "warehouse", "POST", [row]) == first
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(1,)]
     # The adapter's search-before-append owns the dedupe: the replay never
@@ -612,10 +661,7 @@ def sheets_connector(e):
     # here directly to prove the adapter does not stop at the first hit).
     marker = "errand-effect:" + hashlib.sha256(b'["sheets.test","values","lead-1"]').hexdigest()
     with connection(e.broker.fixture) as db:
-        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
-                   (SHEETS, "appends", "planted:quota-conflict",
-                    json.dumps({"sheet": "Quota", "values": ["6", "other@example.test", "Member 6",
-                                                             "2026-01-06", marker]}, sort_keys=True)))
+        seed(db, "Quota", 5, ["6", "other@example.test", "Member 6", "2026-01-06", marker])
     try:
         call("dispatch", grants, "warehouse", "POST", [row])
     except ValueError as err:
@@ -623,25 +669,42 @@ def sheets_connector(e):
     else:
         raise AssertionError("Sheets dedupe stopped at the first matching row")
     with connection(e.broker.fixture) as db:
-        db.execute("DELETE FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
-                   (SHEETS, "planted:quota-conflict"))
-    # A malformed row in a target sheet (six cells, marker in the fifth)
-    # is ambiguous and must refuse the write, never be skipped over.
-    with connection(e.broker.fixture) as db:
-        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
-                   (SHEETS, "appends", "planted:quota-wide",
-                    json.dumps({"sheet": "Quota", "values": ["6", "other@example.test", "Member 6",
-                                                             "2026-01-06", marker, "extra"]},
-                               sort_keys=True)))
+        # Widen the physical grid to expose a sixth cell beyond the marker.
+        db.execute("UPDATE sheets_grids SET width=6 WHERE sheet='Quota'")
+        db.execute("INSERT INTO sheets_cells VALUES ('Quota',5,6,?)", (json.dumps("extra"),))
     try:
         call("dispatch", grants, "warehouse", "POST", [row])
-    except ValueError:
-        pass
+    except ValueError as err:
+        assert "Invalid Sheets row in append target" in str(err)
     else:
         raise AssertionError("Malformed Sheets row in append target accepted")
-    with connection(e.broker.fixture) as db:
-        db.execute("DELETE FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
-                   (SHEETS, "planted:quota-wide"))
+    destination(e, "DELETE FROM sheets_cells WHERE sheet='Quota'")
+
+    with patch.object(sandbox_connectors, "SHEETS_TRAVERSAL_LIMIT", 5):
+        assert call("dispatch", grants, "warehouse", "POST", [row]) == first
+        try:
+            call("dispatch", grants, "warehouse", "POST", [dict(row, key="past-cap")])
+        except ValueError as err:
+            assert "capacity" in str(err)
+        else:
+            raise AssertionError("Sparse append exceeded traversal cap")
+
+    def fail_late(handler, value, code=200):
+        if value.get("range") in ("Quota!A5:F5", "Contacts!A11:D11"):
+            value, code = {"error": "unavailable"}, 503
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", fail_late):
+        for ref, method, payload in (("crm", "GET", None), ("warehouse", "POST", [row]),
+                                     ("warehouse", "POST", [dict(row, key="unscanned")])):
+            try:
+                call("dispatch", grants, ref, method, payload)
+            except ValueError as err:
+                assert "503" in str(err)
+            else:
+                raise AssertionError("Incomplete Sheets scan accepted")
+    assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0",
+                       (SHEETS,)) == [(1,)]
     assert call("dispatch", grants, "warehouse", "POST", [row]) == first
     clash = [{"key": "batch-1", "sheet": "Appends", "id": "7", "email": "e@example.test",
               "name": "Member 7", "updated_at": "2026-01-07"},
@@ -718,7 +781,7 @@ def sheets_connector(e):
     def stale_bearer(token):
         conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
         try:
-            conn.request("GET", "/v4/spreadsheets/errand-fixture-sheet/values/Contacts?offset=0&limit=2",
+            conn.request("GET", paths[0][0],
                          headers={"Host": SHEETS, "Authorization": token})
             assert conn.getresponse().status == 403
         finally:
@@ -742,19 +805,26 @@ def sheets_connector(e):
     assert call("dispatch", grants, "crm", "GET")["expected"] == 5
     stale_bearer(current)
 
-    with connection(e.broker.fixture) as db:
-        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
-                   (SHEETS, "values", 6, json.dumps(["6", "d@example.test", "Member 6"])))
-    try:
-        call("dispatch", grants, "crm", "GET")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Drifted Sheets row accepted")
-    with connection(e.broker.fixture) as db:
-        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=6", (SHEETS,))
-    handler = e.broker.server.RequestHandlerClass
-    reply = handler.reply
+    def reject_read(reason=None):
+        try:
+            call("dispatch", grants, "crm", "GET")
+        except ValueError as err:
+            assert reason is None or reason in str(err)
+            return
+        raise AssertionError("Invalid Sheets read accepted")
+
+    for cells in (["6", "d@example.test", "Member 6"], ["1", "", "Duplicate", "2026-01-01"],
+                  ["6", "", "Member 6", "2026-01-06"] + [""] * 22 + ["extra"]):
+        with connection(e.broker.fixture) as db:
+            db.execute("UPDATE sheets_grids SET width=? WHERE sheet='Contacts'", (max(4, len(cells)),))
+            seed(db, "Contacts", 6, cells)
+        reject_read("Duplicate Sheets row" if cells[0] == "1" else "Invalid Sheets row")
+        destination(e, "DELETE FROM sheets_cells WHERE sheet='Contacts' AND pos=6")
+    for height, width in ((2049, 4), (2048, 27)):
+        destination(e, "UPDATE sheets_grids SET height=?,width=? WHERE sheet='Contacts'", (height, width))
+        reject_read("traversal exceeds limit")
+    destination(e, "UPDATE sheets_grids SET height=11,width=4 WHERE sheet='Contacts'")
+
     def wrong_range(handler, value, code=200):
         if handler.path.startswith("/v4/spreadsheets/") and ":append" in handler.path \
                 and isinstance(value, dict) and isinstance(value.get("updates"), dict):
@@ -782,35 +852,23 @@ def sheets_connector(e):
             pass
         else:
             raise AssertionError("Sheets append acknowledged against a row-zero range")
-    def restated_total(handler, value, code=200):
-        if handler.path.startswith("/v4/spreadsheets/") and "offset=2" in handler.path \
-                and isinstance(value, dict) and "total_rows" in value:
-            value = dict(value, total_rows=99)
-        reply(handler, value, code)
-    with patch.object(handler, "reply", restated_total):
-        try:
-            call("dispatch", grants, "crm", "GET")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Restated Sheets total accepted")
-    def short_page(handler, value, code=200):
-        if handler.path.startswith("/v4/spreadsheets/") and "offset=0" in handler.path \
-                and "Contacts" in handler.path and isinstance(value, dict) \
-                and isinstance(value.get("values"), list) and len(value["values"]) == 2:
-            value = dict(value, values=value["values"][:1])
-        reply(handler, value, code)
-    with patch.object(handler, "reply", short_page):
-        try:
-            call("dispatch", grants, "crm", "GET")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Short intermediate Sheets page accepted")
+    for bad in ({"range": "Quota!A5:D6", "majorDimension": "ROWS"},
+                {"range": "Contacts!A6:D7", "majorDimension": "ROWS"},
+                {"range": "Contacts!A5:D6", "majorDimension": "COLUMNS"},
+                {"range": "Contacts!A5:D6"}, {}, {"error": "failed"},
+                dict(envelopes[2], error="failed"), dict(envelopes[2], values=None),
+                dict(envelopes[2], values=[[], [], []]), dict(envelopes[2], values=["bad"]),
+                dict(envelopes[2], values=[[""] * 5])):
+        def bad_window(handler, value, code=200):
+            if value.get("range") == "Contacts!A5:D6":
+                value = bad
+            reply(handler, value, code)
+        with patch.object(handler, "reply", bad_window):
+            reject_read()
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 rows over 3 chunks reconciled against the declared total, preview wrote zero, retried append landed once with one wire POST, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, refresh exchange refused on a tampered grant hash, rotation/revocation and drift + restated-total + short-page rejection verified"
+    return "5 contacts at rows 1/4/9/10/11 over six bounded ranges, empty email and typed zero/false preserved, preview wrote zero, retried append landed once with one wire POST, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, refresh exchange refused on a tampered grant hash, rotation/revocation and drift, invalid ranges and incomplete scans refused"
 
 
 def stripe_connector(e):

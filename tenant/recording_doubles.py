@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from database import connection
 import reference_connectors as reference
@@ -29,6 +29,11 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS slack_access(origin PRIMARY KEY, scopes, expires REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS slack_rate(channel PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS sheets_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
+        db.execute("CREATE TABLE IF NOT EXISTS sheets_grids(sheet TEXT PRIMARY KEY, height INTEGER, width INTEGER)")
+        db.execute("""CREATE TABLE IF NOT EXISTS sheets_cells(
+                      sheet TEXT, pos INTEGER, col INTEGER, payload TEXT, PRIMARY KEY(sheet,pos,col))""")
+        db.executemany("INSERT OR IGNORE INTO sheets_grids VALUES (?,?,?)",
+                       [("Contacts", 2, 4)] + [(sheet, 2, 5) for sheet in SHEETS_TARGETS])
         db.execute("CREATE TABLE IF NOT EXISTS sheets_rate(sheet PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_access(origin PRIMARY KEY, scopes)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_throttle(resource PRIMARY KEY, remaining INTEGER)")
@@ -315,33 +320,58 @@ def sheets_access_error(db, write):
     return None
 
 
-def sheets_rows(db, sheet):
-    if sheet == "Contacts":
-        return [json.loads(raw) for (raw,) in db.execute(
-            "SELECT payload FROM source_rows WHERE origin=? AND resource='values' ORDER BY seq", (SHEETS,))]
-    if sheet not in SHEETS_TARGETS:
-        return None
-    return [json.loads(raw)["values"] for (raw,) in db.execute(
-        "SELECT payload FROM effects WHERE origin=? AND resource='appends' ORDER BY rowid", (SHEETS,))
-        if json.loads(raw)["sheet"] == sheet]
-
-
-def sheets_get(db, url, sheet):
+def sheets_metadata(db, url):
     query = parse_qs(url.query, keep_blank_values=True)
-    if set(query) != {"offset", "limit"} or any(len(v) != 1 for v in query.values()):
-        return {}, 400
-    offset, limit = query["offset"][0], query["limit"][0]
-    if not offset.isascii() or not offset.isdecimal() or limit != str(reference.PAGE_SIZE):
+    if query != {"fields": ["sheets(properties(title,gridProperties(rowCount,columnCount)))"]}:
         return {}, 400
     error = sheets_access_error(db, write=False)
     if error:
         return error
-    rows = sheets_rows(db, sheet)
-    if rows is None:
+    return {"sheets": [{"properties": {"title": sheet, "gridProperties": {
+        "rowCount": height, "columnCount": width}}}
+        for sheet, height, width in db.execute("SELECT sheet,height,width FROM sheets_grids")]}, 200
+
+
+def sheets_get(db, url, encoded):
+    query = parse_qs(url.query, keep_blank_values=True)
+    if query != {"majorDimension": ["ROWS"], "valueRenderOption": ["UNFORMATTED_VALUE"]}:
+        return {}, 400
+    error = sheets_access_error(db, write=False)
+    if error:
+        return error
+    match = re.fullmatch(r"'([A-Za-z]+)'!A([1-9][0-9]{0,8}):([A-Z]{1,4})([1-9][0-9]{0,8})",
+                         unquote(encoded))
+    if not match:
+        return {}, 400
+    sheet, first, column, final = match.groups()
+    grid = db.execute("SELECT height,width FROM sheets_grids WHERE sheet=?", (sheet,)).fetchone()
+    if not grid:
         return {"error": {"status": "NOT_FOUND"}}, 404
-    start = int(offset)
-    return {"range": sheet, "majorDimension": "ROWS",
-            "values": rows[start:start + reference.PAGE_SIZE], "total_rows": len(rows)}, 200
+    start, end = int(first), int(final)
+    width = 0
+    for letter in column:
+        width = width * 26 + ord(letter) - 64
+    if not start <= end <= grid[0] or end - start >= reference.PAGE_SIZE or width != grid[1]:
+        return {}, 400
+    # Allocate through the last populated coordinate only. JSON preserves
+    # the distinction between false and numeric zero in SQLite.
+    rows = []
+    for pos, col, raw in db.execute("""SELECT pos,col,payload FROM sheets_cells
+            WHERE sheet=? AND pos BETWEEN ? AND ? ORDER BY pos,col""", (sheet, start, end)):
+        cell = json.loads(raw)
+        if not 1 <= col <= width:
+            return {}, 400
+        if cell == "":
+            continue
+        while len(rows) <= pos - start:
+            rows.append([])
+        rows[-1].extend([""] * (col - len(rows[-1]) - 1))
+        rows[-1].append(cell)
+    result = {"range": f"{sheet}!A{start}:{column}{end}", "majorDimension": "ROWS"}
+    # Alternate the two valid empty envelopes across adjacent windows.
+    if rows or (start - 1) // reference.PAGE_SIZE % 2:
+        result["values"] = rows
+    return result, 200
 
 
 def sheets_append(db, url, sheet, body, media, preview):
@@ -380,15 +410,18 @@ def sheets_append(db, url, sheet, body, media, preview):
     payload = {"sheet": sheet, "values": values}
     prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
                        (SHEETS, key)).fetchone()
+    count, = db.execute("SELECT COALESCE(MAX(pos),0) FROM sheets_cells WHERE sheet=?", (sheet,)).fetchone()
     if prior:
         if json.loads(prior[0]) != payload:
             return {"error": "idempotency_conflict"}, 409
-        count = len(sheets_rows(db, sheet))
     else:
         if not preview:
             db.execute("INSERT INTO effects VALUES (?,?,?,?)",
                        (SHEETS, "appends", key, json.dumps(payload, sort_keys=True)))
-        count = len(sheets_rows(db, sheet)) + (1 if preview else 0)
+            db.executemany("INSERT INTO sheets_cells VALUES (?,?,?,?)",
+                           [(sheet, count + 1, col, json.dumps(cell)) for col, cell in enumerate(values, 1)])
+            db.execute("UPDATE sheets_grids SET height=max(height,?) WHERE sheet=?", (count + 1, sheet))
+        count += 1
     return {"spreadsheetId": SHEETS_SPREADSHEET, "tableRange": f"{sheet}!A1:E{count}",
             "updates": {"updatedRange": f"{sheet}!A{count}:E{count}", "updatedRows": 1,
                         "updatedColumns": 5, "updatedCells": 5}}, 200
@@ -1755,7 +1788,7 @@ def serve(handler, path, host):
         try:
             comment = re.fullmatch(re.escape(GITHUB_REPO) + r"/issues/(\d+)/comments", url.path)
             sheets_get_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
-                                            + r"/values/([A-Za-z]+)", url.path)
+                                            + r"/values/([^/]+)", url.path)
             sheets_append_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
                                                + r"/values/([A-Za-z]+):append", url.path)
             if host == AIRTABLE and method == "GET" and url.path == AIRTABLE_PATH:
@@ -1783,6 +1816,8 @@ def serve(handler, path, host):
             elif host == HUBSPOT and method == "POST" \
                     and url.path == "/crm/v3/objects/contacts/batch/upsert":
                 result, status = hubspot_upsert(db, body, media, preview)
+            elif host == SHEETS and method == "GET" and url.path == f"/v4/spreadsheets/{SHEETS_SPREADSHEET}":
+                result, status = sheets_metadata(db, url)
             elif host == SHEETS and method == "GET" and sheets_get_match:
                 result, status = sheets_get(db, url, sheets_get_match.group(1))
             elif host == SHEETS and method == "POST" and sheets_append_match:

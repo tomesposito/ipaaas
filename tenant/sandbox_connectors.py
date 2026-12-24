@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from reference_connectors import PAGE_SIZE, receipt_id
 
@@ -90,6 +90,8 @@ SHEETS_WRITE_SCOPES = {"spreadsheets"}
 SHEETS_SCOPES = {"spreadsheets.readonly", "spreadsheets"}
 SHEETS_MAX_ATTEMPTS = 3
 SHEETS_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
+SHEETS_CELL_LIMIT = SHEETS_TRAVERSAL_LIMIT * 26
+SHEETS_PATH = f"/v4/spreadsheets/{SHEETS_SPREADSHEET}"
 GITHUB_REPO = "/repos/errand-fixture/demo"
 GITHUB_STATES = {"open", "closed"}
 ORIGINS = {host for _, host, _, _ in OPERATIONS}
@@ -448,36 +450,59 @@ def sheets_send(send, method, path, *args):
             time.sleep(min(err.retry_after, 2))
 
 
-def sheets_values(send, sheet):
-    """Read one sheet's values in PAGE_SIZE row chunks. The double models
-    the spreadsheet's declared total (its grid row count from the Sheets
-    metadata) as total_rows on every chunk: the first chunk pins it, a
-    later chunk that restates it is drift, and the accumulated rows must
-    reconcile with it exactly before anything commits."""
-    rows, total = [], None
-    while True:
-        page = sheets_send(send, "GET",
-                           f"/v4/spreadsheets/{SHEETS_SPREADSHEET}/values/{sheet}?"
-                           + urlencode({"offset": len(rows), "limit": PAGE_SIZE}))
-        declared, values = page.get("total_rows"), page.get("values")
-        if page.get("range") != sheet or page.get("majorDimension") != "ROWS" \
-                or type(declared) is not int or declared < 0 or not isinstance(values, list):
-            raise ValueError("Invalid Sheets page")
-        if total is None:
-            total = declared
-        elif declared != total:
-            raise ValueError("Sheets total changed during traversal")
-        if not values and len(rows) < total:
-            raise ValueError("Incomplete Sheets traversal")
-        if len(values) < PAGE_SIZE and len(rows) + len(values) < total:
-            # A non-final chunk must be full: a short intermediate page
-            # means rows were skipped or the range moved mid-traversal.
-            raise ValueError("Short Sheets page during traversal")
-        rows.extend(values)
-        if len(rows) > total or len(rows) > SHEETS_TRAVERSAL_LIMIT:
-            raise ValueError("Sheets traversal exceeds declared total")
-        if len(rows) == total:
-            return rows
+def sheets_grids(send):
+    fields = "sheets(properties(title,gridProperties(rowCount,columnCount)))"
+    metadata = sheets_send(send, "GET", SHEETS_PATH + "?" + urlencode({"fields": fields}))
+    if set(metadata) != {"sheets"} or not isinstance(metadata["sheets"], list):
+        raise ValueError("Invalid Sheets metadata")
+    grids = {}
+    for item in metadata["sheets"]:
+        props = item.get("properties") if isinstance(item, dict) else None
+        grid = props.get("gridProperties") if isinstance(props, dict) else None
+        if not isinstance(grid, dict):
+            raise ValueError("Invalid Sheets grid")
+        title = props.get("title")
+        height, width = grid.get("rowCount"), grid.get("columnCount")
+        if not isinstance(title, str) or not title or title in grids \
+                or type(height) is not int or height <= 0 or type(width) is not int or width <= 0:
+            raise ValueError("Invalid Sheets dimensions")
+        grids[title] = height, width
+    return grids
+
+
+def sheets_values(send, sheet, grids):
+    """Collect physical row numbers and unformatted cells only after a complete scan."""
+    if sheet not in grids:
+        raise ValueError("Missing Sheets grid")
+    height, width = grids[sheet]
+    if height > SHEETS_TRAVERSAL_LIMIT or height * width > SHEETS_CELL_LIMIT:
+        raise ValueError("Sheets traversal exceeds limit")
+    column, n = "", width
+    while n:
+        n, digit = divmod(n - 1, 26)
+        column = chr(65 + digit) + column
+    query = urlencode({"majorDimension": "ROWS", "valueRenderOption": "UNFORMATTED_VALUE"})
+    rows = []
+    for start in range(1, height + 1, PAGE_SIZE):
+        end = min(height, start + PAGE_SIZE - 1)
+        bounds = f"A{start}:{column}{end}"
+        # All allowed sheet titles are simple letters. Google can return
+        # the same coordinates with or without quotes around the title.
+        target = f"'{sheet}'!{bounds}"
+        page = sheets_send(send, "GET", f"{SHEETS_PATH}/values/{quote(target, safe='')}?{query}")
+        values = page.get("values", [])
+        if set(page) - {"range", "majorDimension", "values"} \
+                or page.get("range") not in (target, f"{sheet}!{bounds}") \
+                or page.get("majorDimension") != "ROWS" or not isinstance(values, list) \
+                or len(values) > end - start + 1:
+            raise ValueError("Invalid Sheets range")
+        for position, cells in enumerate(values, start):
+            if not isinstance(cells, list) or len(cells) > width \
+                    or any(type(cell) not in (str, int, float, bool) for cell in cells):
+                raise ValueError("Invalid Sheets cells")
+            if any(cell != "" for cell in cells):
+                rows.append((position, cells))
+    return rows
 
 
 def valid_sheet_row(values):
@@ -491,7 +516,7 @@ def valid_sheet_row(values):
 
 def read_sheets(send):
     rows = []
-    for values in sheets_values(send, SHEETS_READ_SHEET):
+    for _, values in sheets_values(send, SHEETS_READ_SHEET, sheets_grids(send)):
         if not valid_sheet_row(values):
             raise ValueError("Invalid Sheets row")
         rows.append(dict(id=values[0], email=values[1], name=values[2], updated_at=values[3]))
@@ -528,10 +553,16 @@ def write_sheets(row, send):
     # an existing effect stays replayable.
     capped = False
     matched = False
+    grids = sheets_grids(send)
     for sheet in sorted(SHEETS_TARGETS):
-        found = sheets_values(send, sheet)
-        capped = capped or len(found) >= SHEETS_TRAVERSAL_LIMIT
-        for existing in found:
+        found = sheets_values(send, sheet, grids)
+        last = found[-1][0] if found else 0
+        width = grids[sheet][1]
+        if width < 5:
+            raise ValueError("Narrow Sheets append target")
+        if last >= SHEETS_TRAVERSAL_LIMIT or (last + 1) * width > SHEETS_CELL_LIMIT:
+            capped = True
+        for _, existing in found:
             if not (isinstance(existing, list) and len(existing) == 5
                     and all(isinstance(cell, str) for cell in existing)):
                 # An append-target row that is not exactly the appended
