@@ -21,7 +21,7 @@ Replaying all three business keys returned all three receipts. The recording dat
 
 The draft Fixed entry is in [Release notes](help/release-notes.html). No knowledge base article describes the previous acknowledgement check, and the steps for users are unchanged.
 
-## Regression results · December 27, 2026
+## Regression results · December 26, 2026
 
 All five commands exited 0 with local fixtures, Go 1.23.4 and the supplied Linux 6.8.0-151 guest kernel.
 
