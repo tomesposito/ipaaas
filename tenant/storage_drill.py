@@ -9,6 +9,7 @@ import secrets
 import shutil
 from database import connection
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -101,6 +102,20 @@ def provision(base):
                 source=hashlib.sha256(canary.encode()).hexdigest())
 
 
+GUIDE = Path(__file__).with_name("OPERATOR-GUIDE.md")
+if not GUIDE.is_file():
+    GUIDE = Path(__file__).resolve().parent.parent/"docs"/"OPERATOR-GUIDE.md"
+
+
+def restore_commands():
+    """The operator guide's restore commands, extracted verbatim from
+    the 'Back up and restore' section so the drill executes the
+    documented commands themselves, never paraphrased equivalents."""
+    section = GUIDE.read_text().split("## Back up and restore",1)[1]
+    return [line.strip() for line in section.splitlines()
+            if line.startswith("    ") and line.strip()]
+
+
 def recover(base,state):
     custody = base/"owner"
     authority = custody/"fence"
@@ -108,29 +123,52 @@ def recover(base,state):
     backup = base/"controller-copy"
     fresh = base/"fresh-disk"
     start = time.monotonic()
-    shutil.copytree(backup,fresh)
-    # A directory on a fresh VM needs its own mount and a new fence binding.
-    restored = base/"recovered"
     wrong = custody/"other-key"
     wrong.write_text(secrets.token_hex(32))
     wrong.chmod(0o600)
     shutil.copy2(custody/"key.image",custody/"other-key.image")
+    # A directory on a fresh VM needs its own mount and a new fence binding.
+    restored = base/"recovered"
+    measured = base/"measured-platform"
+    (measured/"tenant").mkdir(parents=True)
+    (measured/"tenant").rmdir()
+    (measured/"tenant").symlink_to(Path(__file__).resolve().parent,target_is_directory=True)
+    commands = restore_commands()
+    assert len(commands) == 4 and commands[0].startswith('cp -a -- "$VOLUME"') \
+        and commands[2].startswith('python3 -B "$MEASURED_PLATFORM/tenant/volume.py" unlock') \
+        and commands[3].startswith('python3 -B "$MEASURED_PLATFORM/tenant/app.py" activate'), \
+        f"operator guide restore commands not found verbatim: {commands}"
+    # The guide's prerequisites put python3 on the operator's PATH; in
+    # the guest the interpreter may only exist under its versioned
+    # name, so give the command shell a python3 alias for it.
+    shim = base/"guide-bin"
+    shim.mkdir()
+    (shim/"python3").symlink_to(sys.executable)
+    env = dict(os.environ, PATH=f"{shim}:{os.environ.get('PATH','/usr/bin:/bin')}",
+               VOLUME=str(backup), BACKUP=str(base/"backup-copy"),
+               RESTORED=str(fresh), KEY=str(key), MOUNT=str(restored),
+               FENCE=str(authority), MEASURED_PLATFORM=str(measured))
+    def run_guide_command(index):
+        subprocess.run(["/bin/sh","-eu","-c",commands[index]],env=env,check=True)
+    run_guide_command(0)
+    run_guide_command(1)
     try:
         with unlocked(fresh,wrong,restored):
             raise AssertionError("Unrelated tenant key unlocked the controller copy")
     except subprocess.CalledProcessError:
         pass
-    with unlocked(fresh,key,restored):
-        copy = restored/"tenant"
-        assert not eligible(copy,authority)
-        activate(copy,authority)
-        assert eligible(copy,authority)
-        after = query(copy,"SELECT count(*) FROM jobs")[0][0]
-        assert state["before"]-after == 1
-        assert hashlib.sha256((copy/"objects"/"source").read_bytes()).hexdigest()==state["source"]
-        token, = query(copy,"SELECT token FROM keys","vault.db")[0]
-        assert hashlib.sha256(token.encode()).hexdigest()==state["token"]
-        elapsed = time.monotonic()-start
+    run_guide_command(2)
+    copy = restored/"tenant"
+    assert not eligible(copy,authority)
+    run_guide_command(3)
+    assert eligible(copy,authority)
+    after = query(copy,"SELECT count(*) FROM jobs")[0][0]
+    assert state["before"]-after == 1
+    assert hashlib.sha256((copy/"objects"/"source").read_bytes()).hexdigest()==state["source"]
+    token, = query(copy,"SELECT token FROM keys","vault.db")[0]
+    assert hashlib.sha256(token.encode()).hexdigest()==state["token"]
+    elapsed = time.monotonic()-start
+    subprocess.run(["umount",restored],check=True)
     # Rekey onto a new encrypted generation so the old tenant key cannot open it.
     rotated = base/"rotated"
     create(rotated,wrong)
@@ -153,10 +191,19 @@ def exercise(base):
 if __name__ == "__main__":
     os.umask(0o077)
     incoming = Path("/handoff.tgz")
+    owner_incoming = Path("/owner.tgz")
     with tempfile.TemporaryDirectory() as folder:
         base = Path(folder)
         if incoming.exists():
+            # The two custodians' material arrives on separate channels:
+            # the controller handoff carries ciphertext and state only;
+            # the owner channel carries the key custody directory. The
+            # recovery refuses to proceed if either is missing.
+            if not owner_incoming.exists():
+                raise RuntimeError("owner channel material missing; refusing recovery")
             with tarfile.open(incoming) as archive:
+                archive.extractall(base,filter="data")
+            with tarfile.open(owner_incoming) as archive:
                 archive.extractall(base,filter="data")
             state = json.loads((base/"state.json").read_text())
             print("STORAGE_RESULT "+json.dumps(recover(base,state)),flush=True)
@@ -164,9 +211,25 @@ if __name__ == "__main__":
             state = provision(base)
             (base/"state.json").write_text(json.dumps(state))
             data = io.BytesIO()
-            # The fixture transport models two custodians: the controller can
-            # copy only controller-copy; the owner supplies its independent key.
+            # Controller channel: ciphertext and state only. The owner
+            # key never travels with the ciphertext it protects.
             with tarfile.open(fileobj=data,mode="w:gz") as archive:
-                for name in ("controller-copy","owner","state.json"):
+                for name in ("controller-copy","state.json"):
                     archive.add(base/name,arcname=name)
-            print("STORAGE_HANDOFF "+base64.b64encode(data.getvalue()).decode(),flush=True)
+            raw = data.getvalue()
+            key_text = (base/"owner"/"key").read_text()
+            assert key_text.encode() not in raw, "owner key leaked into the controller handoff"
+            print("STORAGE_HANDOFF "+base64.b64encode(raw).decode(),flush=True)
+            # Owner channel: a physically separate serial port carries
+            # the custody directory to the host, which hands it to the
+            # recovery guest as its own input, never bundled with the
+            # controller handoff.
+            owner_data = io.BytesIO()
+            with tarfile.open(fileobj=owner_data,mode="w:gz") as archive:
+                archive.add(base/"owner",arcname="owner")
+            channel = Path("/dev/ttyS1")
+            if not channel.exists():
+                raise RuntimeError("owner channel (second serial port) unavailable; "
+                                   "refusing to send the owner key with the ciphertext")
+            with channel.open("wb") as out:
+                out.write(b"OWNER_HANDOFF "+base64.b64encode(owner_data.getvalue())+b"\n")

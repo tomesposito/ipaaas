@@ -14,7 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def initramfs(work, handoff=None, *, entry="storage_drill", extra_modules=(), extra_programs=()):
+def initramfs(work, handoff=None, *, owner=None, entry="storage_drill", extra_modules=(), extra_programs=()):
     tree = work/"root"
     tree.mkdir()
     def copy(source, name=None):
@@ -29,7 +29,7 @@ def initramfs(work, handoff=None, *, entry="storage_drill", extra_modules=(), ex
     stdlib = Path(os.__file__).parent
     shutil.copytree(stdlib,tree/stdlib.relative_to("/"),ignore=shutil.ignore_patterns("__pycache__","test","tests"))
     programs = [Path(sys.executable).resolve(), *(Path(shutil.which(n)) for n in
-                ("gocryptfs","fusermount3","busybox", *extra_programs))]
+                ("gocryptfs","fusermount3","busybox","findmnt", *extra_programs))]
     for program in programs:
         copy(program)
     for executable in programs + list(stdlib.glob("lib-dynload/*.so")):
@@ -40,6 +40,9 @@ def initramfs(work, handoff=None, *, entry="storage_drill", extra_modules=(), ex
                    "sandbox_connectors","recording_doubles","app","build_sandbox","database", *extra_modules):
         copy(HERE/(module+".py"),"/tenant/"+module+".py")
     copy(HERE/"host.mjs","/tenant/host.mjs")
+    # The drill executes the operator guide's restore commands verbatim,
+    # extracted from the guide itself inside the guest.
+    copy(HERE.parent/"docs"/"OPERATOR-GUIDE.md","/tenant/OPERATOR-GUIDE.md")
     for folder in ("dev","proc","sys","tmp","etc","bin","run"):
         (tree/folder).mkdir(exist_ok=True)
     for name in ("sh","mount","umount","poweroff","ip","mkdir","chmod","ln"):
@@ -65,6 +68,10 @@ poweroff -f
     (tree/"init").chmod(0o755)
     if handoff:
         (tree/"handoff.tgz").write_bytes(handoff)
+    if owner:
+        # Owner custody arrives as its own guest input, on the owner's
+        # channel, never inside the controller handoff archive.
+        (tree/"owner.tgz").write_bytes(owner)
     archive = work/"guest.gz"
     listing = b"\0".join(os.fsencode(p.relative_to(tree)) for p in tree.rglob("*"))+b"\0"
     raw = subprocess.run(["cpio","--null","-o","-H","newc","--quiet"],input=listing,
@@ -86,12 +93,18 @@ def storage_evidence():
         if not kernels:
             raise RuntimeError("Storage probe requires guest FUSE or IPAAS_DRILL_KERNEL and QEMU")
         kernel = kernels[-1]
-    def boot(handoff=None):
+    def boot(handoff=None, owner=None):
         with tempfile.TemporaryDirectory() as folder:
-            archive = initramfs(Path(folder),handoff)
+            folder = Path(folder)
+            archive = initramfs(folder,handoff,owner=owner)
+            # The guest's second serial port is the owner channel: it is
+            # wired to its own host file, separate from the console
+            # stream that carries the controller handoff.
+            owner_channel = folder/"owner-channel.txt"
             result = subprocess.run(["qemu-system-x86_64","-machine","accel=tcg","-cpu","max",
                 "-m","768M","-smp","2","-nodefaults","-no-reboot","-display","none",
-                "-serial","stdio","-nic","none","-kernel",kernel,"-initrd",archive,
+                "-serial","stdio","-serial",f"file:{owner_channel}","-nic","none",
+                "-kernel",kernel,"-initrd",archive,
                 "-append","console=ttyS0 quiet panic=-1 rdinit=/init"],stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,text=True,timeout=300,check=True)
             prefix = "STORAGE_RESULT" if handoff else "STORAGE_HANDOFF"
@@ -99,9 +112,18 @@ def storage_evidence():
             if not match:
                 diagnostic = re.sub(r"STORAGE_HANDOFF [^\n]+","",result.stdout)
                 raise RuntimeError("Guest storage verification failed. "+diagnostic[-2000:])
-            return match[1]
+            if handoff:
+                return match[1]
+            channel = owner_channel.read_text() if owner_channel.exists() else ""
+            owner_match = re.search(r"^OWNER_HANDOFF (.+)$",channel,re.MULTILINE)
+            if not owner_match:
+                raise RuntimeError("Guest storage verification failed: owner channel "
+                                   "carried no custody material")
+            return match[1], owner_match[1]
 
-    return json.loads(boot(base64.b64decode(boot(),validate=True)))
+    handoff, owner = boot()
+    return json.loads(boot(base64.b64decode(handoff,validate=True),
+                           base64.b64decode(owner,validate=True)))
 
 
 if __name__ == "__main__":
