@@ -218,7 +218,13 @@ if __name__ == "__main__":
                     archive.add(base/name,arcname=name)
             raw = data.getvalue()
             key_text = (base/"owner"/"key").read_text()
-            assert key_text.encode() not in raw, "owner key leaked into the controller handoff"
+            with tarfile.open(fileobj=io.BytesIO(raw)) as check_archive:
+                assert not any(name.startswith("owner") for name in check_archive.getnames()), \
+                    "owner custody leaked into the controller handoff"
+                for member in check_archive.getmembers():
+                    if member.isfile():
+                        assert key_text.encode() not in check_archive.extractfile(member).read(), \
+                            "owner key leaked into the controller handoff"
             print("STORAGE_HANDOFF "+base64.b64encode(raw).decode(),flush=True)
             # Owner channel: a physically separate serial port carries
             # the custody directory to the host, which hands it to the
