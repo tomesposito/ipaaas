@@ -122,16 +122,24 @@ def slack_directory(e, authority, m, pin):
     with e.broker.session("dispatch", 1, pin, m["grants"]) as (identity, refs):
         def read():
             return e.read_batch(m, identity, refs)
+        # Exercise expiry while the directory grant still permits reads.
+        destination(e, "UPDATE slack_access SET expires=0")
+        with refused():
+            read()
+        e.broker.rotate_slack()
+        renewed = bearer()
+        assert renewed != first and read()["expected"] == 4
+        stale_bearer(first)
         destination(e, "UPDATE slack_access SET scopes='users:read'")
         with refused():
             read()
         e.broker.rotate_slack()
         current = bearer()
-        assert current != first and read()["expected"] == 4
-        stale_bearer(first)
-        destination(e, "UPDATE slack_access SET expires=0")
+        assert current != renewed
         with refused():
             read()
+        assert destination(e, "SELECT scopes FROM slack_access WHERE origin=?", (SLACK,)) == [("users:read",)]
+        stale_bearer(renewed)
         e.broker.revoke_slack()
         with refused():
             read()
@@ -146,7 +154,7 @@ def slack_directory(e, authority, m, pin):
         recording = "\n".join(db.iterdump())
     with connection(e.root / "registry.db") as db:
         registry = "\n".join(db.iterdump())
-    assert all(token not in recording + registry for token in (first, current, bearer()))
+    assert all(token not in recording + registry for token in (first, renewed, current, bearer()))
     handler = e.broker.server.RequestHandlerClass
     reply = handler.reply
     def repeated_cursor(handler, value, code=200):
@@ -158,7 +166,7 @@ def slack_directory(e, authority, m, pin):
     with patch.object(handler, "reply", repeated_cursor):
         e.dispatch()
     assert sql(e.root, "SELECT state FROM jobs") == [("paused",)] and wire_writes(e) == before
-    return "signed webhook, two users.list pages, scope/expiry checks, rotation and revocation verified"
+    return "signed webhook, two users.list pages, expiry and revocation verified, rotation preserved the narrowed grant and only re-enrollment restored directory reads"
 
 
 def stripe_approval(e, authority, m, pin):
@@ -788,20 +796,22 @@ def sheets_connector(e):
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path LIKE '%/values/Appends:append%'""", (SHEETS,)) == [(3,)]
 
-    # Scope separation at the vendor: a read-only access token cannot
-    # append; an expired access token cannot read, until the broker's
-    # refresh exchange (rotation) issues a new one.
+    # Refresh restores reads under the same read-only grant.
+    def check_read_only():
+        assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+        with refused():
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "scope-1", "sheet": "Appends", "id": "11", "email": "i@example.test",
+                   "name": "Member 11", "updated_at": "2026-01-11"}])
+
     destination(e, "UPDATE sheets_access SET scopes='spreadsheets.readonly'")
-    with refused():
-        call("dispatch", grants, "warehouse", "POST",
-             [{"key": "scope-1", "sheet": "Appends", "id": "11", "email": "i@example.test",
-               "name": "Member 11", "updated_at": "2026-01-11"}])
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    check_read_only()
     destination(e, "UPDATE sheets_access SET expires=0")
     with refused():
         call("dispatch", grants, "crm", "GET")
     e.broker.rotate_sheets()
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    check_read_only()
+    assert destination(e, "SELECT scopes FROM sheets_access WHERE origin=?", (SHEETS,)) == [("spreadsheets.readonly",)]
     # The refresh exchange is real: if the grant's hash no longer matches
     # the refresh token the broker retains, rotation is refused and the
     # access token is not replaced.
@@ -911,7 +921,7 @@ def sheets_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts at rows 1/4/9/10/11 over six bounded ranges, empty email and typed zero/false preserved, preview wrote zero, empty and existing table appends replayed with three rows and three wire POSTs total, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, refresh exchange refused on a tampered grant hash, rotation/revocation and drift, invalid ranges and incomplete scans refused"
+    return "5 contacts at rows 1/4/9/10/11 over six bounded ranges, empty email and typed zero/false preserved, preview wrote zero, empty and existing table appends replayed with three rows and three wire POSTs total, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), expired token refused, refresh preserved the narrowed grant (reads worked and append stayed blocked), refresh exchange refused on a tampered grant hash, rotation/revocation and drift, invalid ranges and incomplete scans refused"
 
 
 def stripe_connector(e):
@@ -969,23 +979,14 @@ def stripe_connector(e):
     assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='POST'",
                        (STRIPE,)) == [(0,)]
 
-    # Restricted-key scope enforcement at the vendor: without the
-    # resource's read scope the double refuses, while other resources
-    # still read. Rotation (the key replacement) restores full scopes.
-    destination(e, "UPDATE stripe_access SET scopes='subscriptions:read invoices:read invoice_items:write'")
-    with refused():
-        call("dispatch", grants, "crm", "GET", resource="charges")
-    assert call("dispatch", grants, "crm", "GET", resource="subscriptions")["expected"] == 5
-    e.broker.rotate_stripe()
-    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
-
     # Rate limits are throttling: two armed 429s on charges are retried
     # and the read completes; an unbounded arm on invoices surfaces
     # Throttled after the bounded attempts, with no partial commit.
     destination(e, "INSERT INTO stripe_throttle VALUES ('charges', 2)")
     assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+    # The initial read, two throttled requests and one successful retry.
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0
-                             AND path='/v1/charges?limit=2'""", (STRIPE,)) == [(6,)]
+                             AND path='/v1/charges?limit=2'""", (STRIPE,)) == [(4,)]
     destination(e, "DELETE FROM stripe_throttle WHERE resource='charges'")
     destination(e, "INSERT INTO stripe_throttle VALUES ('invoices', 99)")
     try:
@@ -1270,6 +1271,20 @@ def stripe_connector(e):
         db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
                    (STRIPE, "charges", 3, json.dumps(charges[2])))
     assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+
+    # Keep charges unavailable until the explicit re-enrollment below.
+    def check_restricted_reads():
+        with refused():
+            call("dispatch", grants, "crm", "GET", resource="charges")
+        assert call("dispatch", grants, "crm", "GET", resource="subscriptions")["expected"] == 5
+
+    restricted = "subscriptions:read invoices:read invoice_items:write"
+    destination(e, "UPDATE stripe_access SET scopes=?", (restricted,))
+    check_restricted_reads()
+    e.broker.rotate_stripe()
+    check_restricted_reads()
+    assert destination(e, "SELECT scopes FROM stripe_access WHERE origin=?", (STRIPE,)) == [(restricted,)]
+
     # Revocation from an inconsistent state (the vault key already
     # gone) still establishes the full final state: verifier and scope
     # grant are removed too, not left behind by an early return.
@@ -1283,7 +1298,7 @@ def stripe_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, restricted-key scope refusal per resource, rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + premature end-of-list + omitted object under an unchanged fingerprint + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + malformed status/identifier/currency/customer + wrong-list rejection verified"
+    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, rotation preserved the narrowed grant (subscriptions readable, charges refused until re-enrollment), rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + premature end-of-list + omitted object under an unchanged fingerprint + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + malformed status/identifier/currency/customer + wrong-list rejection verified"
 
 
 def hubspot_connector(e):
@@ -1625,16 +1640,28 @@ def hubspot_connector(e):
     settled = call("dispatch", grants, "crm", "GET")["expected"]
     assert settled == 8
 
-    # OAuth scopes at the vendor: a read-only access token cannot
-    # upsert; an expired token cannot read until the broker's refresh
-    # exchange (rotation) issues a new one. The exchange is real: a
-    # tampered grant hash refuses rotation and keeps the old token.
-    destination(e, "UPDATE hubspot_access SET scopes='crm.objects.contacts.read crm.objects.companies.read'")
+    # Refresh must retain both read scopes without bringing back upsert.
+    def check_read_only():
+        assert call("dispatch", grants, "crm", "GET")["expected"] == settled
+        before = upsert_posts()
+        with refused():
+            call("dispatch", grants, "warehouse", "POST",
+                 [{"key": "scope-1", "email": "i@example.test", "name": "Member 11",
+                   "updated_at": "2026-01-11"}])
+        assert upsert_posts() == before + 1
+
+    read_only = "crm.objects.contacts.read crm.objects.companies.read"
+    destination(e, "UPDATE hubspot_access SET scopes=?", (read_only,))
+    check_read_only()
+    destination(e, "UPDATE hubspot_access SET expires=0")
     with refused():
-        call("dispatch", grants, "warehouse", "POST",
-             [{"key": "scope-1", "email": "i@example.test", "name": "Member 11",
-               "updated_at": "2026-01-11"}])
-    assert call("dispatch", grants, "crm", "GET")["expected"] == settled
+        call("dispatch", grants, "crm", "GET")
+    e.broker.rotate_hubspot()
+    check_read_only()
+    assert destination(e, "SELECT scopes FROM hubspot_access WHERE origin=?", (HUBSPOT,)) == [(read_only,)]
+
+    # Explicitly restore write access before testing the full grant and
+    # the refusal of a tampered refresh hash.
     destination(e, "UPDATE hubspot_access SET scopes='crm.objects.companies.read "
                    "crm.objects.contacts.read crm.objects.contacts.write'")
     destination(e, "UPDATE hubspot_access SET expires=0")
@@ -1917,9 +1944,9 @@ def hubspot_connector(e):
             raise AssertionError("HubSpot sync wrote against a malformed search total")
     # Seven landed upserts (sync, batch-2, ver-1, ver-2, ver-3,
     # gate-1, fb-2 — the foreign-ID case landed before its forged
-    # reply was refused) plus the one wire POST the vendor itself
-    # refused on scope in the auth segment.
-    assert upsert_posts() == 8
+    # reply was refused) plus two upserts refused on scope, one
+    # before the read-only refresh and one after it.
+    assert upsert_posts() == 9
 
     def shared_id(handler, value, code=200):
         if handler.path == "/crm/v3/objects/contacts/batch/upsert" and isinstance(value, dict) \
@@ -2118,7 +2145,7 @@ def hubspot_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second upsert POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (a total changed between pages refused with zero upsert calls; over the search ceiling a write and its replay succeeded through the per-email filtered fallback with one upsert POST, and a target email whose own filtered total exceeded the ceiling refused), rate limiting retried then surfaced as throttling, read-only scope could not upsert, expired token refused until the refresh exchange, tampered grant hash refused rotation, rotation/revocation verified, equal-stamp key binding insertion-ordered with historical replays acknowledged from the binding history, an occurrence superseded inside the upsert transaction refused with its batch, a filtered search returning a foreign object refused, a non-canonical name refused at the broker, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total + non-canonical createdAt rejected"
+    return "5 contacts over 3 cursor pages deduped to 4 by email (latest wins, empty email kept), 3 companies over 2 pages, the B-04 sync shape ran against the double (preview zero effects, one batch-upsert wire POST for 3 contacts, replay acknowledged from the reconciled search with no second upsert POST), changed payload and cross-email key reuse refused, conflicting batch refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound, two rows for one email in a batch refused whole, a ledger conflict on a later batch input landed no effects, search totals reconciled before any write (a total changed between pages refused with zero upsert calls; over the search ceiling a write and its replay succeeded through the per-email filtered fallback with one upsert POST, and a target email whose own filtered total exceeded the ceiling refused), rate limiting retried then surfaced as throttling, expired token refused, refresh preserved the narrowed grant (reads worked and upsert stayed blocked), tampered grant hash refused rotation, rotation/revocation verified, equal-stamp key binding insertion-ordered with historical replays acknowledged from the binding history, an occurrence superseded inside the upsert transaction refused with its batch, a filtered search returning a foreign object refused, a non-canonical name refused at the broker, drift + wrong cursor + empty continuation + premature end-of-list + shared-id upsert reply + malformed search total + non-canonical createdAt rejected"
 
 
 def airtable_connector(e):
