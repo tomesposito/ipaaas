@@ -134,6 +134,91 @@ def resume():
     print(f"RESUMED same tenant and occurrence on pin {before['pin']}; one USD 27.50 draft", flush=True)
 
 
+CRASH_CASE = Path("crash-rehearsal").absolute()
+
+
+def crash_effect():
+    """Crash between the destination effect and its receipt.
+
+    Build a second suspended invoice, approve it, then run the effect
+    in a child process that hard-exits after the destination commits
+    but before the receipt is recorded. Restarting the watchdog must
+    surface exactly one verified effect, a visible 'effect unknown'
+    run, a paused job, no recorded receipt and no replay."""
+    from drills import due, engine, sql
+    from engine import init
+    from identity import enroll, fingerprint, redeem
+    from reference_suite import PAIRS, prepare, runs, wire_writes
+    from runtime import build
+    from watchdog import activate
+
+    require(HERE.parent == Path(read(STATE)["current_root"]), "wrong initial platform")
+    CRASH_CASE.mkdir(mode=0o700)
+    root, cache = CRASH_CASE / "tenant", CRASH_CASE / "build"
+    cache.mkdir()
+    init(root, 3600)
+    activate(root, CRASH_CASE / "authority")
+    tenant, = sql(root, "SELECT id FROM tenant")[0]
+    owner = secrets.token_urlsafe()
+    require(redeem(root, tenant, enroll(root, fingerprint(owner)), owner), "owner claim failed")
+    artifacts = build(cache, False, lambda _: None, "invoices")
+    with engine(root) as e:
+        manifest, pin = prepare(e, 4, next(iter(PAIRS.values())), artifacts, cache)
+        due(root, 1)
+        e.dispatch()
+        require(runs(e)[0][0] == "awaiting approval" and not wire_writes(e),
+                "invoice did not suspend before the crash rehearsal")
+    (card,), = sql(root, "SELECT id FROM cards WHERE step='effect' AND state='waiting'")
+    write(CRASH_CASE / "expected.json", dict(card=card, pin=pin))
+    child = subprocess.run([sys.executable, "-B", HERE / "install_acceptance.py", "crash-resume"],
+                           cwd=CRASH_CASE.parent, capture_output=True, text=True)
+    require(child.returncode == 3, f"crash child did not die in the window: {child}")
+    require(sql(root, "SELECT count(*) FROM effects", database="fixtures.db") == [(1,)],
+            "destination did not commit exactly one effect before the crash")
+    require(sql(root, "SELECT * FROM run_receipts") == [], "receipt recorded before the crash")
+    require(sql(root, "SELECT status FROM runs") == [("claimed",)],
+            "crashed run was not left claimed")
+    with ExitStack() as services:
+        watchdog = subprocess.Popen([sys.executable, "-B", HERE / "upgrade_channel.py", "launch",
+                                     STATE, "watchdog", root, "--authority", CRASH_CASE / "authority",
+                                     "--synthetic-directory"])
+        services.callback(stop_service, watchdog)
+        from acceptance import until
+        def recovered():
+            try:
+                return sql(root, "SELECT status FROM runs") == [("effect unknown",)] or None
+            except Exception:
+                return None
+        until(recovered)
+    require(sql(root, "SELECT state,incident FROM jobs") == [("paused", "effect unknown")],
+            "job was not paused with the effect unknown incident")
+    require(sql(root, "SELECT count(*) FROM effects", database="fixtures.db") == [(1,)],
+            "recovery replayed the destination effect")
+    require(sql(root, "SELECT * FROM run_receipts") == [], "recovery invented a receipt")
+    print("CRASH_EFFECT_RESULT one verified effect, run 'effect unknown', job paused, "
+          "no receipt and no replay after a crash between effect and receipt", flush=True)
+
+
+def crash_resume():
+    """Child of crash_effect: approve the suspended effect, then die
+    inside the receipt-recording step, after the destination commit."""
+    from drills import engine
+    from engine import Engine
+
+    expected = read(CRASH_CASE / "expected.json")
+    root = CRASH_CASE / "tenant"
+    with engine(root) as e:
+        e.resolve(expected["card"], "approve")
+
+    def die(self, *args):
+        os._exit(3)
+
+    Engine.finish_batch = die
+    with engine(root) as e:
+        e.resume_effect()
+    raise RuntimeError("crash window was not hit")
+
+
 def owner_page(request):
     status, body = request("/")
     return body if status == 200 else None
@@ -233,6 +318,12 @@ def run_guide():
                     required.pop(0)
             require(shell.wait() == 0, "operator guide command failed")
         require(not required, f"missing guide evidence: {required}")
+        platform = Path(read(kit / "state.json")["current_root"])
+        child = subprocess.run([sys.executable, "-B", platform / "tenant/install_acceptance.py",
+                                "crash-effect"], cwd=kit, env=env, capture_output=True, text=True)
+        print(child.stdout, end="", flush=True)
+        require(child.returncode == 0 and "CRASH_EFFECT_RESULT " in child.stdout,
+                f"crash-between-effect-and-receipt rehearsal failed: {child.stderr[-500:]}")
         print(f"INSTALL_ACCEPTANCE_RESULT all guide steps passed ({time.monotonic()-started:.1f} s)")
 
 
@@ -244,6 +335,10 @@ if __name__ == "__main__":
         suspend()
     elif sys.argv[1:] == ["resume"]:
         resume()
+    elif sys.argv[1:] == ["crash-effect"]:
+        crash_effect()
+    elif sys.argv[1:] == ["crash-resume"]:
+        crash_resume()
     elif len(sys.argv) == 3 and sys.argv[1] == "prepare-kit":
         kit = Path(sys.argv[2]).resolve()
         kit.mkdir(mode=0o700)
@@ -253,4 +348,4 @@ if __name__ == "__main__":
     elif not sys.argv[1:]:
         run_guide()
     else:
-        sys.exit("usage: install_acceptance.py [prepare-kit NEW_DIRECTORY | suspend | resume]")
+        sys.exit("usage: install_acceptance.py [prepare-kit NEW_DIRECTORY | suspend | resume | crash-effect]")
