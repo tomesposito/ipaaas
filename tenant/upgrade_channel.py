@@ -175,10 +175,24 @@ def rollback(state_path):
 
 
 def launch(state_path, service, tenant, options):
-    """Select a retained installation that verifies this tenant's registered pins."""
+    """Select a retained installation that verifies this tenant's registered pins.
+
+    Restore activation (service "activate") additionally authenticates
+    the current platform itself before resuming any work: the service
+    entry that runs is the current root's, so a current root whose tree
+    no longer matches its recorded digest is refused even when a
+    retained runtime would verify the pins."""
     state = load_state(state_path)
     roots = [state["current_root"], *state.get("retained_roots", [])]
     recorded = state.get("root_digests", {})
+    if service == "activate":
+        current_root = state["current_root"]
+        try:
+            current_verified = recorded.get(str(current_root)) == tree_digest(current_root)
+        except (OSError, ValueError):
+            current_verified = False
+        if not current_verified:
+            raise ValueError("current platform does not match its recorded digest")
     for root in dict.fromkeys(roots):
         # Authenticate the root against the operator-owned state file
         # BEFORE executing any code from it against tenant data: a
@@ -331,9 +345,9 @@ def main():
                         "retained_roots": [str(v1)],
                         "root_digests": {str(v1): tree_digest(v1),
                                          str(v2): tree_digest(v2)}})
-    def run_launch():
+    def run_launch(service="serve"):
         return subprocess.run([sys.executable, "-B", Path(__file__).resolve(),
-                               "launch", lstate, "serve", tenant_dir],
+                               "launch", lstate, service, tenant_dir],
                               capture_output=True, text=True)
     # Derived bytecode appearing inside the retained root (written by a
     # platform subprocess launched without -B) must not invalidate it.
@@ -345,6 +359,16 @@ def main():
           got.returncode == 0 and "PINNED_SERVICE runtime=root-v1" in got.stdout
           and "with verified runtime" in got.stdout,
           (got.stdout + got.stderr).strip()[:200])
+    got = run_launch("activate")
+    check("activation selects the retained runtime",
+          got.returncode == 0 and "PINNED_SERVICE runtime=root-v1 service=activate" in got.stdout)
+    current_service = v2 / "tenant" / "pinned_service.py"
+    original = current_service.read_bytes()
+    current_service.write_bytes(original + b"# changed\n")
+    got = run_launch("activate")
+    check("activation refuses a changed current service even with a valid fallback",
+          got.returncode != 0 and "current platform" in got.stderr and "PINNED_SERVICE" not in got.stdout)
+    current_service.write_bytes(original)
     # A genuinely tampered retained root is still refused, never probed.
     (v1 / "tenant" / "smoke.py").write_text(
         (v1 / "tenant" / "smoke.py").read_text() + "# tampered\n")
@@ -353,6 +377,9 @@ def main():
           got.returncode != 0
           and "no retained platform verifies" in (got.stdout + got.stderr),
           (got.stdout + got.stderr).strip()[:200])
+    got = run_launch("activate")
+    check("activation refuses a changed retained runtime",
+          got.returncode != 0 and "no retained platform verifies" in got.stderr)
 
     print(f"UPGRADE_CHANNEL_RESULT: {'FAIL ' + str(FAILURES) if FAILURES else 'all checks passed'}")
     return 1 if FAILURES else 0
@@ -384,7 +411,7 @@ def cli(argv):
         ok, reason = rel.verify_advisory(advisory, trust["trusted"], set(trust["revoked"]))
         print(f"Signed security release {advisory['security_release']}" if ok else reason)
         return 0 if ok else 1
-    if len(argv) >= 5 and argv[1] == "launch" and argv[3] in {"serve", "watchdog"}:
+    if len(argv) >= 5 and argv[1] == "launch" and argv[3] in {"serve", "watchdog", "activate"}:
         launch(argv[2], argv[3], argv[4], argv[5:])
     if len(argv) == 6 and argv[1] == "upgrade":
         state_path, manifest_path, bundle, trust_path = argv[2:6]
