@@ -1186,6 +1186,23 @@ def hubspot_properties(row, marker):
             "hs_lastmodifieddate": row["updated_at"], "errand_effect": marker}
 
 
+def hubspot_contacts_by_email(objects):
+    """Match read_hubspot: latest modification, then largest numeric id."""
+    def rank(obj):
+        stamp = hubspot_stamp_key(obj["properties"]["hs_lastmodifieddate"])
+        if stamp is None:
+            raise ValueError("Conflicting sandbox effect")
+        return stamp, int(obj["id"])
+
+    selected = {}
+    for obj in objects:
+        email = obj["properties"]["email"]
+        candidate = rank(obj)
+        if email not in selected or candidate > rank(selected[email]):
+            selected[email] = obj
+    return selected
+
+
 def write_hubspot(rows, send):
     """Sync (upsert) contacts, batch-upsert keyed on email. The search
     API's declared total is reconciled before any write: the sync
@@ -1217,12 +1234,12 @@ def write_hubspot(rows, send):
         shared_owners = {}
         for target in sorted({row["email"] for row in rows}):
             existing.extend(hubspot_search(send, target, shared_owners, snapshot_pin))
-    by_marker, by_email, by_id = {}, {}, {}
+    by_email = hubspot_contacts_by_email(existing)
+    by_marker, by_id = {}, {}
     for obj in existing:
         marker = obj["properties"].get("errand_effect")
         if marker is not None:
             by_marker[marker] = obj
-        by_email.setdefault(obj["properties"]["email"], obj)
         by_id[obj["id"]] = obj
     # ID ownership for the upsert-reply check comes from the pinned
     # snapshot's member records — the COMPLETE collection — not just
@@ -1266,21 +1283,9 @@ def write_hubspot(rows, send):
             receipts.append(receipt)
             acked.append((row, props, receipt))
             continue
-        if current is not None and "errand_effect" in current["properties"]:
-            # The email already holds a contact this connector wrote
-            # under another business key (a markerless contact is
-            # vendor-native data the sync has not claimed yet, and is
-            # simply upserted). The search exposes only the current
-            # marker, so supersession is judged on the data itself: a
-            # differing payload lands only when this occurrence is
-            # strictly newer than the one in place — a stale
-            # occurrence (including a replay of a key whose update was
-            # itself superseded) is refused as a conflict, never
-            # silently re-applied. An identical payload under a new
-            # key is a new occurrence and is still upserted: the
-            # receipt is only ever acknowledged once its key is
-            # durably bound at the destination, so an acknowledged
-            # key can never be reused for a different payload.
+        if current is not None:
+            # Protect the latest contact even if Errand never wrote it.
+            # Identical data still needs an upsert to bind the new key.
             held = {k: v for k, v in current["properties"].items() if k != "errand_effect"}
             offered = {k: v for k, v in props.items() if k != "errand_effect"}
             if held != offered and hubspot_stamp_key(row["updated_at"]) \

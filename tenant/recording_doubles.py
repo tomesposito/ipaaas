@@ -13,7 +13,8 @@ from sandbox_connectors import (AIRTABLE, AIRTABLE_BASE, AIRTABLE_FIELDS, AIRTAB
                                 AIRTABLE_PATH, AIRTABLE_TABLE, AIRTABLE_TRAVERSAL_LIMIT,
                                 airtable_payload_digest,
                                 GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
-                                HUBSPOT_CONTACT_PROPERTIES, hubspot_stamp_key, REST, SHEETS, SHEETS_READ_SCOPES,
+                                HUBSPOT_CONTACT_PROPERTIES, hubspot_contacts_by_email, hubspot_stamp_key,
+                                REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
                                 SLACK, STRIPE, STRIPE_READ_RESOURCES, SLACK_CHANNELS,
                                 SLACK_DIRECTORY_SCOPES, SLACK_HISTORY_SCOPES, SLACK_JOINED_CHANNELS,
@@ -690,9 +691,7 @@ def hubspot_upsert(db, body, media, preview):
     if hubspot_throttled(db, "upsert"):
         return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
     universe = hubspot_universe(db, "contacts")
-    by_email = {}
-    for obj in universe:
-        by_email.setdefault(obj["properties"]["email"], obj)
+    by_email = hubspot_contacts_by_email(universe)
     # Validate the whole batch against the marker ledger before any
     # insert: a conflict on a later input must not leave earlier
     # inputs of the same call committed.
