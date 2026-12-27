@@ -582,18 +582,16 @@ def write_sheets(row, send):
                         f"/v4/spreadsheets/{SHEETS_SPREADSHEET}/values/{row['sheet']}:append?"
                         + urlencode({"valueInputOption": "RAW"}),
                         body, "application/json", key)
+    # tableRange describes the table BEFORE the append and may be empty
+    # or absent for the first row. Only updates describes the write.
     updates = reply.get("updates")
-    table = re.fullmatch(re.escape(row["sheet"]) + r"!A1:E([1-9][0-9]*)", reply.get("tableRange") or "")
-    updated = re.fullmatch(re.escape(row["sheet"]) + r"!A([1-9][0-9]*):E([1-9][0-9]*)",
-                           (updates or {}).get("updatedRange") or "") \
-        if isinstance(updates, dict) else None
-    if (reply.get("spreadsheetId") != SHEETS_SPREADSHEET
-            or table is None or updated is None
-            or updated.group(1) != updated.group(2)
-            or table.group(1) != updated.group(1)
-            or not isinstance(updates, dict)
-            or updates.get("updatedRows") != 1
-            or updates.get("updatedColumns") != 5 or updates.get("updatedCells") != 5):
+    if reply.get("spreadsheetId") != SHEETS_SPREADSHEET or not isinstance(updates, dict):
+        raise ValueError("Unverified Sheets append")
+    updated = updates.get("updatedRange")
+    counts = {"updatedRows": 1, "updatedColumns": 5, "updatedCells": 5}
+    if (not isinstance(updated, str)
+            or not re.fullmatch(re.escape(row["sheet"]) + r"!A([1-9][0-9]*):E\1", updated)
+            or any(type(updates.get(k)) is not int or updates[k] != n for k, n in counts.items())):
         raise ValueError("Unverified Sheets append")
     return receipt
 

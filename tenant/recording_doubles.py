@@ -411,6 +411,7 @@ def sheets_append(db, url, sheet, body, media, preview):
     prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
                        (SHEETS, key)).fetchone()
     count, = db.execute("SELECT COALESCE(MAX(pos),0) FROM sheets_cells WHERE sheet=?", (sheet,)).fetchone()
+    table_range = f"{sheet}!A1:E{count}" if count else ""
     if prior:
         if json.loads(prior[0]) != payload:
             return {"error": "idempotency_conflict"}, 409
@@ -422,7 +423,7 @@ def sheets_append(db, url, sheet, body, media, preview):
                            [(sheet, count + 1, col, json.dumps(cell)) for col, cell in enumerate(values, 1)])
             db.execute("UPDATE sheets_grids SET height=max(height,?) WHERE sheet=?", (count + 1, sheet))
         count += 1
-    return {"spreadsheetId": SHEETS_SPREADSHEET, "tableRange": f"{sheet}!A1:E{count}",
+    return {"spreadsheetId": SHEETS_SPREADSHEET, "tableRange": table_range,
             "updates": {"updatedRange": f"{sheet}!A{count}:E{count}", "updatedRows": 1,
                         "updatedColumns": 5, "updatedCells": 5}}, 200
 

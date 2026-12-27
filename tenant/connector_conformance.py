@@ -626,9 +626,26 @@ def sheets_connector(e):
     with refused():
         call("dispatch", ["append sheets.test/values"], "crm", "GET")
 
-    assert call("build", grants, "warehouse", "POST", [row])["committed"] == 1
+    def omit_empty_table(handler, value, code=200):
+        if ":append" in handler.path:
+            value = dict(value)
+            value.pop("tableRange", None)
+        reply(handler, value, code)
+
+    with patch.object(handler, "reply", omit_empty_table):
+        assert call("build", grants, "warehouse", "POST", [row])["committed"] == 1
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (SHEETS,)) == [(0,)]
-    first = call("dispatch", grants, "warehouse", "POST", [row])
+
+    def append_and_check(rows, before, written):
+        start = len(envelopes)
+        with patch.object(handler, "reply", capture_reply):
+            result = call("dispatch", grants, "warehouse", "POST", rows)
+        [ack] = [value for value in envelopes[start:] if "updates" in value]
+        assert ack["tableRange"] == before
+        assert ack["updates"] == dict(updatedRange=written, updatedRows=1, updatedColumns=5, updatedCells=5)
+        return result
+
+    first = append_and_check([row], "", "Appends!A1:E1")
     assert first == {"committed": 1, "receipts": ['["sheets.test","values","lead-1"]']}
     # Move the durable marker beyond two completely empty windows.
     with connection(e.broker.fixture) as db:
@@ -720,7 +737,9 @@ def sheets_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(1,)]
     dup = {"key": "batch-2", "sheet": "Appends", "id": "7", "email": "e@example.test",
            "name": "Member 7", "updated_at": "2026-01-07"}
-    assert call("dispatch", grants, "warehouse", "POST", [dup, dict(dup)]) == \
+    # Restore the contiguous table after the sparse marker tests.
+    destination(e, "UPDATE sheets_cells SET pos=1 WHERE sheet='Appends'")
+    assert append_and_check([dup, dict(dup)], "Appends!A1:E1", "Appends!A2:E2") == \
         {"committed": 1, "receipts": ['["sheets.test","values","batch-2"]']}
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(2,)]
 
@@ -744,6 +763,30 @@ def sheets_connector(e):
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path LIKE '%/values/Flood:append%'""", (SHEETS,)) == [(3,)]
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(3,)]
+
+    # Lose the acknowledgement after the double commits a third row.
+    def bad_count(handler, value, code=200):
+        if ":append" in handler.path:
+            value = dict(value, updates=dict(value["updates"], updatedRows=0))
+        reply(handler, value, code)
+
+    lost = dict(dup, key="lost-3", id="8")
+    with patch.object(handler, "reply", bad_count):
+        try:
+            call("dispatch", grants, "warehouse", "POST", [lost])
+        except ValueError as err:
+            assert "Unverified Sheets append" in str(err)
+        else:
+            raise AssertionError("Sheets append accepted a zero row count")
+
+    # Check physical rows and wire calls so the double's ledger cannot mask a retry.
+    assert call("dispatch", grants, "warehouse", "POST", [row, dup, lost]) == {
+        "committed": 3, "receipts": [f'["sheets.test","values","{item["key"]}"]' for item in (row, dup, lost)]}
+    assert destination(e, """SELECT pos,payload FROM sheets_cells WHERE sheet='Appends' AND col=1
+                             ORDER BY pos""") == [
+        (pos, json.dumps(item["id"])) for pos, item in enumerate((row, dup, lost), 1)]
+    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
+                             AND path LIKE '%/values/Appends:append%'""", (SHEETS,)) == [(3,)]
 
     # Scope separation at the vendor: a read-only access token cannot
     # append; an expired access token cannot read, until the broker's
@@ -868,7 +911,7 @@ def sheets_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts at rows 1/4/9/10/11 over six bounded ranges, empty email and typed zero/false preserved, preview wrote zero, retried append landed once with one wire POST, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, refresh exchange refused on a tampered grant hash, rotation/revocation and drift, invalid ranges and incomplete scans refused"
+    return "5 contacts at rows 1/4/9/10/11 over six bounded ranges, empty email and typed zero/false preserved, preview wrote zero, empty and existing table appends replayed with three rows and three wire POSTs total, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), read-only scope could not append, expired token refused until refresh rotation, refresh exchange refused on a tampered grant hash, rotation/revocation and drift, invalid ranges and incomplete scans refused"
 
 
 def stripe_connector(e):
