@@ -250,6 +250,16 @@ class Broker:
                 return
             db.execute("INSERT OR REPLACE INTO fixture.verifiers VALUES (?,?)",
                        (name, hashlib.sha256(secret.encode()).hexdigest()))
+            # Like Airtable, rotate credentials without creating or
+            # widening a grant. Stripe has no expiry to renew.
+            if rotate and name in {sandbox.SLACK, sandbox.STRIPE, sandbox.SHEETS, sandbox.HUBSPOT}:
+                if name == sandbox.SLACK:
+                    db.execute("UPDATE fixture.slack_access SET expires=? WHERE origin=?",
+                               (time.time() + 3600, name))
+                elif name in {sandbox.SHEETS, sandbox.HUBSPOT}:
+                    db.execute(f"UPDATE fixture.{access_table} SET expires=?, refresh_hash=? WHERE origin=?",
+                               (time.time() + 3600, refresh_hash, name))
+                return
             if name == sandbox.SLACK:
                 db.execute("INSERT OR REPLACE INTO fixture.slack_access VALUES (?,?,?)",
                            (name, " ".join(sorted(sandbox.SLACK_SCOPES)), time.time() + 3600))
