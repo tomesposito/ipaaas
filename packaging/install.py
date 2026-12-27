@@ -95,8 +95,7 @@ def install(bundle, expected, root):
                 if not _tree_matches(root, Path(scratch)):
                     raise ValueError("installed tree does not match the verified bundle")
             return root
-        root.mkdir(parents=True, exist_ok=True)
-        if any(root.iterdir()):
+        if root.exists() and (not root.is_dir() or any(root.iterdir())):
             raise ValueError("install root must be empty")
         with zipfile.ZipFile(verified) as archive:
             for info in archive.infolist():
@@ -105,19 +104,84 @@ def install(bundle, expected, root):
                         or path.parts[0] == MARKER or "\\" in info.filename
                         or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFDIR, stat.S_IFREG)):
                     raise ValueError(f"unsafe path in bundle: {info.filename}")
-            # An interrupted extraction cannot be mistaken for a completed install.
-            with tempfile.TemporaryDirectory(dir=root) as scratch:
-                staged = Path(scratch)
+            # Publish atomically: extract and mark the complete tree in
+            # a sibling staging directory, then rename it into place in
+            # one operation. A crash before the rename leaves nothing
+            # at the install root, so a retry starts clean and stays
+            # fail-closed; a crash after it leaves a complete,
+            # marker-bearing tree that the retry verifies above.
+            root.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
+                staged = Path(scratch) / "tree"
                 archive.extractall(staged)
-                for child in staged.iterdir():
-                    child.rename(root / child.name)
-        marker.write_text(json.dumps({"digest": actual}) + "\n")
+                (staged / MARKER).write_text(json.dumps({"digest": actual}) + "\n")
+                if root.exists():
+                    root.rmdir()
+                staged.rename(root)
         return root
     finally:
         verified.unlink(missing_ok=True)
 
 
+def selftest():
+    """Synthetic harness for atomic entry publishing: a crash during
+    publish leaves no partial tree at the install root and a retry
+    completes; a completed install verifies and returns on retry."""
+    failures = []
+
+    def check(name, cond, detail=""):
+        print(f"{'PASS' if cond else 'FAIL'}: {name} {detail}")
+        if not cond:
+            failures.append(name)
+
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        bundle = base / "bundle.zip"
+        with zipfile.ZipFile(bundle, "w") as archive:
+            archive.writestr("tenant/app.py", "print('synthetic')\n")
+            archive.writestr("docs/guide.md", "guide\n")
+        digest = sha256_of(bundle)
+        root = base / "installed"
+        # Crash on the publish rename (or on any second entry rename):
+        # nothing partial may become visible at the install root.
+        original_rename = Path.rename
+        calls = {"n": 0}
+
+        def flaky(self, target):
+            calls["n"] += 1
+            if Path(target) == root or calls["n"] > 1:
+                raise OSError("simulated crash during publish")
+            return original_rename(self, target)
+
+        Path.rename = flaky
+        try:
+            install(bundle, digest, root)
+            check("crashed publish refused", False)
+        except OSError:
+            check("crashed publish refused", True)
+        finally:
+            Path.rename = original_rename
+        check("no partial tree after crashed publish",
+              not root.exists() or (root.is_dir() and not any(root.iterdir())))
+        check("retry publishes the complete tree",
+              install(bundle, digest, root) == root
+              and (root / "tenant" / "app.py").is_file()
+              and (root / MARKER).is_file())
+        check("reinstall verifies and returns the same root",
+              install(bundle, digest, root) == root)
+        other = base / "other"
+        try:
+            install(bundle, "0" * 64, other)
+            check("digest mismatch refused", False)
+        except ValueError:
+            check("digest mismatch refused", not other.exists())
+    print(f"INSTALL_RESULT: {'FAIL ' + str(failures) if failures else 'all checks passed'}")
+    return 1 if failures else 0
+
+
 def main(argv):
+    if len(argv) >= 2 and argv[1] == "selftest":
+        return selftest()
     if len(argv) >= 2 and argv[1] == "assemble":
         repo = argv[2] if len(argv) > 2 else Path(__file__).resolve().parent.parent
         return assemble(repo, argv[3] if len(argv) > 3 else "platform.zip")
