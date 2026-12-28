@@ -2142,6 +2142,76 @@ def hubspot_connector(e):
         else:
             raise AssertionError("Vanished HubSpot binding silently recreated")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now - 1,)]
+
+    # Contacts created outside Errand have no bindings. For the duplicate
+    # email, the latest stamp wins over both ends of the traversal, and
+    # the tie goes to 1000 over 999 by numeric ID.
+    single, shared = "native@example.test", "duplicate@example.test"
+    seeded = [contact(dict(id="980", email=single, updated_at="2026-06-03")),
+              contact(dict(id="998", email=shared, updated_at="2026-06-01")),
+              contact(dict(id="999", email=shared, updated_at="2026-06-03")),
+              contact(dict(id="1000", email=shared, updated_at="2026-06-03")),
+              contact(dict(id="1001", email=shared, updated_at="2026-06-01"))]
+    with connection(e.broker.fixture) as db:
+        db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
+                       [(HUBSPOT, "contacts", i, json.dumps(obj)) for i, obj in enumerate(seeded, 40)])
+
+    def contacts_at_double():
+        with connection(e.broker.fixture) as db:
+            return recording_doubles.hubspot_universe(db, "contacts")
+
+    before = contacts_at_double()
+    assert [obj for obj in before if obj["properties"]["email"] in (single, shared)] == seeded
+    [winner] = [r for r in call("dispatch", grants, "crm", "GET")["rows"] if r["email"] == shared]
+    assert winner == dict(id="1000", email=shared, name="Member 1000", updated_at="2026-06-03")
+
+    # A valid first row must not escape planning if the next one is stale
+    # or differs at the same instant. June 2 would beat the first duplicate.
+    pending = dict(key="pending", email="pending@example.test", name="Member 1", updated_at="2026-06-04")
+    stale = dict(key="stale", email=single, name="Earlier Name", updated_at="2026-06-02")
+    posts_now = upsert_posts()
+    for offered in (stale, dict(stale, updated_at="2026-06-03T00:00:00Z"), dict(stale, email=shared)):
+        try:
+            call("dispatch", grants, "warehouse", "POST", [pending, offered])
+        except ValueError as err:
+            assert str(err) == "Conflicting sandbox effect"
+        else:
+            raise AssertionError("Stale update overwrote an unmarked HubSpot contact")
+        assert upsert_posts() == posts_now
+        assert contacts_at_double() == before
+
+    # A newer change and a first binding of identical data each land
+    # once on the selected ID. Replays recover the exact receipt.
+    changed = dict(key="native-change", email=single, name="New Name", updated_at="2026-06-04")
+    identical = dict(key="native-bind", email=shared, name="Member 1000", updated_at="2026-06-03")
+    for offered, ident in ((changed, "980"), (identical, "1000")):
+        receipt = json.dumps([HUBSPOT, "contacts", offered["key"]], separators=(",", ":"))
+        expected = {"committed": 1, "receipts": [receipt]}
+        posts_now = upsert_posts()
+        assert call("dispatch", grants, "warehouse", "POST", [offered]) == expected
+        assert upsert_posts() == posts_now + 1
+        [saved] = [obj for obj in contacts_at_double() if obj["properties"]["email"] == offered["email"]]
+        assert saved["id"] == ident
+        first_name, last_name = offered["name"].split()
+        assert saved["properties"] == dict(email=offered["email"], firstname=first_name, lastname=last_name,
+                                           hs_lastmodifieddate=offered["updated_at"], errand_effect=wire_key(receipt))
+        assert call("dispatch", grants, "warehouse", "POST", [offered]) == expected
+        assert upsert_posts() == posts_now + 1
+
+    # Search must reject a non-canonical modification time even when
+    # updatedAt and hs_lastmodifieddate agree and createdAt is valid.
+    invalid = contact(dict(id="1002", email="invalid@example.test", updated_at="2026-06-01"))
+    invalid["updatedAt"] = invalid["properties"]["hs_lastmodifieddate"] = "2026-06-03T00:00:00"
+    destination(e, "INSERT INTO source_rows VALUES (?,?,?,?)", (HUBSPOT, "contacts", 45, json.dumps(invalid)))
+    posts_now = upsert_posts()
+    try:
+        call("dispatch", grants, "warehouse", "POST",
+             [dict(changed, key="invalid", email="invalid@example.test")])
+    except ValueError as err:
+        assert str(err) == "Invalid HubSpot object"
+    else:
+        raise AssertionError("HubSpot update accepted an unparseable destination stamp")
+    assert upsert_posts() == posts_now
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
