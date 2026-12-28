@@ -47,6 +47,7 @@ The suites ran sequentially from the repository root starting at `d4b1749`, with
 | `python3 tenant/reference_suite.py` | 0 | Four workloads passed on both synthetic fixture pairs. |
 | `python3 tenant/connector_conformance.py` | 0 | All three local contracts and six library connectors passed, including HubSpot. |
 | `python3 tenant/controller_acceptance.py` | 0 | Both synthetic tenants completed provisioning and claim in a networkless QEMU guest. |
+| `python3 tenant/drills.py` | 0 | All seven gates passed, including handover and restore across two networkless QEMU boots. |
 
 ## Documentation
 
