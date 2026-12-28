@@ -260,8 +260,9 @@ def stripe_approval(e, authority, m, pin):
 
 def github_connector(e):
     grants = ["read github.test/issues", "create github.test/issues", "comment github.test/comments"]
-    issues = [dict(number=i, title=f"Issue {i}", body=f"Body {i}", state="open",
-                   updated_at=f"2026-01-0{i}T00:00:00Z") for i in range(1, 6)]
+    issues = [dict(number=i, title=f"Issue {i}", body=f"Body {i}", state="closed" if i == 5 else "open",
+                   updated_at=f"2026-01-0{i}T00:00:00Z") for i in range(1, 7)]
+    issues[3]["pull_request"] = {"url": "https://github.test/repos/errand-fixture/demo/pulls/4"}
     e.broker.connect_reference("crm", GITHUB)
     e.broker.connect_reference("warehouse", GITHUB)
     with connection(e.broker.fixture) as db:
@@ -275,7 +276,7 @@ def github_connector(e):
             return e.broker.request(identity, refs[ref], GITHUB, method, rows, resource=resource)
 
     batch = call("dispatch", grants, "crm", "GET")
-    assert batch["expected"] == 5 and [r["number"] for r in batch["rows"]] == [1, 2, 3, 4, 5]
+    assert batch == {"expected": 5, "rows": [issues[i] for i in (0, 1, 2, 4, 5)]}
     assert destination(e, "SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0 ORDER BY rowid",
                        (GITHUB,)) == [(f"/repos/errand-fixture/demo/issues?state=all&per_page=2&page={n}",) for n in (1, 2, 3)]
     with refused():
@@ -303,24 +304,52 @@ def github_connector(e):
     else:
         raise AssertionError("Changed GitHub payload acknowledged")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (GITHUB,)) == [(1,)]
-    assert call("dispatch", grants, "warehouse", "POST", [note], resource="comments") == \
-        call("dispatch", grants, "warehouse", "POST", [note], resource="comments")
+    comment = call("dispatch", grants, "warehouse", "POST", [note], resource="comments")
+    assert call("dispatch", grants, "warehouse", "POST", [note], resource="comments") == comment
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)) == [(1,)]
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path='/repos/errand-fixture/demo/issues/2/comments'""", (GITHUB,)) == [(1,)]
-    # A business key is global, not per-issue: the adapter scans every other
-    # issue's comments before creating, so replaying the comment key on a
-    # different issue is refused by the adapter itself — no POST is sent —
-    # and never becomes a second durable effect under the same receipt.
+
+    # Close both originals in the destination. The created issue is alone
+    # on page four, so losing state=all on later pages also breaks replay.
+    with connection(e.broker.fixture) as db:
+        [(payload,)] = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='issues'", (GITHUB,))
+        created = dict(json.loads(payload), state="closed")
+        db.execute("UPDATE effects SET payload=? WHERE origin=? AND resource='issues'", (json.dumps(created), GITHUB))
+        issues[1]["state"] = "closed"
+        db.execute("UPDATE source_rows SET payload=? WHERE origin=? AND resource='issues' AND seq=2",
+                   (json.dumps(issues[1]), GITHUB))
+        mixed = recording_doubles.github_issues(db)
+    for query, total, numbers in [("", 4, [1, 3]), ("&state=open", 4, [1, 3]),
+                                  ("&state=closed", 3, [2, 5]), ("&state=all", 7, [1, 2])]:
+        url = urlsplit(f"/repos/errand-fixture/demo/issues?per_page=2&page=1{query}")
+        page, status = recording_doubles.github_list(None, url, mixed)
+        assert status == 200 and page["total_count"] == total
+        assert [item["number"] for item in page["items"]] == numbers
+
+    batch = call("dispatch", grants, "crm", "GET")
+    assert batch == {"expected": 6, "rows": [issues[i] for i in (0, 1, 2, 4, 5)] + [created]}
+    assert call("dispatch", grants, "warehouse", "POST", [row]) == first
+    assert call("dispatch", grants, "warehouse", "POST", [note], resource="comments") == comment
+    for resource, changed in [("issues", dict(row, title="Changed")),
+                              ("comments", dict(note, body="Changed")),
+                              ("comments", dict(note, issue_number=3))]:
+        try:
+            call("dispatch", grants, "warehouse", "POST", [changed], resource=resource)
+        except ValueError as err:
+            assert "Conflicting" in str(err)
+        else:
+            raise AssertionError("Reused a closed issue's key with a different payload or target")
     try:
-        call("dispatch", grants, "warehouse", "POST", [dict(note, issue_number=3)], resource="comments")
+        call("dispatch", grants, "warehouse", "POST", [dict(note, key="pr", issue_number=4)], resource="comments")
     except ValueError as err:
-        assert "Conflicting" in str(err)
+        assert "Unknown GitHub issue" in str(err)
     else:
-        raise AssertionError("Comment key replayed across issues")
-    assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)) == [(1,)]
-    assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
-                             AND path='/repos/errand-fixture/demo/issues/3/comments'""", (GITHUB,)) == [(0,)]
+        raise AssertionError("Comment posted to a pull request")
+    assert destination(e, "SELECT resource, count(*) FROM effects WHERE origin=? GROUP BY resource ORDER BY resource",
+                       (GITHUB,)) == [("comments", 1), ("issues", 1)]
+    assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0",
+                       (GITHUB,)) == [(2,)]
 
     def bearer():
         [(token,)] = sql(e.root, "SELECT token FROM keys WHERE name=?", (GITHUB,), "vault.db")
@@ -353,7 +382,7 @@ def github_connector(e):
 
     with connection(e.broker.fixture) as db:
         db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
-                   (GITHUB, "issues", 6, json.dumps(dict(issues[0], number=6, unexpected=True))))
+                   (GITHUB, "issues", 8, json.dumps(dict(issues[0], number=8, unexpected=True))))
     try:
         call("dispatch", grants, "crm", "GET")
     except ValueError:
@@ -361,7 +390,7 @@ def github_connector(e):
     else:
         raise AssertionError("Drifted GitHub issue accepted")
     with connection(e.broker.fixture) as db:
-        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=6", (GITHUB,))
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq=8", (GITHUB,))
     handler = e.broker.server.RequestHandlerClass
     reply = handler.reply
     def looping(handler, value, code=200):
@@ -377,7 +406,7 @@ def github_connector(e):
         else:
             raise AssertionError("Looping GitHub continuation accepted")
     def restated_total(handler, value, code=200):
-        if handler.path.startswith("/repos/errand-fixture/demo/issues?") and "page=2" in handler.path \
+        if handler.path.startswith("/repos/errand-fixture/demo/issues?") and "&page=2" in handler.path \
                 and isinstance(value, dict) and "total_count" in value:
             value = dict(value, total_count=3)
         reply(handler, value, code)
@@ -391,7 +420,7 @@ def github_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 issues over 3 pages reconciled, preview wrote zero, repeated create/comment one durable effect each, changed payload refused, rotation/revocation and drift rejection verified"
+    return "6 open/closed issues over 4 pages reconciled, PR excluded, closed replays and conflicts sent zero new POSTs"
 
 
 def slack_connector(e):
