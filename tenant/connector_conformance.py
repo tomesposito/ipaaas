@@ -1301,7 +1301,8 @@ def stripe_connector(e):
     return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, rotation preserved the narrowed grant (subscriptions readable, charges refused until re-enrollment), rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + premature end-of-list + omitted object under an unchanged fingerprint + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + malformed status/identifier/currency/customer + wrong-list rejection verified"
 
 
-def hubspot_connector(e):
+@patch.object(recording_doubles, "hubspot_write_stamp", return_value="2026-01-08T12:00:00.123Z")
+def hubspot_connector(e, write_stamp):
     grants = ["read hubspot.test/contacts", "read hubspot.test/companies",
               "upsert hubspot.test/contacts"]
     members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
@@ -1383,6 +1384,14 @@ def hubspot_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='contacts'",
                        (HUBSPOT,)) == [(3,)]
     assert upsert_posts() == 1
+    [(posted,)] = destination(e, """SELECT body FROM requests WHERE origin=? AND preview=0
+                                   AND path='/crm/v3/objects/contacts/batch/upsert'""", (HUBSPOT,))
+    assert all(set(item["properties"]) == {"email", "firstname", "lastname", "errand_effect"}
+               for item in json.loads(posted)["inputs"])
+    reread = call("dispatch", grants, "crm", "GET")["rows"]
+    for source in sync:
+        [saved] = [r for r in reread if r["email"] == source["email"]]
+        assert saved["updated_at"] == write_stamp.return_value != source["updated_at"]
     # A replay finds its markers in the reconciled search and never
     # reaches the double as a second upsert.
     [(before_replay,)] = destination(e, "SELECT max(rowid) FROM requests")
@@ -1430,8 +1439,20 @@ def hubspot_connector(e):
     # upserted so its key is durably bound.
     v1 = {"key": "ver-1", "email": "k@example.test", "name": "Member 20", "updated_at": "2026-01-20"}
     v2 = {"key": "ver-2", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
+    write_stamp.return_value = "2026-01-20T12:00:00Z"
     assert call("dispatch", grants, "warehouse", "POST", [v1])["committed"] == 1
     posts_before = upsert_posts()
+    # Later than the first source row, but still behind or exactly at
+    # the vendor's stamp. Neither change may reach batch upsert.
+    for stamp in ("2026-01-20T11:59:59Z", "2026-01-20T12:00:00.000Z"):
+        try:
+            call("dispatch", grants, "warehouse", "POST", [dict(v2, updated_at=stamp)])
+        except ValueError as err:
+            assert str(err) == "Conflicting sandbox effect"
+        else:
+            raise AssertionError("HubSpot update did not beat the vendor modification time")
+        assert upsert_posts() == posts_before
+    write_stamp.return_value = "2026-01-21T12:00:00Z"
     assert call("dispatch", grants, "warehouse", "POST", [v2])["committed"] == 1
     assert upsert_posts() == posts_before + 1
     try:
@@ -1442,6 +1463,7 @@ def hubspot_connector(e):
         raise AssertionError("Superseded HubSpot occurrence re-applied")
     assert upsert_posts() == posts_before + 1
     same = {"key": "ver-3", "email": "k@example.test", "name": "Member 20b", "updated_at": "2026-01-21"}
+    write_stamp.return_value = "2026-01-22T12:00:00Z"
     assert call("dispatch", grants, "warehouse", "POST", [same]) == \
         {"committed": 1, "receipts": ['["hubspot.test","contacts","ver-3"]']}
     # An identical payload under a new key is a new occurrence: it is
@@ -1780,7 +1802,7 @@ def hubspot_connector(e):
                 if obj["properties"]["email"] == "k@example.test" and len(history) >= 2:
                     # Present the FIRST binding as the current object
                     # with its COMPLETE original properties (Member
-                    # 20, 2026-01-20 — so the payload digest matches
+                    # 20, first vendor stamp — so the digest matches
                     # and only the winner invariant can refuse): the
                     # history itself contradicts the presentation,
                     # because a later binding won.
@@ -2083,7 +2105,9 @@ def hubspot_connector(e):
              "updated_at": "2026-05-01"}
     key_b = {"key": "hist-b", "email": "hist@example.test", "name": "Member 91",
              "updated_at": "2026-05-02"}
+    write_stamp.return_value = "2026-05-01T12:00:00Z"
     assert call("dispatch", grants, "warehouse", "POST", [key_a])["committed"] == 1
+    write_stamp.return_value = "2026-05-02T12:00:00Z"
     assert call("dispatch", grants, "warehouse", "POST", [key_b])["committed"] == 1
     posts_now = upsert_posts()
     try:
@@ -2109,7 +2133,7 @@ def hubspot_connector(e):
                         json.dumps({"email": "g@example.test", "id": "960",
                                     "properties": {"email": "g@example.test", "firstname": "Member",
                                                    "lastname": "9b",
-                                                   "hs_lastmodifieddate": "2026-01-10",
+                                                   "hs_lastmodifieddate": "2026-05-03T12:00:00Z",
                                                    "errand_effect": gate2_marker}}, sort_keys=True)))
         return real_upsert(db, body, media, preview)
 
@@ -2193,6 +2217,7 @@ def hubspot_connector(e):
     # once on the selected ID. Replays recover the exact receipt.
     changed = dict(key="native-change", email=single, name="New Name", updated_at="2026-06-04")
     identical = dict(key="native-bind", email=shared, name="Member 1000", updated_at="2026-06-03")
+    write_stamp.return_value = "2026-06-05T12:00:00Z"
     for offered, ident in ((changed, "980"), (identical, "1000")):
         receipt = json.dumps([HUBSPOT, "contacts", offered["key"]], separators=(",", ":"))
         expected = {"committed": 1, "receipts": [receipt]}
@@ -2200,10 +2225,10 @@ def hubspot_connector(e):
         assert call("dispatch", grants, "warehouse", "POST", [offered]) == expected
         assert upsert_posts() == posts_now + 1
         [saved] = [obj for obj in contacts_at_double() if obj["properties"]["email"] == offered["email"]]
-        assert saved["id"] == ident
+        assert saved["id"] == ident and saved["updatedAt"] == write_stamp.return_value
         first_name, last_name = offered["name"].split()
         assert saved["properties"] == dict(email=offered["email"], firstname=first_name, lastname=last_name,
-                                           hs_lastmodifieddate=offered["updated_at"], errand_effect=wire_key(receipt))
+                                           hs_lastmodifieddate=write_stamp.return_value, errand_effect=wire_key(receipt))
         assert call("dispatch", grants, "warehouse", "POST", [offered]) == expected
         assert upsert_posts() == posts_now + 1
 

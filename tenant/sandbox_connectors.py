@@ -1190,7 +1190,7 @@ def valid_hubspot_write(row):
 def hubspot_properties(row, marker):
     first, _, last = row["name"].partition(" ")
     return {"email": row["email"], "firstname": first, "lastname": last,
-            "hs_lastmodifieddate": row["updated_at"], "errand_effect": marker}
+            "errand_effect": marker}
 
 
 def hubspot_contacts_by_email(objects):
@@ -1315,8 +1315,11 @@ def write_hubspot(rows, send):
         # binding that vanished after the search.
         inputs += [{"idProperty": "email", "id": row["email"], "properties": props,
                     "errand_require_existing": True} for row, props, _ in acked]
+        # The source time stays here. As in the Airtable double, pin
+        # the snapshot used for the freshness check through the write.
+        body = {"inputs": inputs, "errand_collection_version": snapshot_pin["version"]}
         reply = hubspot_send(send, "POST", "/crm/v3/objects/contacts/batch/upsert",
-                             json.dumps({"inputs": inputs}), "application/json",
+                             json.dumps(body), "application/json",
                              wire_key(json.dumps([r for _, _, r in combined], separators=(",", ":"))))
         results = reply.get("results")
         if reply.get("status") != "COMPLETE" or not isinstance(results, list) \
@@ -1325,7 +1328,8 @@ def write_hubspot(rows, send):
         assigned = {}
         for (row, props, _), result in zip(combined, results):
             if not isinstance(result, dict) or set(result) != {"id", "properties", "updatedAt"} \
-                    or result["properties"] != props or result["updatedAt"] != row["updated_at"] \
+                    or hubspot_stamp_key(result["updatedAt"]) is None \
+                    or result["properties"] not in (props, dict(props, hs_lastmodifieddate=result["updatedAt"])) \
                     or not (isinstance(result["id"], str) and result["id"].isascii()
                             and result["id"].isdecimal() and int(result["id"]) > 0):
                 raise ValueError("Unverified HubSpot upsert")

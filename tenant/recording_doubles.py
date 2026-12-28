@@ -12,7 +12,7 @@ import reference_connectors as reference
 from sandbox_connectors import (AIRTABLE, AIRTABLE_BASE, AIRTABLE_FIELDS, AIRTABLE_KEY_FIELD,
                                 AIRTABLE_PATH, AIRTABLE_TABLE, AIRTABLE_TRAVERSAL_LIMIT,
                                 airtable_payload_digest,
-                                GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
+                                GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES, HUBSPOT_CONTACT_DATA,
                                 HUBSPOT_CONTACT_PROPERTIES, hubspot_contacts_by_email, hubspot_payload,
                                 hubspot_payload_digest, hubspot_stamp_key,
                                 REST, SHEETS, SHEETS_READ_SCOPES,
@@ -586,6 +586,14 @@ def hubspot_list(db, url, resource):
     return result, 200
 
 
+def hubspot_snapshot(objects):
+    """Bind both filtered and full searches to the same ordered collection."""
+    members = [{"id": obj["id"], "email": obj["properties"]["email"],
+                "hash": hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()}
+               for obj in objects]
+    return members, hashlib.sha256(json.dumps(members).encode()).hexdigest()
+
+
 def hubspot_search(db, body, media):
     """POST /crm/v3/objects/contacts/search against the double. The
     declared total counts the whole merged universe, but paging stops
@@ -628,12 +636,7 @@ def hubspot_search(db, body, media):
     # one version, and the adapter can verify that every object it
     # accumulated is a member of the pinned snapshot — a stale
     # object under a genuine version is not.
-    collection_members = [{"id": obj["id"], "email": obj["properties"]["email"],
-                           "hash": hashlib.sha256(
-                               json.dumps(obj, sort_keys=True).encode()).hexdigest()}
-                          for obj in full_universe]
-    collection_version = hashlib.sha256(
-        json.dumps(collection_members).encode()).hexdigest()
+    collection_members, collection_version = hubspot_snapshot(full_universe)
     universe = full_universe
     if email is not None:
         universe = [obj for obj in universe if obj["properties"]["email"] == email]
@@ -661,6 +664,11 @@ def hubspot_search(db, body, media):
     return result, 200
 
 
+def hubspot_write_stamp():
+    """The double's UTC clock, independent of the sync's source rows."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def hubspot_upsert(db, body, media, preview):
     """POST /crm/v3/objects/contacts/batch/upsert against the double:
     inputs keyed on email via idProperty. The errand_effect marker is
@@ -670,8 +678,8 @@ def hubspot_upsert(db, body, media, preview):
     if media != "application/json":
         return {}, 400
     data = json.loads(body)
-    if not isinstance(data, dict) or set(data) != {"inputs"} or not isinstance(data["inputs"], list) \
-            or not data["inputs"]:
+    if not isinstance(data, dict) or set(data) != {"inputs", "errand_collection_version"} \
+            or not isinstance(data["inputs"], list) or not data["inputs"]:
         return {}, 400
     for item in data["inputs"]:
         props = item.get("properties") if isinstance(item, dict) else None
@@ -679,10 +687,9 @@ def hubspot_upsert(db, body, media, preview):
                 <= {"idProperty", "id", "properties", "errand_require_existing"} \
                 or ("errand_require_existing" in item and item["errand_require_existing"] is not True) \
                 or item["idProperty"] != "email" or not isinstance(props, dict) \
-                or set(props) != set(HUBSPOT_CONTACT_PROPERTIES) \
+                or set(props) != set(HUBSPOT_CONTACT_DATA) | {"errand_effect"} \
                 or not all(isinstance(v, str) for v in props.values()) \
                 or not props["email"] or "@" not in props["email"] \
-                or not props["hs_lastmodifieddate"] \
                 or not re.fullmatch(r"[0-9a-f]{64}", props["errand_effect"]):
             return {}, 400
     error = hubspot_access_error(db, "crm.objects.contacts.write")
@@ -698,15 +705,7 @@ def hubspot_upsert(db, body, media, preview):
     # Validate the whole batch against the marker ledger before any
     # insert: a conflict on a later input must not leave earlier
     # inputs of the same call committed.
-    epoch = (datetime.min.replace(tzinfo=timezone.utc), "")
-    latest = {}
-    for rowid, raw in db.execute("SELECT rowid, payload FROM effects WHERE origin=? "
-                                 "AND resource='contacts'", (HUBSPOT,)):
-        saved = json.loads(raw)
-        stamp = hubspot_stamp_key(saved["properties"]["hs_lastmodifieddate"]) or epoch
-        prior = latest.get(saved["email"])
-        if prior is None or (stamp, rowid) > (prior[0], prior[1]):
-            latest[saved["email"]] = (stamp, rowid, saved)
+    write_stamp = hubspot_write_stamp()
     seen_inputs, seen_emails = {}, {}
     for item in data["inputs"]:
         props = item["properties"]
@@ -731,8 +730,9 @@ def hubspot_upsert(db, body, media, preview):
             # vanished after the search: refuse the whole call
             # rather than silently recreating it as a new effect.
             return {"status": "error", "message": "Required binding missing for this key"}, 409
-        offered = hubspot_payload(props)
+        current = by_email.get(props["email"])
         if prior:
+            offered = hubspot_payload(props)
             saved = json.loads(prior[0])
             if saved["email"] != props["email"] \
                     or saved["properties"]["errand_effect"] != props["errand_effect"] \
@@ -744,46 +744,45 @@ def hubspot_upsert(db, body, media, preview):
             # caller's search, the batch must not be acknowledged
             # (and its other inputs must not commit) under a receipt
             # whose data is no longer in place.
-            current = latest.get(props["email"])
-            if current is None or hubspot_payload(current[2]["properties"]) != offered:
+            if current is None or hubspot_payload(current["properties"]) != offered:
                 return {"status": "error", "message": "Superseded effect for this key"}, 409
-            continue
-        current = latest.get(props["email"])
-        if current is not None:
-            # Supersession is revalidated inside this transaction, so
-            # an update committed by another dispatch after the
-            # caller's search cannot be silently overwritten by a
-            # stale one: a differing payload under a new key must be
-            # strictly newer than the occurrence in place (an
-            # identical payload merely rebinds, as at the adapter).
-            held = hubspot_payload(current[2]["properties"])
-            if held != offered and (hubspot_stamp_key(props["hs_lastmodifieddate"]) or epoch) \
-                    <= current[0]:
-                return {"status": "error", "message": "Superseded effect for this email"}, 409
+        elif current and hubspot_stamp_key(write_stamp) < hubspot_stamp_key(current["updatedAt"]):
+            # A backwards clock could leave this binding hidden behind
+            # an earlier write in the double's time-ordered history.
+            return {"status": "error", "message": "Contact clock moved backwards"}, 409
+    # Modeled precondition, as in the Airtable double. The adapter
+    # compared source time with the contact it saw. Refuse any change
+    # since that comparison before committing even the first input.
+    _, version = hubspot_snapshot(universe)
+    if data["errand_collection_version"] != version:
+        return {"status": "error", "message": "Contact collection changed"}, 409
     next_id = max([int(obj["id"]) for obj in universe], default=0)
     results = []
     for item in data["inputs"]:
         props = item["properties"]
         key = "marker:" + props["errand_effect"]
-        payload = {"email": props["email"], "properties": props}
         prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='contacts' "
                            "AND business_key=?", (HUBSPOT, key)).fetchone()
         if prior:
             assigned = json.loads(prior[0])["id"]
+            # Revalidation of a binding never advances the contact's clock.
+            stamp = by_email[props["email"]]["properties"]["hs_lastmodifieddate"]
         else:
+            stamp = write_stamp
             existing = by_email.get(props["email"])
             if existing is not None:
                 assigned = existing["id"]
             else:
                 next_id += 1
                 assigned = str(next_id)
-            payload["id"] = assigned
+            payload = {"id": assigned, "email": props["email"],
+                       "properties": dict(props, hs_lastmodifieddate=stamp)}
             if not preview:
                 db.execute("INSERT INTO effects VALUES (?,?,?,?)",
                            (HUBSPOT, "contacts", key, json.dumps(payload, sort_keys=True)))
-            by_email[props["email"]] = {"id": assigned, "properties": props}
-        results.append({"id": assigned, "properties": props,
-                        "updatedAt": props["hs_lastmodifieddate"]})
+            by_email[props["email"]] = payload
+        results.append({"id": assigned, "properties": dict(props, hs_lastmodifieddate=stamp),
+                        "updatedAt": stamp})
     return {"status": "COMPLETE", "results": results}, 201
 
 
