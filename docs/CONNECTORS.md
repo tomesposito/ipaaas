@@ -109,8 +109,16 @@ exists to absorb each named vendor's quirks once, with proof.
   key — the business receipt travels as the `errand_effect` custom
   property; 429 rate limits classified as throttling.
 - **Contact updates** target the same contact as reads. Both break ties
-  by choosing the larger numeric ID. A sync can change an existing contact
-  only if the update is strictly newer, even on the first sync.
+  by choosing the larger numeric ID. Contact lists and searches request
+  `errand_effect`. HubSpot sets the modification time. Even on the first
+  sync, changing contact data requires a source `updated_at` strictly
+  later than the contact's `hs_lastmodifieddate`.
+- **Receipt verification** covers the local double's modeled surface.
+  Its snapshot fields (`collection_version`, `collection_members` and
+  `result_version`), `search_capped` indicator, `errand_collection_version`
+  precondition, `errand_effect_history` and `errand_require_existing`
+  ride-along flag are modeling aids that HubSpot does not provide.
+  Live use would keep binding history in connector-owned state.
 - **Manifest template:** `tenant/workloads/hubspot-sync-manifest.json`
 - **Report:** `docs/CONNECTORS-C-05-REPORT.md`
 
