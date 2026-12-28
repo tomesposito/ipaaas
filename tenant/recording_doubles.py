@@ -820,11 +820,9 @@ def airtable_retry_after(db):
         return 1
 
 
-def airtable_created(updated):
-    """The createdTime for a record the upsert creates: the row's
-    Updated stamp as a full UTC timestamp — a plain date gains
-    midnight, a full timestamp is used as-is (never suffixed twice)."""
-    return updated if "T" in updated else updated + "T00:00:00Z"
+def airtable_created():
+    """Assign creation time independently of the caller's business data."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def airtable_universe(db):
@@ -1720,7 +1718,7 @@ def airtable_upsert(db, body, media, preview):
             while would_be in taken:
                 would_be += "x"
             record = {"id": would_be,
-                      "createdTime": airtable_created(fields["Updated"]), "fields": fields}
+                      "createdTime": airtable_created(), "fields": fields}
         else:
             taken = {r["id"] for r in universe} | {r["id"] for r in results} \
                 | {row[0] for row in db.execute("SELECT id FROM airtable_seen_ids")}
@@ -1728,7 +1726,7 @@ def airtable_upsert(db, body, media, preview):
             while f"rec{next_suffix}" in taken:
                 next_suffix += 1
             record = {"id": f"rec{next_suffix}",
-                      "createdTime": airtable_created(fields["Updated"]), "fields": fields}
+                      "createdTime": airtable_created(), "fields": fields}
         if not preview:
             db.execute("INSERT INTO effects VALUES (?,?,?,?)",
                        (AIRTABLE, "records", key, json.dumps(record, sort_keys=True)))

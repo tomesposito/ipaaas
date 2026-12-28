@@ -2613,11 +2613,11 @@ def airtable_connector(e):
     assert call("dispatch", grants, "warehouse", "POST", ten)["committed"] == 10
     assert upsert_calls() == calls_now + 1
     # A row whose Updated stamp is a full UTC timestamp writes and
-    # reads back cleanly: the created record's createdTime is that
-    # stamp, not a date with a second timestamp suffixed.
+    # reads back cleanly with a separate vendor creation time.
     stamp_row = {"key": "stamp-1", "email": "stamp@example.test", "name": "Member 92",
                  "updated_at": "2026-03-05T10:30:00Z"}
-    assert call("dispatch", grants, "warehouse", "POST", [stamp_row])["committed"] == 1
+    with patch.object(recording_doubles, "airtable_created", return_value="2026-04-01T10:11:12.345Z"):
+        assert call("dispatch", grants, "warehouse", "POST", [stamp_row])["committed"] == 1
     stamped = [r for r in call("dispatch", grants, "crm", "GET")["rows"]
                if r["email"] == "stamp@example.test"]
     assert stamped == [{"id": stamped[0]["id"], "email": "stamp@example.test",
@@ -2625,7 +2625,7 @@ def airtable_connector(e):
     stamp_marker = hashlib.sha256(b'["airtable.test","records","stamp-1"]').hexdigest()
     [(saved,)] = destination(e, "SELECT payload FROM effects WHERE origin=? AND business_key=?",
                              (AIRTABLE, "marker:" + stamp_marker))
-    assert json.loads(saved)["createdTime"] == "2026-03-05T10:30:00Z"
+    assert json.loads(saved)["createdTime"] == "2026-04-01T10:11:12.345Z"
 
     # Auth at the vendor: a read-only PAT cannot upsert (403 surfaced
     # as a refusal) while reads still work.
