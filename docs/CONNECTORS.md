@@ -25,13 +25,13 @@ exists to absorb each named vendor's quirks once, with proof.
 - **Auth:** personal access token held in the vault, sent as a Bearer token;
   rotation replaces the token and invalidates the old one, revocation cuts
   access.
-- **Quirks absorbed:** Link-header pagination (modeled as a `link_next`
-  field) with the declared `total_count` pinned on the first page and
-  reconciled before commit; primary and secondary rate limits; no
-  idempotency keys on writes — the connector deduplicates on the business
-  receipt (marker search across all issues' comments before creating).
+- **Pagination and retries** · The connector requests open and closed issues
+  with `state=all`. It follows the modeled `link_next` and reconciles the
+  double's pinned `total_count` before excluding pull requests. It checks
+  issue bodies and comments for saved markers so closing an issue preserves
+  retry protection.
 - **Manifest template:** `tenant/workloads/github-issues-manifest.json`
-- **Report:** `docs/CONNECTORS-C-01-REPORT.md`
+- **Report:** `docs/CONNECTORS-C-01-REPORT.md` and [closed issue retries](GITHUB-38-REPORT.md)
 
 ## C-02 — Slack (`slack.test`)
 
