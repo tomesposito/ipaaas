@@ -33,7 +33,9 @@ The `hubspot_connector` case in `tenant/connector_conformance.py` controls the d
 | History and races | A historical replay succeeded with a different source time and unchanged data. Its mixed-batch replay preserved the current vendor time. A disappearing binding, supersession during dispatch, a new contact appearing after search and a backwards clock each prevented the batch from landing. |
 | Issue #35 | All cases passed. The only changed expectations were the saved times for the June 4 change on ID 980 and the June 3 first binding on ID 1000. Both now assert June 5 at noon UTC. Duplicate selection, stale and equal-time refusals, replay counts, malformed stamps and filtered fallback still passed. |
 
-A separate local probe used the double's unfrozen UTC clock. It rejected a request that included the system property, accepted a reply containing just the writable properties and canonical `updatedAt`, and confirmed the same time in list and search. Replay and two stale attempts left the upsert count at one.
+A separate local probe used the double's unfrozen UTC clock. The double rejected an input containing the system property. The adapter accepted a reply with just the writable properties alongside the ID and canonical `updatedAt`. List and search returned that same time. Replay and two stale attempts left the upsert count at one.
+
+Twelve additional synthetic preview probes altered the status, result count, ID type or value, ID ownership, property set or vendor times. All raised `Unverified HubSpot upsert` and left zero effects.
 
 ## Full regression
 
@@ -44,6 +46,7 @@ The suites ran sequentially from the repository root starting at `d4b1749`, with
 | `python3 tenant/acceptance.py` | 0 | Owner flow, drift handling, watchdog replacement and recovery passed. |
 | `python3 tenant/reference_suite.py` | 0 | Four workloads passed on both synthetic fixture pairs. |
 | `python3 tenant/connector_conformance.py` | 0 | All three local contracts and six library connectors passed, including HubSpot. |
+| `python3 tenant/controller_acceptance.py` | 0 | Both synthetic tenants completed provisioning and claim in a networkless QEMU guest. |
 
 ## Documentation
 
