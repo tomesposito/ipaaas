@@ -108,6 +108,9 @@ exists to absorb each named vendor's quirks once, with proof.
   upsert keyed on email (`idProperty: "email"`) with no vendor idempotency
   key — the business receipt travels as the `errand_effect` custom
   property; 429 rate limits classified as throttling.
+- **Contact updates** target the same contact as reads. Both break ties
+  by choosing the larger numeric ID. A sync can change an existing contact
+  only if the update is strictly newer, even on the first sync.
 - **Manifest template:** `tenant/workloads/hubspot-sync-manifest.json`
 - **Report:** `docs/CONNECTORS-C-05-REPORT.md`
 
