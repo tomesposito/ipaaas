@@ -2212,6 +2212,15 @@ def hubspot_connector(e):
     else:
         raise AssertionError("HubSpot update accepted an unparseable destination stamp")
     assert upsert_posts() == posts_now
+
+    # Over the ceiling, the filtered search for a different email can
+    # still reconcile. Its upsert must not rank the invalid contact.
+    destination(e, "UPDATE hubspot_meta SET value='1' WHERE key='search_limit'")
+    assert call("dispatch", grants, "warehouse", "POST", [pending]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","pending"]']}
+    assert upsert_posts() == posts_now + 1
+    destination(e, "UPDATE hubspot_meta SET value='10000' WHERE key='search_limit'")
+
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording

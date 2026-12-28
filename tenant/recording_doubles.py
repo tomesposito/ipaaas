@@ -691,7 +691,10 @@ def hubspot_upsert(db, body, media, preview):
     if hubspot_throttled(db, "upsert"):
         return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
     universe = hubspot_universe(db, "contacts")
-    by_email = hubspot_contacts_by_email(universe)
+    # Filtered searches only validate the target emails. Rank those
+    # contacts, but keep the full collection for allocating new IDs.
+    targets = {item["properties"]["email"] for item in data["inputs"]}
+    by_email = hubspot_contacts_by_email(obj for obj in universe if obj["properties"]["email"] in targets)
     # Validate the whole batch against the marker ledger before any
     # insert: a conflict on a later input must not leave earlier
     # inputs of the same call committed.
