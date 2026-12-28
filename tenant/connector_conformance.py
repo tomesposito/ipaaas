@@ -2777,7 +2777,99 @@ def airtable_connector(e):
                        (AIRTABLE,)) == [(effects_now + 1,)]
     assert upsert_calls() == calls_now + 1
 
-    return "5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (a multiply-matched key field refused the sync whole until the duplicate was resolved, preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound and the superseded key's replay then acknowledged from the binding history with no PATCH, an 11-record batch refused whole at the vendor's 10-per-request limit in both lanes (no wire PATCH) and a 10-record batch landed in one PATCH (replay no further PATCH), a write for an email whose marked record sits behind an unmarked duplicate refused as ambiguous while another email's write landed, a full-timestamp row wrote and read back cleanly, an expired offset restarted the traversal cleanly (each record once), endlessly expiring offsets refused after bounded restarts and a write whose traversal restarted still landed exactly once, the base rate limit retried then surfaced as throttling with Retry-After honored in full, a read-only PAT could not upsert, rotation/revocation verified (rotation preserved a read-only grant, revocation refused writes too), drift + unexpected page field + premature end-of-list rejected"
+    # Change the actual destination after the adapter has received
+    # the last page. No PATCH handler participates in the refusal.
+    def write(rows):
+        return call("dispatch", grants, "warehouse", "POST", rows)
+
+    def conflict(rows):
+        try:
+            write(rows)
+        except ValueError as err:
+            assert str(err) == "Conflicting sandbox effect"
+        else:
+            raise AssertionError("Stale Airtable batch acknowledged")
+
+    def contents():
+        return destination(e, """SELECT seq,payload FROM source_rows WHERE origin=? AND resource='records'
+                                 ORDER BY seq""", (AIRTABLE,))
+
+    def replace(seq, value):
+        with connection(e.broker.fixture) as db:
+            db.execute("DELETE FROM source_rows WHERE origin=? AND resource='records' AND seq=?", (AIRTABLE, seq))
+            if value is not None:
+                db.execute("INSERT INTO source_rows VALUES (?,?,?,?)", (AIRTABLE, "records", seq, value))
+
+    [(seq, raw)] = [(i, data) for i, data in contents() if json.loads(data)["fields"].get("Email") == v2["email"]]
+    held = json.loads(raw)
+    edited = dict(held, fields=dict(held["fields"], Name="External edit"))
+    fresh = dict(v2, key="mixed-new", email="mixed@example.test")
+    update = dict(v2, key="newer", updated_at="2026-04-02")
+    traverse = sandbox_connectors.airtable_records
+    before = upsert_calls()
+    for changed in (edited, None, dict(held, id="recReplacement"),
+                    dict(held, createdTime="2026-01-01T00:00:00Z")):
+        for rows in ([update], [fresh, v2]):
+            snapshots = []
+
+            def intervene(send):
+                result = traverse(send)
+                if not snapshots:
+                    replace(seq, json.dumps(changed) if changed else None)
+                    snapshots.append(contents())
+                return result
+
+            with patch.object(sandbox_connectors, "airtable_records", intervene):
+                conflict(rows)
+            assert snapshots == [contents()] and upsert_calls() == before
+            # Replaying after a fresh traversal must still fail, even
+            # when the marker was copied to the replacement record.
+            conflict([v2, fresh])
+            assert snapshots == [contents()] and upsert_calls() == before
+            replace(seq, raw)
+
+    # Historical keys cannot be rebound to newer payloads or other
+    # emails. A duplicate arriving before planning also blocks fresh rows.
+    for stale in (v1, dict(v2, updated_at="2026-04-03"), dict(v2, email="moved@example.test")):
+        conflict([fresh, stale])
+    duplicate = dict(held, id="recDuplicate", fields={k: v for k, v in held["fields"].items()
+                                                    if k != "ErrandEffect"})
+    replace(500, json.dumps(duplicate))
+    snapshot = contents()
+    conflict([fresh, v2])
+    assert contents() == snapshot and upsert_calls() == before
+    replace(500, None)
+
+    # A 429 opens another race window. Change the historical row
+    # during the wait and require refusal before a second PATCH.
+    with connection(e.broker.fixture) as db:
+        db.execute("INSERT INTO airtable_rate VALUES ('upsert', 1)")
+    with patch("time.sleep", lambda delay: replace(seq, json.dumps(edited))):
+        conflict([fresh, v2])
+    assert upsert_calls() == before + 1
+    assert not any(json.loads(data)["fields"].get("Email") == fresh["email"] for _, data in contents())
+    replace(seq, raw)
+
+    # A valid mixed batch writes just the new record. Both receipts
+    # replay without another write, leaving the current marker intact.
+    mixed = write([fresh, v2])
+    assert mixed == {"committed": 2, "receipts": ['["airtable.test","records","mixed-new"]',
+                                                  '["airtable.test","records","ver-2"]']}
+    assert write([fresh, v2]) == mixed and upsert_calls() == before + 2
+    wire = destination(e, """SELECT body,replay_key FROM requests JOIN wire_headers ON requests.rowid=request_id
+                             WHERE origin=? AND method='PATCH' ORDER BY request_id""", (AIRTABLE,))
+    for body, key in wire:
+        data = json.loads(body)
+        assert key is None and set(data) == {"performUpsert", "records"}
+        assert data["performUpsert"] == {"fieldsToMergeOn": ["Email"]}
+        assert all(set(item) == {"fields"} and set(item["fields"]) == {"Name", "Email", "Updated", "ErrandEffect"}
+                   for item in data["records"])
+    assert [item["fields"]["Email"] for item in json.loads(wire[-1][0])["records"]] == [fresh["email"]]
+    saved = [json.loads(data) for _, data in contents()]
+    assert [r for r in saved if r["fields"].get("Email") == v2["email"]] == [held]
+    assert sum(r["fields"].get("Email") == fresh["email"] for r in saved) == 1
+
+    return "Pre-PATCH edits, deletions, replacements, duplicate matches and stale mixed replays refused, valid mixed replay wrote only the new row, 5 records over 3 offset pages deduped to 4 by Email (latest wins, empty email kept), the B-04 sync shape ran against the double (a multiply-matched key field refused the sync whole until the duplicate was resolved, preview zero effects, one PATCH upsert for 3 records, replay acknowledged from the reconciled list with no second PATCH), changed payload and cross-email key reuse refused, conflicting batch refused whole, two rows for one email refused whole, a newer occurrence superseded and its replay refused as stale, an identical payload under a new key upserted so the key is durably bound and the superseded key's replay then acknowledged from the binding history with no PATCH, an 11-record batch refused whole at the vendor's 10-per-request limit in both lanes (no wire PATCH) and a 10-record batch landed in one PATCH (replay no further PATCH), a write for an email whose marked record sits behind an unmarked duplicate refused as ambiguous while another email's write landed, a full-timestamp row wrote and read back cleanly, an expired offset restarted the traversal cleanly (each record once), endlessly expiring offsets refused after bounded restarts and a write whose traversal restarted still landed exactly once, the base rate limit retried then surfaced as throttling with Retry-After honored in full, a read-only PAT could not upsert, rotation/revocation verified (rotation preserved a read-only grant, revocation refused writes too), drift + unexpected page field + premature end-of-list rejected"
 
 
 CASES = (
