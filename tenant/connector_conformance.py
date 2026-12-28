@@ -1401,6 +1401,13 @@ def hubspot_connector(e, write_stamp):
                                  AND preview=0 AND path='/crm/v3/objects/contacts/search'""",
                            (before_replay, HUBSPOT))
     assert searches and all("errand_effect" in json.loads(body)["properties"] for body, in searches)
+    # The double must not supply the marker to the old request shape.
+    missing = json.loads(searches[0][0])
+    missing["properties"].remove("errand_effect")
+    with connection(e.broker.fixture) as db:
+        assert recording_doubles.hubspot_search(db, json.dumps(missing), "application/json")[1] == 400
+        for query in ("limit=2", "limit=2&properties=" + ",".join(missing["properties"])):
+            assert recording_doubles.hubspot_list(db, urlsplit("?" + query), "contacts")[1] == 400
     try:
         call("dispatch", grants, "warehouse", "POST", [dict(row, name="Changed Member")])
     except ValueError as err:
@@ -1997,6 +2004,31 @@ def hubspot_connector(e, write_stamp):
             pass
         else:
             raise AssertionError("HubSpot upsert reply sharing one object id accepted")
+
+    # Damage only the acknowledgement after a real local write. Keep
+    # both vendor fields in agreement even for the invalid timestamp.
+    def tampered_upsert(handler, value, code=200):
+        if handler.path == "/crm/v3/objects/contacts/batch/upsert" and code == 201:
+            [result] = value["results"]
+            if field == "updatedAt":
+                result["updatedAt"] = result["properties"]["hs_lastmodifieddate"] = "2026-01-22T12:00:00"
+            else:
+                result["properties"][field] = "0" * 64 if field == "errand_effect" else "other@example.test"
+        reply(handler, value, code)
+
+    for field in ("email", "firstname", "lastname", "errand_effect", "updatedAt"):
+        probe = dict(row, key="reply-" + field, email="reply-" + field + "@example.test")
+        posts_now = upsert_posts()
+        with patch.object(handler, "reply", tampered_upsert):
+            try:
+                call("dispatch", grants, "warehouse", "POST", [probe])
+            except ValueError as err:
+                assert str(err) == "Unverified HubSpot upsert"
+            else:
+                raise AssertionError(f"HubSpot upsert accepted a tampered {field}")
+        assert call("dispatch", grants, "warehouse", "POST", [probe])["committed"] == 1
+        assert upsert_posts() == posts_now + 1
+
     # Equal-stamp key binding is insertion-ordered, not hash-ordered:
     # two keys bind the same payload at the same stamp in this order,
     # and the second key's replay is acknowledged from the search
@@ -2020,6 +2052,14 @@ def hubspot_connector(e, write_stamp):
     assert call("dispatch", grants, "warehouse", "POST", [ord_first]) == \
         {"committed": 1, "receipts": ['["hubspot.test","contacts","ord-z"]']}
     assert upsert_posts() == posts_now
+    # A historical replay riding with a fresh row must validate its
+    # original data without changing the timestamp of the current row.
+    write_stamp.return_value = "2026-01-26T12:00:00Z"
+    mixed = dict(row, key="mixed", email="mixed@example.test")
+    assert call("dispatch", grants, "warehouse", "POST", [v2, mixed])["committed"] == 2
+    held = {r["email"]: r["updated_at"] for r in call("dispatch", grants, "crm", "GET")["rows"]}
+    assert held[v2["email"]] == "2026-01-22T12:00:00Z" and held[mixed["email"]] == write_stamp.return_value
+    assert upsert_posts() == posts_now + 1
     # A non-canonical name (trailing space) is refused at the broker
     # before egress: it would project lossily onto firstname/lastname
     # and could share a projected payload with a different name.
@@ -2227,10 +2267,43 @@ def hubspot_connector(e, write_stamp):
         [saved] = [obj for obj in contacts_at_double() if obj["properties"]["email"] == offered["email"]]
         assert saved["id"] == ident and saved["updatedAt"] == write_stamp.return_value
         first_name, last_name = offered["name"].split()
-        assert saved["properties"] == dict(email=offered["email"], firstname=first_name, lastname=last_name,
-                                           hs_lastmodifieddate=write_stamp.return_value, errand_effect=wire_key(receipt))
+        data = dict(email=offered["email"], firstname=first_name, lastname=last_name)
+        assert saved["properties"] == dict(data, hs_lastmodifieddate=write_stamp.return_value,
+                                           errand_effect=wire_key(receipt))
+        [binding] = saved["errand_effect_history"]
+        assert binding["payload"] == hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
         assert call("dispatch", grants, "warehouse", "POST", [offered]) == expected
         assert upsert_posts() == posts_now + 1
+
+    # A new binding must never be hidden by a backwards vendor clock.
+    before = contacts_at_double()
+    write_stamp.return_value = "2026-06-05T11:59:59Z"
+    try:
+        call("dispatch", grants, "warehouse", "POST", [pending, dict(identical, key="backwards")])
+    except ValueError as err:
+        assert str(err) == "Conflicting sandbox effect"
+    else:
+        raise AssertionError("HubSpot bound a key behind a newer vendor stamp")
+    assert contacts_at_double() == before
+    write_stamp.return_value = "2026-06-05T12:00:00Z"
+
+    # A new key has no ledger entry to recheck. A contact appearing
+    # after search must still invalidate the entire plan at commit.
+    concurrent = contact(dict(id="981", email="arrived@example.test", updated_at="2026-06-05"))
+
+    def after_search(db, body, media, preview):
+        db.execute("INSERT INTO source_rows VALUES (?,?,?,?)", (HUBSPOT, "contacts", 39, json.dumps(concurrent)))
+        return real_upsert(db, body, media, preview)
+
+    with patch.object(recording_doubles, "hubspot_upsert", after_search):
+        try:
+            call("dispatch", grants, "warehouse", "POST",
+                 [pending, dict(changed, key="arrived", email="arrived@example.test")])
+        except ValueError as err:
+            assert str(err) == "Conflicting sandbox effect"
+        else:
+            raise AssertionError("HubSpot committed a batch against an obsolete search")
+    assert contacts_at_double() == sorted([*before, concurrent], key=lambda obj: int(obj["id"]))
 
     # Search must reject a non-canonical modification time even when
     # updatedAt and hs_lastmodifieddate agree and createdAt is valid.
