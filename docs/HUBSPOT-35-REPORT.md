@@ -34,6 +34,16 @@ The case seeds contacts directly in the double's `source_rows` without markers o
 
 Separate local probes checked historical acknowledgement on the selected duplicate, rejection of a changed historical payload and ordering of fractional timestamps beyond microsecond precision.
 
+## Full regression
+
+The run started on December 27, 2026 (Central time) at `95c046d` on local `main`. The suites ran one at a time from the repository root with `~/workspace/tools/go1.23.4/bin` first on `PATH` and `IPAAS_DRILL_KERNEL` set to `~/workspace/tools/drill-kernel/vmlinuz` (Linux 6.8.0-151-generic).
+
+| Command | Exit | Evidence |
+| --- | ---: | --- |
+| `python3 tenant/acceptance.py` | 0 | The owner flow, drift handling, watchdog restart and recovery checks passed. |
+| `python3 tenant/reference_suite.py` | 0 | All four workloads passed on each of two fixture pairs. |
+| `python3 tenant/connector_conformance.py` | 0 | All three local contracts and six library connectors passed, including the HubSpot cases above. |
+
 ## Documentation
 
 The [contract](CONNECTOR-CONTRACT.md) and [connector guide](CONNECTORS.md) clarify first-sync protection and how duplicate contacts are selected. The original C-05 report is unchanged. The [December 27, 2026 release notes](help/release-notes.html) include a Fixed entry. A check of the help center found no article describing this behavior, so no article needed an edit.
