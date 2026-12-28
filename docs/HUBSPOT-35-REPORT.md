@@ -43,6 +43,10 @@ The run started on December 27, 2026 (Central time) at `95c046d` on local `main`
 | `python3 tenant/acceptance.py` | 0 | The owner flow, drift handling, watchdog restart and recovery checks passed. |
 | `python3 tenant/reference_suite.py` | 0 | All four workloads passed on each of two fixture pairs. |
 | `python3 tenant/connector_conformance.py` | 0 | All three local contracts and six library connectors passed, including the HubSpot cases above. |
+| `python3 tenant/controller_acceptance.py` | 0 | Both synthetic tenants completed provisioning and claim in a networkless QEMU guest. |
+| `python3 tenant/drills.py` | 0 | All seven gates passed, including handover and restore across two networkless QEMU boots. |
+
+Acceptance required local loopback sockets. An earlier drill attempt lacked a guest tool. After the reboot, handover and restore stopped because the guest copy of `broker.py` inherited the workspace's group (65534), giving the simulated operator write access. The full drill rerun used a private `TMPDIR` under `/tmp` (mode `0700`, owned by `root:root`). The guest file retained mode `0660` with group 0, and the original operator write-denial check passed.
 
 ## Documentation
 
