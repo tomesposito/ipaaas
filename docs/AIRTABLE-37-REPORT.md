@@ -40,3 +40,17 @@ Airtable supplies no atomic condition tying the list to the PATCH. Both passes c
 The local receipt commit and remote effect are separate. An uncertain write needs reconciliation before resuming. A surviving marker can recover a matching receipt. If the marker and local evidence are both lost, the adapter cannot reconstruct that history. Old synthetic overlay fixtures are superseded by fresh fixtures. No historical vendor bindings were imported.
 
 **IDD candidate** · Before live enablement, decide whether the residual concurrent-writer window is acceptable for shared tables. No live-use policy was changed here.
+
+## Full regression
+
+I ran the following commands sequentially from a clean local clone of `98c6d37`, with `~/workspace/tools/go1.23.4/bin` first on PATH (Go 1.23.4), `IPAAS_DRILL_KERNEL=~/workspace/tools/drill-kernel/vmlinuz` and a private temporary directory. The initial sandbox attempt could not bind the loopback server. The complete run used local sockets and networkless QEMU guests. Only documentation and descriptive manifest text changed after the tested commit.
+
+| Command | Exit | Evidence |
+| --- | ---: | --- |
+| `python3 tenant/acceptance.py` | 0 | Owner flow, discrepancy handling, watchdog and recovery passed. |
+| `python3 tenant/reference_suite.py` | 0 | 4/4 workloads passed on each of two fixture pairs. |
+| `python3 tenant/connector_conformance.py` | 0 | 3/3 local contracts and all six library connectors passed, including the Airtable cases above. |
+| `python3 tenant/controller_acceptance.py` | 0 | Both synthetic tenants completed provisioning and claim. |
+| `python3 tenant/drills.py` | 0 | 7/7 gates passed, including handover and restore across two guest boots. |
+
+All changes stayed local on main. Cold Muse review and independent verification remain with the sweep before publication.
