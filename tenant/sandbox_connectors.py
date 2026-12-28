@@ -337,13 +337,14 @@ GITHUB_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
 
 
 def github_page(send, path):
-    """One GitHub list page. The vendor's Link header arrives modeled as the
+    """Traverse a GitHub list. The vendor's Link header arrives modeled as the
     link_next field because the broker reply envelope is a JSON object. The
     first page's declared total is pinned: a later page that restates it is
     drift, and the accumulated rows must reconcile with it exactly."""
+    query = "state=all&" if path == GITHUB_REPO + "/issues" else ""
     rows, seen, page_number, total = [], set(), 1, None
     while True:
-        page = send("GET", f"{path}?per_page={PAGE_SIZE}&page={page_number}")
+        page = send("GET", f"{path}?{query}per_page={PAGE_SIZE}&page={page_number}")
         declared, items, nxt = page.get("total_count"), page.get("items"), page.get("link_next")
         if type(declared) is not int or declared < 0 or not isinstance(items, list) or not isinstance(nxt, str):
             raise ValueError("Invalid GitHub page")
@@ -364,12 +365,28 @@ def github_page(send, path):
     return rows
 
 
+def github_issue_inventory(send):
+    # Pull requests share issue numbers and consume page slots. Reconcile
+    # the complete list before exposing only issues to reads and scans.
+    issues, numbers = [], set()
+    for item in github_page(send, GITHUB_REPO + "/issues"):
+        if not isinstance(item, dict):
+            raise ValueError("Invalid GitHub issue")
+        row = item.copy()
+        if "pull_request" in row and not isinstance(row.pop("pull_request"), dict):
+            raise ValueError("Invalid GitHub pull request")
+        if not valid_issue(row):
+            raise ValueError("Invalid GitHub issue")
+        if row["number"] in numbers:
+            raise ValueError("Duplicate GitHub issue")
+        numbers.add(row["number"])
+        if "pull_request" not in item:
+            issues.append(row)
+    return issues, numbers
+
+
 def read_github(send):
-    rows = github_page(send, GITHUB_REPO + "/issues")
-    if not all(valid_issue(row) for row in rows):
-        raise ValueError("Invalid GitHub issue")
-    if len({row["number"] for row in rows}) != len(rows):
-        raise ValueError("Duplicate GitHub issue")
+    rows, _ = github_issue_inventory(send)
     return dict(rows=rows, expected=len(rows))
 
 
@@ -382,8 +399,8 @@ def write_github(resource, row, send):
     key = wire_key(receipt)
     marker = github_marker(key)
     if resource == "issues":
-        existing = {item["number"]: item for item in read_github(send)["rows"]}
-        for item in existing.values():
+        issues, existing = github_issue_inventory(send)
+        for item in issues:
             if item["body"].endswith(marker):
                 if item["title"] != row["title"] or item["body"] != row["body"] + "\n" + marker:
                     raise ValueError("Conflicting sandbox effect")
@@ -416,7 +433,10 @@ def write_github(resource, row, send):
     # destination — owns that guarantee: scan every other issue's comments
     # for the marker before creating. A key found anywhere else is a
     # conflict, never a second durable effect under the same receipt.
-    for other in read_github(send)["rows"]:
+    issues = read_github(send)["rows"]
+    if not any(issue["number"] == number for issue in issues):
+        raise ValueError("Unknown GitHub issue")
+    for other in issues:
         if other["number"] == number:
             continue
         for comment in github_page(send, f"{GITHUB_REPO}/issues/{other['number']}/comments"):

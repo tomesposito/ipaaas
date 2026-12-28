@@ -277,7 +277,7 @@ def github_connector(e):
     batch = call("dispatch", grants, "crm", "GET")
     assert batch["expected"] == 5 and [r["number"] for r in batch["rows"]] == [1, 2, 3, 4, 5]
     assert destination(e, "SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0 ORDER BY rowid",
-                       (GITHUB,)) == [(f"/repos/errand-fixture/demo/issues?per_page=2&page={n}",) for n in (1, 2, 3)]
+                       (GITHUB,)) == [(f"/repos/errand-fixture/demo/issues?state=all&per_page=2&page={n}",) for n in (1, 2, 3)]
     with refused():
         call("dispatch", grants, "crm", "POST", [row])
     with refused():

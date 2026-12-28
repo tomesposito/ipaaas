@@ -146,6 +146,12 @@ def github_issues(db):
 
 def github_list(db, url, items):
     query = parse_qs(url.query, keep_blank_values=True)
+    if url.path == GITHUB_REPO + "/issues":
+        states = query.pop("state", ["open"])
+        if len(states) != 1 or states[0] not in ("open", "closed", "all"):
+            return {}, 400
+        if states[0] != "all":
+            items = [row for row in items if row["state"] == states[0]]
     if set(query) != {"per_page", "page"} or any(len(v) != 1 for v in query.values()):
         return {}, 400
     per_page, page = query["per_page"][0], query["page"][0]
