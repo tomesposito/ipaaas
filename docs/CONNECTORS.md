@@ -129,18 +129,22 @@ exists to absorb each named vendor's quirks once, with proof.
 - **Auth:** personal access token scoped per base, held in the vault
   (modeled scopes `data.records:read`, `data.records:write`); rotation
   invalidates the old token, revocation deletes it.
-- **Quirks absorbed:** offset pagination — offsets are opaque and expire:
-  a stale offset (422 `LIST_RECORDS_ITERATOR_NOT_AVAILABLE`) restarts the
-  traversal from the beginning, never resumes mid-way, so the destination
-  still ends with each record once; no declared total, proven by traversal
-  plus a modeled `collection_version` reconciliation; the 5-requests-per-
-  second base limit answered 429 and classified as throttling; upsert by a
-  declared key field (`performUpsert` on Email, at most 10 records per
-  request) with no vendor idempotency key — the business receipt travels
-  as the `ErrandEffect` field, gated on a reconciled full traversal before
-  any write. The report names three modeled aids the real vendor does not
-  offer (the collection-version precondition, the synthesized effect-
-  history field, and the ride-along revalidation flag); the traversal
-  discipline itself does not depend on them.
-- **Manifest template:** `tenant/workloads/airtable-records-manifest.json`
-- **Report:** `docs/CONNECTORS-C-06-REPORT.md`
+- **Verification** · *verified against a local double — live untested.*
+- **Reads** follow opaque offsets and restart from the beginning on
+  `LIST_RECORDS_ITERATOR_NOT_AVAILABLE`. Two traversals must agree.
+  The latest Updated value wins for each Email on read.
+- **Writes** accept up to ten distinct rows. Errand checks the table again
+  before each PATCH, including after a rate limit. Errand stops the batch
+  if the results change or several records match a target Email. Check the changes
+  in Airtable and resolve duplicate emails before retrying.
+- **Retries** use tenant receipt history and the table's `ErrandEffect`
+  field. An earlier receipt requires the same record and data. Only fresh
+  rows go into the Email upsert. HTTP 429 triggers a bounded retry after
+  the requested delay.
+- **Limits** apply even when both reads agree. There is no snapshot or
+  conditional upsert. Two reads can miss the same row, and a change after
+  the final check can race the write. If the result is uncertain, check
+  the destination before resuming.
+- The manifest is `tenant/workloads/airtable-records-manifest.json`.
+- See the [original C-06 report](CONNECTORS-C-06-REPORT.md) and
+  [issue #37 verification](AIRTABLE-37-REPORT.md).
