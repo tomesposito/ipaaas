@@ -565,7 +565,7 @@ def hubspot_list(db, url, resource):
             or query.get("limit") != [str(reference.PAGE_SIZE)]:
         return {}, 400
     properties = HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES
-    if "properties" in query and query["properties"][0] != ",".join(properties):
+    if (resource == "contacts" or "properties" in query) and query.get("properties") != [",".join(properties)]:
         return {}, 400
     error = hubspot_access_error(db, f"crm.objects.{resource}.read")
     if error:
@@ -679,7 +679,7 @@ def hubspot_upsert(db, body, media, preview):
                 <= {"idProperty", "id", "properties", "errand_require_existing"} \
                 or ("errand_require_existing" in item and item["errand_require_existing"] is not True) \
                 or item["idProperty"] != "email" or not isinstance(props, dict) \
-                or set(props) != set(HUBSPOT_CONTACT_PROPERTIES) | {"errand_effect"} \
+                or set(props) != set(HUBSPOT_CONTACT_PROPERTIES) \
                 or not all(isinstance(v, str) for v in props.values()) \
                 or not props["email"] or "@" not in props["email"] \
                 or not props["hs_lastmodifieddate"] \

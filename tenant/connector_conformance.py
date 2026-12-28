@@ -1344,7 +1344,7 @@ def hubspot_connector(e):
     assert batch["expected"] == 4 and [r["id"] for r in batch["rows"]] == ["2", "3", "4", "5"]
     assert batch["rows"][0] == {"id": "2", "email": "a@example.test", "name": "Member 2",
                                 "updated_at": "2026-01-02"}
-    props = "properties=email%2Cfirstname%2Clastname%2Chs_lastmodifieddate"
+    props = "properties=email%2Cfirstname%2Clastname%2Chs_lastmodifieddate%2Cerrand_effect"
     assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
                              AND path LIKE '/crm/v3/objects/contacts%' ORDER BY rowid""",
                        (HUBSPOT,)) == [
@@ -1385,8 +1385,13 @@ def hubspot_connector(e):
     assert upsert_posts() == 1
     # A replay finds its markers in the reconciled search and never
     # reaches the double as a second upsert.
+    [(before_replay,)] = destination(e, "SELECT max(rowid) FROM requests")
     assert call("dispatch", grants, "warehouse", "POST", sync) == first
     assert upsert_posts() == 1
+    searches = destination(e, """SELECT body FROM requests WHERE rowid>? AND origin=? AND method='POST'
+                                 AND preview=0 AND path='/crm/v3/objects/contacts/search'""",
+                           (before_replay, HUBSPOT))
+    assert searches and all("errand_effect" in json.loads(body)["properties"] for body, in searches)
     try:
         call("dispatch", grants, "warehouse", "POST", [dict(row, name="Changed Member")])
     except ValueError as err:
@@ -1689,7 +1694,7 @@ def hubspot_connector(e):
         conn = http.client.HTTPConnection("127.0.0.1", e.broker.server.server_port, timeout=3)
         try:
             conn.request("GET", "/crm/v3/objects/contacts?limit=2&properties=email,firstname,lastname,"
-                                "hs_lastmodifieddate",
+                                "hs_lastmodifieddate,errand_effect",
                          headers={"Host": HUBSPOT, "Authorization": token})
             assert conn.getresponse().status == 403
         finally:

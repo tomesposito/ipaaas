@@ -61,7 +61,7 @@ AIRTABLE_MAX_ATTEMPTS = 3
 AIRTABLE_MAX_RESTARTS = 3
 AIRTABLE_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
 AIRTABLE_BATCH_LIMIT = 10
-HUBSPOT_CONTACT_PROPERTIES = ("email", "firstname", "lastname", "hs_lastmodifieddate")
+HUBSPOT_CONTACT_PROPERTIES = ("email", "firstname", "lastname", "hs_lastmodifieddate", "errand_effect")
 HUBSPOT_COMPANY_PROPERTIES = ("name", "domain", "hs_lastmodifieddate")
 HUBSPOT_READ_SCOPES = {"crm.objects.contacts.read", "crm.objects.companies.read"}
 HUBSPOT_WRITE_SCOPES = {"crm.objects.contacts.write"}
@@ -847,11 +847,13 @@ def valid_hubspot_object(resource, obj):
     if not isinstance(props, dict):
         return False
     keys = set(HUBSPOT_CONTACT_PROPERTIES if resource == "contacts" else HUBSPOT_COMPANY_PROPERTIES)
-    if resource == "contacts" and "errand_effect" in props:
-        if not (isinstance(props["errand_effect"], str)
-                and HUBSPOT_MARKER.fullmatch(props["errand_effect"])):
+    if resource == "contacts":
+        # Always requested, but unset on contacts Errand hasn't written.
+        if "errand_effect" not in props:
+            keys.remove("errand_effect")
+        elif not (isinstance(props["errand_effect"], str)
+                  and HUBSPOT_MARKER.fullmatch(props["errand_effect"])):
             return False
-        keys.add("errand_effect")
     if not (set(props) == keys and all(isinstance(props[k], str) for k in keys)
             and props["hs_lastmodifieddate"] == obj["updatedAt"]):
         return False
