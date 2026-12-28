@@ -13,7 +13,8 @@ from sandbox_connectors import (AIRTABLE, AIRTABLE_BASE, AIRTABLE_FIELDS, AIRTAB
                                 AIRTABLE_PATH, AIRTABLE_TABLE, AIRTABLE_TRAVERSAL_LIMIT,
                                 airtable_payload_digest,
                                 GITHUB, GITHUB_REPO, HUBSPOT, HUBSPOT_COMPANY_PROPERTIES,
-                                HUBSPOT_CONTACT_PROPERTIES, hubspot_contacts_by_email, hubspot_stamp_key,
+                                HUBSPOT_CONTACT_PROPERTIES, hubspot_contacts_by_email, hubspot_payload,
+                                hubspot_payload_digest, hubspot_stamp_key,
                                 REST, SHEETS, SHEETS_READ_SCOPES,
                                 SHEETS_SPREADSHEET, SHEETS_TARGETS, SHEETS_WRITE_SCOPES,
                                 SLACK, STRIPE, STRIPE_READ_RESOURCES, SLACK_CHANNELS,
@@ -510,16 +511,15 @@ def hubspot_universe(db, resource):
         saved = json.loads(raw)
         # The binding history: every marker ever bound for the email,
         # in binding order, each with the digest of the payload it
-        # was bound to (the properties minus the marker itself).
+        # was bound to (email and names, independent of the vendor clock).
         # Modeled aid (HubSpot objects carry no such field): without
         # it the search could expose only the current marker, and a
         # historical binding's replay could never be distinguished
         # from a new occurrence — or from the same key carrying a
         # different payload than the one it was bound to.
-        bound = {k: v for k, v in saved["properties"].items() if k != "errand_effect"}
         history.setdefault(saved["email"], []).append(
             {"marker": saved["properties"]["errand_effect"],
-             "payload": hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest(),
+             "payload": hubspot_payload_digest(saved["properties"]),
              "stamp": saved["properties"]["hs_lastmodifieddate"]})
         # Several effects can share an email (one per business key);
         # the merged universe exposes the latest occurrence, chosen
@@ -731,9 +731,12 @@ def hubspot_upsert(db, body, media, preview):
             # vanished after the search: refuse the whole call
             # rather than silently recreating it as a new effect.
             return {"status": "error", "message": "Required binding missing for this key"}, 409
+        offered = hubspot_payload(props)
         if prior:
             saved = json.loads(prior[0])
-            if saved["email"] != props["email"] or saved["properties"] != props:
+            if saved["email"] != props["email"] \
+                    or saved["properties"]["errand_effect"] != props["errand_effect"] \
+                    or hubspot_payload(saved["properties"]) != offered:
                 return {"status": "error", "message": "Conflicting effect for this key"}, 409
             # An exact replay is a replay only while its occurrence
             # is still what the destination holds: if a strictly
@@ -742,13 +745,8 @@ def hubspot_upsert(db, body, media, preview):
             # (and its other inputs must not commit) under a receipt
             # whose data is no longer in place.
             current = latest.get(props["email"])
-            if current is not None \
-                    and current[2]["properties"]["errand_effect"] != props["errand_effect"]:
-                held = {k: v for k, v in current[2]["properties"].items() if k != "errand_effect"}
-                offered = {k: v for k, v in props.items() if k != "errand_effect"}
-                if held != offered and current[0] >= (hubspot_stamp_key(
-                        props["hs_lastmodifieddate"]) or epoch):
-                    return {"status": "error", "message": "Superseded effect for this key"}, 409
+            if current is None or hubspot_payload(current[2]["properties"]) != offered:
+                return {"status": "error", "message": "Superseded effect for this key"}, 409
             continue
         current = latest.get(props["email"])
         if current is not None:
@@ -758,8 +756,7 @@ def hubspot_upsert(db, body, media, preview):
             # stale one: a differing payload under a new key must be
             # strictly newer than the occurrence in place (an
             # identical payload merely rebinds, as at the adapter).
-            held = {k: v for k, v in current[2]["properties"].items() if k != "errand_effect"}
-            offered = {k: v for k, v in props.items() if k != "errand_effect"}
+            held = hubspot_payload(current[2]["properties"])
             if held != offered and (hubspot_stamp_key(props["hs_lastmodifieddate"]) or epoch) \
                     <= current[0]:
                 return {"status": "error", "message": "Superseded effect for this email"}, 409

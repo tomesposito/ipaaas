@@ -61,7 +61,8 @@ AIRTABLE_MAX_ATTEMPTS = 3
 AIRTABLE_MAX_RESTARTS = 3
 AIRTABLE_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
 AIRTABLE_BATCH_LIMIT = 10
-HUBSPOT_CONTACT_PROPERTIES = ("email", "firstname", "lastname", "hs_lastmodifieddate", "errand_effect")
+HUBSPOT_CONTACT_DATA = ("email", "firstname", "lastname")
+HUBSPOT_CONTACT_PROPERTIES = HUBSPOT_CONTACT_DATA + ("hs_lastmodifieddate", "errand_effect")
 HUBSPOT_COMPANY_PROPERTIES = ("name", "domain", "hs_lastmodifieddate")
 HUBSPOT_READ_SCOPES = {"crm.objects.contacts.read", "crm.objects.companies.read"}
 HUBSPOT_WRITE_SCOPES = {"crm.objects.contacts.write"}
@@ -902,9 +903,13 @@ def check_effect_consistency(effected, obj):
         raise ValueError("HubSpot effected objects disagree within a traversal")
 
 
+def hubspot_payload(props):
+    """Only contact data belongs to a binding. HubSpot owns the modification time."""
+    return {key: props[key] for key in HUBSPOT_CONTACT_DATA}
+
+
 def hubspot_payload_digest(props):
-    bound = {k: v for k, v in props.items() if k != "errand_effect"}
-    return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(hubspot_payload(props), sort_keys=True).encode()).hexdigest()
 
 
 def hubspot_row(resource, obj):
@@ -1258,14 +1263,16 @@ def write_hubspot(rows, send):
         receipt = json.dumps([HUBSPOT, "contacts", row["key"]], separators=(",", ":"))
         marker = wire_key(receipt)
         props = hubspot_properties(row, marker)
+        offered = hubspot_payload(props)
         found = by_marker.get(marker)
         if found is not None:
-            if found["properties"] != props:
+            if hubspot_payload(found["properties"]) != offered:
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
             acked.append((row, props, receipt))
             continue
         current = by_email.get(row["email"])
+        held = hubspot_payload(current["properties"]) if current else None
         history = {entry["marker"]: entry["payload"]
                    for entry in current.get("errand_effect_history", [])} if current else {}
         if marker in history:
@@ -1278,8 +1285,6 @@ def write_hubspot(rows, send):
             # contact holds (anything else means the occurrence was
             # superseded). Either failure is a conflict, never a
             # silent re-application or a fresh binding.
-            held = {k: v for k, v in current["properties"].items() if k != "errand_effect"}
-            offered = {k: v for k, v in props.items() if k != "errand_effect"}
             if history[marker] != hubspot_payload_digest(props) or held != offered:
                 raise ValueError("Conflicting sandbox effect")
             receipts.append(receipt)
@@ -1288,8 +1293,6 @@ def write_hubspot(rows, send):
         if current is not None:
             # Protect the latest contact even if Errand never wrote it.
             # Identical data still needs an upsert to bind the new key.
-            held = {k: v for k, v in current["properties"].items() if k != "errand_effect"}
-            offered = {k: v for k, v in props.items() if k != "errand_effect"}
             if held != offered and hubspot_stamp_key(row["updated_at"]) \
                     <= hubspot_stamp_key(current["properties"]["hs_lastmodifieddate"]):
                 raise ValueError("Conflicting sandbox effect")

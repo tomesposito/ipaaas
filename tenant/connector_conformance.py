@@ -1451,6 +1451,10 @@ def hubspot_connector(e):
     assert upsert_posts() == posts_before + 2
     assert call("dispatch", grants, "warehouse", "POST", [same]) == \
         {"committed": 1, "receipts": ['["hubspot.test","contacts","ver-3"]']}
+    # A historical binding identifies only the email and names. A
+    # different source time cannot change its data or require a write.
+    assert call("dispatch", grants, "warehouse", "POST", [dict(v2, updated_at="2026-01-22")]) == \
+        {"committed": 1, "receipts": ['["hubspot.test","contacts","ver-2"]']}
     assert upsert_posts() == posts_before + 2
     try:
         call("dispatch", grants, "warehouse", "POST", [dict(same, email="elsewhere@example.test")])
