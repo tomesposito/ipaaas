@@ -21,7 +21,7 @@ from engine import init
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
 from sandbox_connectors import (AIRTABLE, GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled,
-                                airtable_payload_digest, wire_key)
+                                wire_key)
 from watchdog import activate
 
 
@@ -2377,7 +2377,7 @@ def airtable_connector(e):
                                 "updated_at": "2026-01-02"}
     base = "/v0/appErrandFixture/Contacts"
     assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
-                             ORDER BY rowid""", (AIRTABLE,)) == [
+                             ORDER BY rowid""", (AIRTABLE,)) == 2 * [
         (f"{base}?pageSize=2",), (f"{base}?pageSize=2&offset=0%3A2",), (f"{base}?pageSize=2&offset=0%3A4",)]
 
     # Grant and role separation at the broker, before any egress.
@@ -2505,8 +2505,8 @@ def airtable_connector(e):
     else:
         raise AssertionError("Bound Airtable key reused under another email")
     # A key whose binding was superseded by an identical payload
-    # under a new key is acknowledged from the binding history the
-    # list exposes — its data is exactly what the record still
+    # under a new key is acknowledged from the adapter's durable
+    # history — its data is exactly what the record still
     # holds — with no further PATCH.
     assert call("dispatch", grants, "warehouse", "POST", [v2]) == \
         {"committed": 1, "receipts": ['["airtable.test","records","ver-2"]']}
@@ -2515,14 +2515,14 @@ def airtable_connector(e):
     # Expired offset mid-traversal: the traversal restarts from the
     # beginning (never resumes mid-way) and the read still ends with
     # each record once. The failed attempt costs a first page and the
-    # refused second page; the restart costs a full 3-page traversal
+    # refused second page; the restart and verification each cost a 3-page traversal
     # (6 records in the universe by now).
     gets_now = get_calls()
     with connection(e.broker.fixture) as db:
         db.execute("UPDATE airtable_meta SET value='1' WHERE key='expire_next'")
     batch = call("dispatch", grants, "crm", "GET")
     assert batch["expected"] == 6 and len({r["id"] for r in batch["rows"]}) == 6
-    assert get_calls() == gets_now + 5
+    assert get_calls() == gets_now + 8
     # Offsets that keep expiring refuse after bounded restarts.
     with connection(e.broker.fixture) as db:
         db.execute("UPDATE airtable_meta SET value='99' WHERE key='expire_next'")
@@ -2623,8 +2623,8 @@ def airtable_connector(e):
     assert stamped == [{"id": stamped[0]["id"], "email": "stamp@example.test",
                         "name": "Member 92", "updated_at": "2026-03-05T10:30:00Z"}]
     stamp_marker = hashlib.sha256(b'["airtable.test","records","stamp-1"]').hexdigest()
-    [(saved,)] = destination(e, "SELECT payload FROM effects WHERE origin=? AND business_key=?",
-                             (AIRTABLE, "marker:" + stamp_marker))
+    [(saved,)] = destination(e, "SELECT payload FROM effects WHERE origin=? AND json_extract(payload,'$.fields.ErrandEffect')=?",
+                             (AIRTABLE, stamp_marker))
     assert json.loads(saved)["createdTime"] == "2026-04-01T10:11:12.345Z"
 
     # Auth at the vendor: a read-only PAT cannot upsert (403 surfaced
@@ -2683,26 +2683,20 @@ def airtable_connector(e):
     assert call("dispatch", grants, "crm", "GET")["expected"] == settled
     stale_bearer(current)
 
-    # An email whose only marked record sits behind an unmarked
-    # duplicate has no unambiguous current binding (the vendor's
-    # upsert merges into the first matching record): a write for
-    # that email is refused, while a write for another email still
-    # lands. The seeded marked record carries a well-formed binding
-    # history whose terminal digest matches its fields.
+    # A marked duplicate still makes this email ambiguous. Other
+    # unique emails remain writable.
     dup_fields = {"Name": "Member D2", "Email": "dup@example.test", "Updated": "2026-01-12",
                   "ErrandEffect": wire_key('["airtable.test","records","dup-seed"]')}
-    dup_history = json.dumps([{"marker": dup_fields["ErrandEffect"],
-                               "payload": airtable_payload_digest(dup_fields)}])
     with connection(e.broker.fixture) as db:
         db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
-                   (AIRTABLE, "records", 20, json.dumps(
+                   (AIRTABLE, "records", 200, json.dumps(
                        {"id": "rec20", "createdTime": "2026-01-11T00:00:00Z",
                         "fields": {"Name": "Member D1", "Email": "dup@example.test",
                                    "Updated": "2026-01-11"}})))
         db.execute("INSERT INTO source_rows VALUES (?,?,?,?)",
-                   (AIRTABLE, "records", 21, json.dumps(
+                   (AIRTABLE, "records", 201, json.dumps(
                        {"id": "rec21", "createdTime": "2026-01-12T00:00:00Z",
-                        "fields": dict(dup_fields, ErrandEffectHistory=dup_history)})))
+                        "fields": dup_fields})))
     try:
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "dup-new", "email": "dup@example.test", "name": "Member D3",
@@ -2715,12 +2709,11 @@ def airtable_connector(e):
                 [{"key": "clear-1", "email": "clear@example.test", "name": "Member 94",
                   "updated_at": "2026-03-04"}])["committed"] == 1
     with connection(e.broker.fixture) as db:
-        db.execute("DELETE FROM source_rows WHERE origin=? AND seq IN (20, 21)", (AIRTABLE,))
+        db.execute("DELETE FROM source_rows WHERE origin=? AND seq IN (200, 201)", (AIRTABLE,))
 
     # Drift rejection: a seeded record carrying an unexpected field,
     # a wire page carrying an unexpected top-level field, and a page
-    # that ends the traversal early (dropping its offset while
-    # restating the collection version) all refuse the read.
+    # that ends one traversal early (dropping its offset) all refuse the read.
     drifted = record(dict(id="900", email="drift@example.test", updated_at="2026-01-09"))
     drifted["fields"]["Unexpected"] = "x"
     with connection(e.broker.fixture) as db:
@@ -2750,8 +2743,12 @@ def airtable_connector(e):
         else:
             raise AssertionError("Airtable page with an unexpected field accepted")
 
+    truncated = False
+
     def premature_end(handler, value, code=200):
-        if handler.path == base + "?pageSize=2" and isinstance(value, dict) and "offset" in value:
+        nonlocal truncated
+        if not truncated and handler.path == base + "?pageSize=2" and isinstance(value, dict) and "offset" in value:
+            truncated = True
             value = {k: v for k, v in value.items() if k != "offset"}
         reply(handler, value, code)
 

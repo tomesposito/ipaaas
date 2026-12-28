@@ -444,6 +444,29 @@ class Broker:
             finally:
                 conn.close()
 
+        if host == sandbox.AIRTABLE and method == "POST":
+            # Serialize local writers per tenant. Only scoped receipt
+            # operations cross the adapter boundary, never vault access.
+            with connection(self.vault) as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("""CREATE TABLE IF NOT EXISTS airtable_receipts(
+                              destination, marker, record_id, created, digest,
+                              PRIMARY KEY(destination, marker))""")
+
+                def lookup(marker):
+                    return db.execute("""SELECT record_id, created, digest FROM airtable_receipts
+                                         WHERE destination=? AND marker=?""",
+                                      (sandbox.AIRTABLE_PATH, marker)).fetchone()
+
+                def remember(marker, binding):
+                    db.execute("INSERT OR IGNORE INTO airtable_receipts VALUES (?,?,?,?,?)",
+                               (sandbox.AIRTABLE_PATH, marker, *binding))
+
+                result = sandbox.request(host, method, resource, rows, after, send,
+                                         airtable_state=(lookup, remember))
+                if lane == "build":
+                    db.rollback()
+                return result
         if adapter:
             return sandbox.request(host, method, resource, rows, after, send)
         path = "/" + resource + (f"?after={after}" if after is not None else "")
