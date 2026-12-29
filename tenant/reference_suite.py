@@ -117,7 +117,7 @@ def scheduled(e, authority, m, pin, *, check_contacts=verify_contacts):
     return f"{COUNTS}; missing fifth row paused the job at {watermark[0][0]}"
 
 
-def webhook(e, authority, m, pin, *, check_contacts=verify_contacts):
+def webhook(e, authority, m, pin, *, check_contacts=verify_contacts, expected_counts=COUNTS):
     e.dispatch()
     assert not runs(e) and sql(e.root,"SELECT next FROM jobs") == [(None,)]
     with ui(e.root, authority) as request:
@@ -130,9 +130,9 @@ def webhook(e, authority, m, pin, *, check_contacts=verify_contacts):
         assert send(form) == 409
     e.dispatch()
     e.dispatch()
-    assert runs(e) == [("complete",COUNTS)]
+    assert runs(e) == [("complete",expected_counts)]
     check_contacts(e,m,["2","3"])
-    return f"{COUNTS}; invalid signature 409, accepted 202, duplicate 409, one pinned run"
+    return f"{expected_counts}; invalid signature 409, accepted 202, duplicate 409, one pinned run"
 
 
 def polling(e, authority, m, pin, *, check_contacts=verify_contacts):

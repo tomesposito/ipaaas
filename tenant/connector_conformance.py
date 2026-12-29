@@ -104,7 +104,9 @@ def rest_uncertain(e, authority, m, pin):
 
 
 def slack_directory(e, authority, m, pin):
-    webhook(e, authority, m, pin, check_contacts=check_contacts)
+    # The adapter omits member 4 (blank email) before the job sees the batch.
+    webhook(e, authority, m, pin, check_contacts=check_contacts,
+            expected_counts=dict(fetched=3, accepted=2, rejected=0, duplicates=1, committed=2))
     assert destination(e, "SELECT path FROM requests WHERE origin=? AND preview=0 ORDER BY rowid", (SLACK,)) == [
         ("/api/users.list?limit=2",), ("/api/users.list?limit=2&cursor=page%3A2",)]
     def bearer():
@@ -130,7 +132,7 @@ def slack_directory(e, authority, m, pin):
             read()
         e.broker.rotate_slack()
         renewed = bearer()
-        assert renewed != first and read()["expected"] == 4
+        assert renewed != first and read()["expected"] == 3
         stale_bearer(first)
         destination(e, "UPDATE slack_access SET scopes='users:read'")
         with refused():
@@ -150,7 +152,7 @@ def slack_directory(e, authority, m, pin):
             e.broker.rotate_slack()
         # Re-enrollment is explicit and the old bearer stays invalid.
         e.broker.connect_reference("crm", SLACK)
-        assert len(read()["rows"]) == 4
+        assert [row["id"] for row in read()["rows"]] == ["1", "2", "3"]
         stale_bearer(current)
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
@@ -168,7 +170,8 @@ def slack_directory(e, authority, m, pin):
     with patch.object(handler, "reply", repeated_cursor):
         e.dispatch()
     assert sql(e.root, "SELECT state FROM jobs") == [("paused",)] and wire_writes(e) == before
-    return "signed webhook, two users.list pages, expiry and revocation verified, rotation preserved the narrowed grant and only re-enrollment restored directory reads"
+    return ("signed webhook, 3 contacts from 2 users.list pages, 1 blank email skipped, expiry and revocation "
+            "verified, rotation preserved the narrowed grant and only re-enrollment restored directory reads")
 
 
 def stripe_approval(e, authority, m, pin):
@@ -497,20 +500,25 @@ def github_connector(e):
 
 def slack_connector(e):
     grants = ["read slack.test/contacts", "post slack.test/messages"]
-    members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
+    contacts = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
+    members = [seed_source(SLACK, row) for row in contacts]
+    missing_email = members[3]
+    del missing_email["profile"]["email"]
+    members.insert(2, members[1])  # Member 2 closes page one and opens page two.
     e.broker.connect_reference("crm", SLACK)
     e.broker.connect_reference("warehouse", SLACK)
     with connection(e.broker.fixture) as db:
         db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
-                       [(SLACK, "contacts", i, json.dumps(seed_source(SLACK, row)))
-                        for i, row in enumerate(members, 1)])
+                       [(SLACK, "contacts", i, json.dumps(member)) for i, member in enumerate(members, 1)])
 
     def call(lane, grant_set, ref, method, rows=None, resource="contacts"):
         with e.broker.session(lane, 1, "c02", grant_set) as (identity, refs):
             return e.broker.request(identity, refs[ref], SLACK, method, rows, resource=resource)
 
     batch = call("dispatch", grants, "crm", "GET")
-    assert batch["expected"] == 5 and [r["id"] for r in batch["rows"]] == ["1", "2", "3", "4", "5"]
+    assert batch == {"expected": 4, "rows": [
+        dict(row, name="Member " + row["id"], updated_at=row["updated_at"] + "T00:00:00+00:00")
+        for row in contacts if row["id"] != "4"]}
     assert destination(e, "SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0 AND path LIKE '/api/users.list%' ORDER BY rowid",
                        (SLACK,)) == [("/api/users.list?limit=2",), ("/api/users.list?limit=2&cursor=page%3A2",),
                                      ("/api/users.list?limit=2&cursor=page%3A4",)]
@@ -526,11 +534,60 @@ def slack_connector(e):
 
     assert call("build", grants, "warehouse", "POST", [msg], resource="messages")["committed"] == 1
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (SLACK,)) == [(0,)]
-    first = call("dispatch", grants, "warehouse", "POST", [msg], resource="messages")
-    assert call("dispatch", grants, "warehouse", "POST", [msg], resource="messages") == first
+    history = recording_doubles.slack_history
+    pages = {}
+
+    def capture_history(db, url):
+        page, status = history(db, url)
+        channel = parse_qs(url.query)["channel"][0]
+        pages.setdefault(channel, []).append(page)
+        return page, status
+
+    # The scan includes both an unjoined channel and a stale channel ID.
+    with patch.object(sandbox_connectors, "SLACK_CHANNELS", sandbox_connectors.SLACK_CHANNELS | {"C-NOPE"}), \
+            patch.object(recording_doubles, "slack_history", capture_history):
+        first = call("dispatch", grants, "warehouse", "POST", [msg], resource="messages")
+    assert first == {"committed": 1, "receipts": ['["slack.test","messages","standup-1"]']}
+    for channel, error in (("C-OTHER", "not_in_channel"), ("C-NOPE", "channel_not_found")):
+        assert pages[channel] == [{"ok": False, "error": error}] * 2  # Before and after POST.
+
+    # An edit that leaves the text and marker intact must still allow replay.
+    [(payload,)] = destination(e, "SELECT payload FROM effects WHERE origin=?", (SLACK,))
+    edited = {"user": "U-ERRAND", "ts": "1767225601.000001"}
+    message = dict(json.loads(payload), edited=edited)
+    destination(e, "UPDATE effects SET payload=? WHERE origin=?", (json.dumps(message), SLACK))
+    pages.clear()
+    with patch.object(recording_doubles, "slack_history", capture_history):
+        assert call("dispatch", grants, "warehouse", "POST", [msg], resource="messages") == first
+    [page] = pages["C-GENERAL"]
+    [observed] = page["messages"]
+    assert observed["type"] == "message" and observed["user"] and observed["edited"] == edited
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(1,)]
-    # The adapter's history search owns the dedupe: the replay never reaches
-    # the double as a second POST.
+
+    # Other failures must block a write. A visible match cannot excuse a
+    # malformed message later in the same history.
+    def replace_general(db, url):
+        if parse_qs(url.query)["channel"] == ["C-GENERAL"]:
+            return replacement, 200
+        return history(db, url)
+
+    with patch.object(recording_doubles, "slack_history", replace_general):
+        for error in ("invalid_auth", "token_expired", "missing_scope"):
+            replacement = {"ok": False, "error": error}
+            with refused():
+                call("dispatch", grants, "warehouse", "POST", [msg], resource="messages")
+        invalid = [dict(observed, ts=""), dict(observed, ts=1), dict(observed, channel="C-RATE"),
+                   dict(observed, text=None), {}]
+        for replacement in [{"ok": False, "error": "internal_error"},
+                            *(dict(page, messages=[observed, bad]) for bad in invalid)]:
+            try:
+                call("dispatch", grants, "warehouse", "POST", [msg], resource="messages")
+            except ValueError as err:
+                assert "Slack history" in str(err)
+            else:
+                raise AssertionError("Invalid Slack history accepted")
+
+    # Neither replay nor any of the failed scans reached a second POST.
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path='/api/chat.postMessage'""", (SLACK,)) == [(1,)]
     try:
@@ -570,7 +627,7 @@ def slack_connector(e):
             call("dispatch", grants, "warehouse", "POST",
                  [{"key": f"bad-{channel}", "channel": channel, "text": "hello"}], resource="messages")
         except ValueError as err:
-            assert error in str(err)
+            assert str(err) == f"Slack post refused: {error}"
         else:
             raise AssertionError(f"Slack {error} not classified")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(2,)]
@@ -605,7 +662,15 @@ def slack_connector(e):
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(8,)]
     [(posts_before,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST'
                                            AND preview=0 AND path='/api/chat.postMessage'""", (SLACK,))
-    assert call("dispatch", grants, "warehouse", "POST", [paged[0]], resource="messages") == first_paged
+    pages.clear()
+    with patch.object(recording_doubles, "slack_history", capture_history):
+        assert call("dispatch", grants, "warehouse", "POST", [paged[0]], resource="messages") == first_paged
+    general = pages["C-GENERAL"]
+    assert [len(page["messages"]) for page in general] == [2, 2, 2, 1]
+    visible = [item for page in general for item in page["messages"]]
+    assert [item["text"].splitlines()[0] for item in visible] == [
+        row["text"] for row in [*reversed(paged), dup, msg]]
+    assert visible[-1]["edited"] == edited
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST'
                              AND preview=0 AND path='/api/chat.postMessage'""", (SLACK,)) == [(posts_before,)]
 
@@ -624,7 +689,7 @@ def slack_connector(e):
 
     first_token = bearer()
     e.broker.rotate_slack()
-    assert bearer() != first_token and call("dispatch", grants, "crm", "GET")["expected"] == 5
+    assert bearer() != first_token and call("dispatch", grants, "crm", "GET") == batch
     stale_bearer(first_token)
     current = bearer()
     e.broker.revoke_slack()
@@ -635,27 +700,38 @@ def slack_connector(e):
     stale_bearer(current)
     e.broker.connect_reference("crm", SLACK)
     e.broker.connect_reference("warehouse", SLACK)
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 5
+    assert call("dispatch", grants, "crm", "GET") == batch
     stale_bearer(current)
 
-    handler = e.broker.server.RequestHandlerClass
-    reply = handler.reply
-    def drifted(handler, value, code=200):
-        if handler.path.startswith("/api/users.list") and isinstance(value, dict) and value.get("members"):
-            value = dict(value, members=[dict(value["members"][0], updated="soon"), *value["members"][1:]])
-        reply(handler, value, code)
-    with patch.object(handler, "reply", drifted):
+    def reject_member(member, reason):
+        destination(e, "INSERT OR REPLACE INTO source_rows VALUES (?,?,?,?)",
+                    (SLACK, "contacts", 7, json.dumps(member)))
         try:
             call("dispatch", grants, "crm", "GET")
-        except ValueError:
-            pass
+        except ValueError as err:
+            assert reason in str(err)
         else:
-            raise AssertionError("Drifted Slack member accepted")
+            raise AssertionError("Invalid or conflicting Slack member accepted")
+
+    reject_member(dict(members[1], real_name="Changed"), "Conflicting Slack member")
+    reject_member(dict(missing_email, profile={"email": "now@example.test"}), "Conflicting Slack member")
+    # Required fields are validated even on members that would otherwise be skipped.
+    no_email = dict(missing_email, id="bot")
+    for field, wrong in (("id", 7), ("real_name", None), ("updated", True)):
+        reject_member({k: v for k, v in no_email.items() if k != field}, "Invalid Slack member")
+        reject_member(dict(no_email, **{field: wrong}), "Invalid Slack member")
+    for profile in ([], {"email": 7}):
+        reject_member(dict(no_email, profile=profile), "Invalid Slack member")
+    destination(e, "DELETE FROM source_rows WHERE origin=? AND resource='contacts' AND seq=7", (SLACK,))
     marker_replays(e, call, grants, SLACK, "messages", msg)
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 members over 3 cursor pages reconciled, preview wrote zero, sequential replay left one durable effect with one wire POST, changed payload and cross-channel key reuse refused, conflicting batch refused whole, multi-page history replay resolved with no new POST, channel_not_found/not_in_channel classified, tiered throttling retried then surfaced (preview consumes no rate tier), rotation/revocation and drift rejection verified"
+    return ("3 users.list pages yielded 4 contacts, 1 repeated ID collapsed, 1 member without email skipped, "
+            "conflicting IDs and malformed members refused, unjoined and unknown histories skipped, "
+            "joined post and replay after edit left 1 effect from 1 POST, replay scanned 4 newest-first "
+            "pages without a new POST, invalid targets, malformed history and auth errors refused, "
+            "conflict, preview, throttling, rotation and revocation checks passed")
 
 
 def sheets_connector(e):
