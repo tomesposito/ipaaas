@@ -153,6 +153,7 @@ def read_rest(resource, after, send):
 
 def read_slack(send):
     rows = []
+    members = {}
     cursor = ""
     seen = set()
     while True:
@@ -164,17 +165,35 @@ def read_slack(send):
             if page.get("error") in {"invalid_auth", "token_expired", "missing_scope"}:
                 raise PermissionError("Slack fixture authorization refused")
             raise ValueError("Slack directory request refused")
-        if not isinstance(page.get("members"), list):
+        metadata = page.get("response_metadata")
+        if not isinstance(page.get("members"), list) or not isinstance(metadata, dict):
             raise ValueError("Invalid Slack directory page")
         for member in page["members"]:
-            updated = member["updated"]
-            if type(updated) is not int or not all(isinstance(value, str) for value in
-                    (member["id"], member["real_name"], member["profile"]["email"])):
+            if not (isinstance(member, dict) and isinstance(member.get("id"), str) and member["id"].strip()
+                    and isinstance(member.get("real_name"), str) and type(member.get("updated")) is int):
                 raise ValueError("Invalid Slack member")
-            timestamp = datetime.fromtimestamp(updated, timezone.utc).isoformat(timespec="seconds")
-            rows.append(dict(id=member["id"], email=member["profile"]["email"],
+            profile = member.get("profile", {})
+            if not isinstance(profile, dict):
+                raise ValueError("Invalid Slack member profile")
+            email = profile.get("email", "")
+            if not isinstance(email, str):
+                raise ValueError("Invalid Slack member email")
+            # Even members without email must agree across overlapping pages.
+            member_id = member["id"]
+            if member_id in members:
+                if members[member_id] != member:
+                    raise ValueError("Conflicting Slack member for the same id")
+                continue
+            members[member_id] = member
+            if not email.strip():
+                continue
+            try:
+                timestamp = datetime.fromtimestamp(member["updated"], timezone.utc).isoformat(timespec="seconds")
+            except (ValueError, OverflowError, OSError) as err:
+                raise ValueError("Invalid Slack member timestamp") from err
+            rows.append(dict(id=member_id, email=email,
                              name=member["real_name"], updated_at=timestamp))
-        cursor = page["response_metadata"]["next_cursor"]
+        cursor = metadata.get("next_cursor")
         if cursor == "":
             return dict(rows=rows, expected=len(rows))
         if not isinstance(cursor, str) or cursor in seen or len(seen) >= 1024:
@@ -217,10 +236,12 @@ def find_slack_marker(send, channel, marker):
         page = slack_send(send, "GET", "/api/conversations.history?" + urlencode(query))
         if page.get("ok") is not True:
             error = page.get("error")
-            if error in {"invalid_auth", "token_expired", "missing_scope"}:
+            if error in ("invalid_auth", "token_expired", "missing_scope"):
                 raise PermissionError("Slack fixture authorization refused")
-            if error in {"channel_not_found", "not_in_channel"}:
-                raise ValueError(f"Slack history refused: {error}")
+            if page.get("ok") is False and error in ("channel_not_found", "not_in_channel"):
+                # Skip inaccessible history without discarding a marker
+                # already seen if membership changed between pages.
+                return found, count >= SLACK_HISTORY_LIMIT
             raise ValueError("Slack history request refused")
         messages = page.get("messages")
         metadata = page.get("response_metadata")
@@ -228,10 +249,9 @@ def find_slack_marker(send, channel, marker):
                 or not isinstance(metadata.get("next_cursor"), str):
             raise ValueError("Invalid Slack history page")
         for message in messages:
-            if not (isinstance(message, dict) and set(message) == {"ts", "channel", "text"}
-                    and message["channel"] == channel
-                    and isinstance(message["ts"], str) and message["ts"]
-                    and isinstance(message["text"], str)):
+            if not (isinstance(message, dict) and message.get("channel") == channel
+                    and isinstance(message.get("ts"), str) and message["ts"]
+                    and isinstance(message.get("text"), str)):
                 raise ValueError("Invalid Slack history page")
             count += 1
             if count > SLACK_HISTORY_LIMIT:
