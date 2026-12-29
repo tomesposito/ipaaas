@@ -45,16 +45,15 @@ GitHub issue creation and comments, Slack messages and Google Sheets appends use
 - **Auth:** scoped, expiring OAuth bearer token in the vault (scopes
   `users:read`, `users:read.email`, `chat:write`, `channels:history`);
   the adapter never sees the token.
-- **Quirks absorbed:** cursor pagination on `users.list` and
-  `conversations.history`; tiered rate limits answered 429 with
-  `Retry-After`, classified as throttling with bounded retries; no
-  idempotency keys on `chat.postMessage` — the business key is global
-  (marker checked across known channels before and after posting);
-  `channel_not_found` and `not_in_channel` classified under those names,
-  never as generic failures; previews land no effects and consume no rate
-  tier.
+- **Directory** · The adapter follows `users.list` cursors, collapses identical
+  member IDs and rejects conflicting copies. It skips members without email.
+- **Posting** · The business key spans channels. Before and after posting, the
+  adapter searches accessible history for its marker across cursor pages.
+  It skips `channel_not_found` and `not_in_channel` during history searches
+  and reports either error on a refused post. HTTP 429 triggers bounded
+  retries using `Retry-After`. Previews save no messages and consume no rate tier.
 - **Manifest template:** `tenant/workloads/slack-messages-manifest.json`
-- **Report:** `docs/CONNECTORS-C-02-REPORT.md`
+- **Reports** · [Original connector](CONNECTORS-C-02-REPORT.md) and [history and directory checks](SLACK-42-REPORT.md)
 
 ## C-03 — Google Sheets (`sheets.test`)
 
