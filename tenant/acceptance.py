@@ -118,7 +118,14 @@ def drill(base):
         assert "test connection" in get() and "a@example.test" in get()
         decision("test")
         decision("pin")
-        pin1, = query("SELECT pin FROM jobs")[0]
+        pin1, nonce = query("SELECT pin,creation_nonce FROM jobs")[0]
+        assert nonce and 'action="/remove"' not in get("/jobs")
+        try:
+            post("/remove", job=1, pin=pin1, creation_nonce=nonce, confirm="yes")
+            raise AssertionError("VM accepted a serverless delete request")
+        except HTTPError as e:
+            assert e.code == 400
+        assert query("SELECT pin,creation_nonce FROM jobs") == [(pin1, nonce)]
         with sqlite3.connect(root/"fixtures.db") as fixtures:
             assert fixtures.execute("SELECT COUNT(*) FROM leads").fetchone() == (0,)
         stop(web)
