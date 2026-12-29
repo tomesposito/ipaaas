@@ -59,8 +59,8 @@ GitHub REST API documentation (docs.github.com/en/rest):
   business receipt per the contract. The receipt's SHA-256 travels as an
   `errand-effect` HTML-comment marker at the end of the issue or comment
   body; before creating, the adapter searches the visible issues or comments
-  for the marker. An identical replay returns the existing receipt and
-  leaves one durable effect; a changed payload under the same business key
+  for the marker. A sequential replay with one visible match reuses the receipt.
+  A changed payload under the same business key
   is refused as a conflict.
 - **Auth lifecycle**: a personal access token in the vault. Rotation
   replaces the token and the old value is refused by the double (403);
@@ -78,8 +78,8 @@ against the double through real broker sessions:
   cannot read, and a create-only grant cannot read.
 - A build-lane preview of a create records the request and leaves zero
   durable effects.
-- The same create twice produces one durable issue effect and one receipt;
-  the created issue then appears in the read list (6 total). A changed
+- In the sequential test, a visible marker let the retry reuse one issue and receipt.
+  The created issue then appears in the read list (6 total). A changed
   body under the same business key is refused and the effect count does
   not move. The same discipline holds for comments (one durable comment).
 - Rotation: the old token gets 403 at the double and the new token reads;
@@ -91,10 +91,9 @@ against the double through real broker sessions:
 
 Known limits, stated plainly: search-before-create is not atomic. Two
 creators racing the same business key in the same instant could both pass
-the search; the double's marker ledger refuses the second as a conflict,
-and a live deployment would need the run reconciled the same way. Inside
-Errand this does not arise — a tenant's pinned runs are dispatched serially
-by its own scheduler. Traversal is capped at 2,048 records per collection;
+the search. The original double blocked a second write. Since
+[#39](CONNECTORS-39-REPORT.md), both can land and visible duplicates
+require reconciliation. Traversal is capped at 2,048 records per collection;
 a create that would pass the cap is refused rather than leaving the
 collection unreadable.
 

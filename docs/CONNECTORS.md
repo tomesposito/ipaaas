@@ -18,6 +18,10 @@ A plain API that is not in this library is covered by the generic
 REST/webhook connector from B-06 (see the connector contract); the library
 exists to absorb each named vendor's quirks once, with proof.
 
+## Retry limits for C-01 through C-03
+
+GitHub issue creation and comments, Slack messages and Google Sheets appends use the business receipt to deduplicate sequential retries. When exactly one matching marker and payload are visible, the retry returns the receipt without another POST. Two concurrent writers can both see an absent key and both write. Edits, retention, deletion or delayed visibility can hide a marker and allow a repeat. A duplicate found after a write or on a later retry is a conflict requiring reconciliation. See the [local test results](CONNECTORS-39-REPORT.md).
+
 ## C-01 — GitHub (`github.test`)
 
 - **Operations:** read issues; create an issue; comment on an issue.
@@ -29,7 +33,7 @@ exists to absorb each named vendor's quirks once, with proof.
   with `state=all`. It follows the modeled `link_next` and reconciles the
   double's pinned `total_count` before excluding pull requests. It checks
   issue bodies and comments for saved markers so closing an issue preserves
-  retry protection.
+  retry protection while a single matching marker remains visible.
 - **Manifest template:** `tenant/workloads/github-issues-manifest.json`
 - **Report:** `docs/CONNECTORS-C-01-REPORT.md` and [closed issue retries](GITHUB-38-REPORT.md)
 
@@ -45,7 +49,7 @@ exists to absorb each named vendor's quirks once, with proof.
   `conversations.history`; tiered rate limits answered 429 with
   `Retry-After`, classified as throttling with bounded retries; no
   idempotency keys on `chat.postMessage` — the business key is global
-  (marker searched across every known channel's history before posting);
+  (marker checked across known channels before and after posting);
   `channel_not_found` and `not_in_channel` classified under those names,
   never as generic failures; previews land no effects and consume no rate
   tier.
@@ -59,12 +63,10 @@ exists to absorb each named vendor's quirks once, with proof.
 - **Auth:** OAuth with refresh — the broker holds the refresh token (the
   double stores only its hash); the adapter sees only the short-lived
   access token (scopes `spreadsheets.readonly`, `spreadsheets`).
-- **Quirks absorbed:** chunked range reads with the declared total
-  (`total_rows`) pinned on the first chunk and reconciled before commit;
-  append has no idempotency — appends dedupe on the business receipt
-  (marker cell searched across every target sheet before appending), so a
-  retried append lands each row once; quota errors (429) classified as
-  throttling; a read-only token can read but not append, and an expired
+- **Range reads and retries** · The connector reads full-width ranges
+  using grid dimensions. Appends have no idempotency key. The connector
+  checks the marker cell across all target sheets before and after appending.
+  Quota errors (429) count as throttling. A read-only token cannot append and an expired
   access token is refused until the refresh exchange.
 - **Manifest template:** `tenant/workloads/sheets-append-manifest.json`
 - **Report:** `docs/CONNECTORS-C-03-REPORT.md`

@@ -97,7 +97,7 @@ Pre-built connectors for popular systems, shipped in the repo as pinned, conform
 
 ### C-01 — GitHub connector
 Issues and comments for a repository: read issues (paginated, completeness-checked) and write an issue or comment. Auth: personal access token held in the vault. Vendor quirks in scope: Link-header pagination, secondary rate limits, no idempotency keys on writes — the connector deduplicates on the business receipt per the contract.
-*Acceptance:* per the phase acceptance above; a repeated write with the same business key produces one durable effect at the double.
+*Acceptance:* per the phase acceptance above; a sequential retry with one visible matching marker sends no new POST at the double.
 
 ### C-02 — Slack connector (full)
 Extends the B-06 Slack-style fixture to the named system: post a message (write) alongside the directory read. Auth: scoped, expiring OAuth bearer, modeled as in B-06. Vendor quirks in scope: cursor pagination, tiered rate limits with retry-after, channel-not-found and not-in-channel failures classified per the contract's error taxonomy.
@@ -105,7 +105,7 @@ Extends the B-06 Slack-style fixture to the named system: post a message (write)
 
 ### C-03 — Google Sheets connector
 Read a sheet range and append rows. Auth: OAuth with refresh — the broker holds the refresh token, the adapter sees only the short-lived access token. Vendor quirks in scope: range reads with declared-total reconciliation, append semantics (no idempotency — appends dedupe on the business receipt), quota errors classified as throttling.
-*Acceptance:* per the phase acceptance above; a retried append lands each row once at the double.
+*Acceptance:* per the phase acceptance above; a sequential retry with one visible matching marker skips the append at the double.
 
 ### C-04 — Stripe connector (full read)
 Extends the B-06 test-mode pattern to the full read surface: charges, subscriptions, and invoices, paginated and completeness-checked. Auth: test-mode restricted key. Writes stay exactly as B-06 left them — the approval-gated invoice-item staging pattern; no new write surface in this item.
