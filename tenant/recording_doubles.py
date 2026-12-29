@@ -163,6 +163,13 @@ def github_list(db, url, items):
     return {"items": visible, "total_count": len(items), "link_next": nxt}, 200
 
 
+def record_write(db, origin, resource, payload):
+    # These endpoints store markers as ordinary content. Give every POST
+    # its own log entry, even when two searches saw the same absence.
+    db.execute("""INSERT INTO effects SELECT ?, ?, 'write:' || (coalesce(max(rowid),0)+1), ?
+                  FROM effects""", (origin, resource, json.dumps(payload, sort_keys=True)))
+
+
 def github_effect(db, url, body, media, preview):
     if media != "application/json":
         return {}, 400
@@ -176,20 +183,11 @@ def github_effect(db, url, body, media, preview):
         match = MARKER.search(text)
         if not match:
             return {}, 400
-        key = "marker:" + match.group(1)
-        prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='issues' AND business_key=?",
-                           (GITHUB, key)).fetchone()
-        if prior:
-            saved = json.loads(prior[0])
-            if saved["title"] != title or saved["body"] != text:
-                return {"error": "idempotency_conflict"}, 409
-            return saved, 200
         number = max([row["number"] for row in github_issues(db)], default=0) + 1
         created = {"number": number, "title": title, "body": text, "state": "open",
                    "updated_at": "2026-01-06T00:00:00Z"}
         if not preview:
-            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
-                       (GITHUB, "issues", key, json.dumps(created, sort_keys=True)))
+            record_write(db, GITHUB, "issues", created)
         return created, 201
     match = re.fullmatch(re.escape(GITHUB_REPO) + r"/issues/(\d+)/comments", url.path)
     if not match:
@@ -202,20 +200,11 @@ def github_effect(db, url, body, media, preview):
         return {}, 400
     if number not in {row["number"] for row in github_issues(db)}:
         return {}, 404
-    key = "marker:" + marker.group(1)
-    prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='comments' AND business_key=?",
-                       (GITHUB, key)).fetchone()
-    if prior:
-        saved = json.loads(prior[0])
-        if saved["issue_number"] != number or saved["body"] != data["body"]:
-            return {"error": "idempotency_conflict"}, 409
-        return saved, 200
     count = db.execute("SELECT count(*) FROM effects WHERE origin=? AND resource='comments'",
                        (GITHUB,)).fetchone()[0]
     created = {"id": 5000 + count + 1, "issue_number": number, "body": data["body"]}
     if not preview:
-        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
-                   (GITHUB, "comments", key, json.dumps(created, sort_keys=True)))
+        record_write(db, GITHUB, "comments", created)
     return created, 201
 
 
@@ -294,20 +283,11 @@ def slack_post(db, body, media, preview):
     match = MARKER.search(text)
     if not match:
         return {}, 400
-    key = "marker:" + match.group(1)
-    prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='messages' AND business_key=?",
-                       (SLACK, key)).fetchone()
-    if prior:
-        saved = json.loads(prior[0])
-        if saved["channel"] != channel or saved["text"] != text:
-            return {"error": "idempotency_conflict"}, 409
-        return {"ok": True, "channel": channel, "ts": saved["ts"], "message": {"text": text}}, 200
     count = db.execute("SELECT count(*) FROM effects WHERE origin=? AND resource='messages'",
                        (SLACK,)).fetchone()[0]
     created = {"ts": f"1767225600.{count + 1:06d}", "channel": channel, "text": text}
     if not preview:
-        db.execute("INSERT INTO effects VALUES (?,?,?,?)",
-                   (SLACK, "messages", key, json.dumps(created, sort_keys=True)))
+        record_write(db, SLACK, "messages", created)
     return {"ok": True, "channel": channel, "ts": created["ts"], "message": {"text": text}}, 200
 
 
@@ -382,8 +362,7 @@ def sheets_append(db, url, sheet, body, media, preview):
     """values.append against the double. Quota sheets model Google's
     per-minute quotas: Quota returns 429 + Retry-After for its first two
     non-preview attempts, Flood for every one. Appends carry no
-    idempotency key; the marker ledger is the backstop behind the
-    adapter's search-before-append."""
+    idempotency key. Every accepted dispatch appends a new row."""
     if media != "application/json":
         return {}, 400
     query = parse_qs(url.query, keep_blank_values=True)
@@ -410,23 +389,14 @@ def sheets_append(db, url, sheet, body, media, preview):
         db.execute("INSERT OR REPLACE INTO sheets_rate VALUES (?,?)", (sheet, attempts))
         if sheet == "Flood" or attempts <= 2:
             return {"error": {"status": "RESOURCE_EXHAUSTED"}, "retry_after": 1}, 429
-    key = "marker:" + match.group(1)
-    payload = {"sheet": sheet, "values": values}
-    prior = db.execute("SELECT payload FROM effects WHERE origin=? AND resource='appends' AND business_key=?",
-                       (SHEETS, key)).fetchone()
     count, = db.execute("SELECT COALESCE(MAX(pos),0) FROM sheets_cells WHERE sheet=?", (sheet,)).fetchone()
     table_range = f"{sheet}!A1:E{count}" if count else ""
-    if prior:
-        if json.loads(prior[0]) != payload:
-            return {"error": "idempotency_conflict"}, 409
-    else:
-        if not preview:
-            db.execute("INSERT INTO effects VALUES (?,?,?,?)",
-                       (SHEETS, "appends", key, json.dumps(payload, sort_keys=True)))
-            db.executemany("INSERT INTO sheets_cells VALUES (?,?,?,?)",
-                           [(sheet, count + 1, col, json.dumps(cell)) for col, cell in enumerate(values, 1)])
-            db.execute("UPDATE sheets_grids SET height=max(height,?) WHERE sheet=?", (count + 1, sheet))
-        count += 1
+    if not preview:
+        record_write(db, SHEETS, "appends", {"sheet": sheet, "values": values})
+        db.executemany("INSERT INTO sheets_cells VALUES (?,?,?,?)",
+                       [(sheet, count + 1, col, json.dumps(cell)) for col, cell in enumerate(values, 1)])
+        db.execute("UPDATE sheets_grids SET height=max(height,?) WHERE sheet=?", (count + 1, sheet))
+    count += 1
     return {"spreadsheetId": SHEETS_SPREADSHEET, "tableRange": table_range,
             "updates": {"updatedRange": f"{sheet}!A{count}:E{count}", "updatedRows": 1,
                         "updatedColumns": 5, "updatedCells": 5}}, 200
