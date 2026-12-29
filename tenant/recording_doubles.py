@@ -420,6 +420,9 @@ def stripe_list(db, url, resource):
     stripe_throttle: that many attempts on the resource answer 429
     rate_limit_error with Retry-After, then the resource serves."""
     query = parse_qs(url.query, keep_blank_values=True)
+    status = query.pop("status", None)
+    if status is not None and (resource != "subscriptions" or status != ["all"]):
+        return {}, 400
     if set(query) - {"limit", "starting_after"} or any(len(v) != 1 for v in query.values()) \
             or query.get("limit") != [str(reference.PAGE_SIZE)]:
         return {}, 400
@@ -434,6 +437,10 @@ def stripe_list(db, url, resource):
                           "message": "Too many requests"}, "retry_after": 1}, 429
     objects = [json.loads(raw) for (raw,) in db.execute(
         "SELECT payload FROM source_rows WHERE origin=? AND resource=? ORDER BY seq", (STRIPE, resource))]
+    # Stripe's default subscription list omits canceled rows. Apply the
+    # filter before both cursor lookup and the modeled snapshot hash.
+    if resource == "subscriptions" and status is None:
+        objects = [obj for obj in objects if obj.get("status") != "canceled"]
     start = 0
     if "starting_after" in query:
         cursor = query["starting_after"][0]

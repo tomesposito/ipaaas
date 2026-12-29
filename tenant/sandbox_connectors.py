@@ -731,6 +731,8 @@ def read_stripe(resource, send):
     rows, seen, starting_after, pages, version = [], {}, None, 0, None
     while True:
         query = {"limit": PAGE_SIZE}
+        if resource == "subscriptions":
+            query["status"] = "all"
         if starting_after is not None:
             query["starting_after"] = starting_after
         page = stripe_send(send, "GET", f"/v1/{resource}?" + urlencode(query))

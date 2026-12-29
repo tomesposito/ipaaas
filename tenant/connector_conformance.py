@@ -1108,9 +1108,11 @@ def stripe_connector(e):
     charges = [dict(id=f"ch_{i}", object="charge", amount=1000 * i, currency="usd",
                     customer="cus_fixture_1", livemode=False, paid=True, created=1767225600 + i)
                for i in range(1, 6)]
+    statuses = ["active", "trialing", "canceled", "past_due", "canceled"]
     subscriptions = [dict(id=f"sub_{i}", object="subscription", customer="cus_fixture_1",
-                          status="active", livemode=False, created=1767225600 + i,
-                          current_period_end=1769904000 + i) for i in range(1, 6)]
+                          status=status, livemode=False, created=1767225600 + i,
+                          current_period_end=1769904000 + i)
+                     for i, status in enumerate(statuses, 1)]
     invoices = [dict(id=f"in_{i}", object="invoice", customer="cus_fixture_1", amount_due=2750,
                      total=2750, currency="usd", status="open", livemode=False,
                      created=1767225600 + i) for i in range(1, 6)]
@@ -1122,6 +1124,16 @@ def stripe_connector(e):
             db.executemany("INSERT INTO source_rows VALUES (?,?,?,?)",
                            [(STRIPE, resource, i, json.dumps(obj)) for i, obj in enumerate(objects, 1)])
 
+        # The old request reconciles successfully against a smaller snapshot.
+        default_rows = [subscriptions[i] for i in (0, 1, 3)]
+        version = hashlib.sha256(json.dumps(default_rows, sort_keys=True).encode()).hexdigest()
+        for suffix, rows, more in [("", default_rows[:2], True),
+                                   ("&starting_after=sub_2", default_rows[2:], False)]:
+            url = urlsplit("/v1/subscriptions?limit=2" + suffix)
+            page, code = recording_doubles.stripe_list(db, url, "subscriptions")
+            assert code == 200 and page["data"] == rows and page["has_more"] is more
+            assert page["collection_version"] == version
+
     def call(lane, grant_set, ref, method, rows=None, resource="charges"):
         with e.broker.session(lane, 1, "c04", grant_set) as (identity, refs):
             return e.broker.request(identity, refs[ref], STRIPE, method, rows, resource=resource)
@@ -1130,12 +1142,15 @@ def stripe_connector(e):
         batch = call("dispatch", grants, "crm", "GET", resource=resource)
         assert batch["expected"] == 5 and batch["rows"] == objects
         prefix = {"charges": "ch", "subscriptions": "sub", "invoices": "in"}[resource]
+        path = f"/v1/{resource}?limit=2"
+        if resource == "subscriptions":
+            path += "&status=all"
         assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
                                  AND path LIKE ? ORDER BY rowid""",
                            (STRIPE, f"/v1/{resource}%")) == [
-            (f"/v1/{resource}?limit=2",),
-            (f"/v1/{resource}?limit=2&starting_after={prefix}_2",),
-            (f"/v1/{resource}?limit=2&starting_after={prefix}_4",)]
+            (path,),
+            (f"{path}&starting_after={prefix}_2",),
+            (f"{path}&starting_after={prefix}_4",)]
     # A build-lane (preview) read validates the same shape and lands no
     # durable effect anywhere.
     assert call("build", grants, "crm", "GET", resource="charges")["expected"] == 5
@@ -1477,7 +1492,7 @@ def stripe_connector(e):
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled, preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, rotation preserved the narrowed grant (subscriptions readable, charges refused until re-enrollment), rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + premature end-of-list + omitted object under an unchanged fingerprint + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + malformed status/identifier/currency/customer + wrong-list rejection verified"
+    return "5 charges, 5 subscriptions and 5 invoices each over 3 starting_after pages reconciled (status=all included canceled sub_3 and sub_5 on pages 2 and 3, default list and fingerprint covered only 3 rows), preview read landed zero effects, write attempts under the read grant refused at the broker with zero wire POSTs, rotation preserved the narrowed grant (subscriptions readable, charges refused until re-enrollment), rate limiting retried then surfaced as throttling (including mid-traversal, same cursor retried, accumulated rows discarded), a write-path 429 kept its B-06 refusal shape, rotation/revocation verified (including revocation from an inconsistent state), drift + mid-traversal change + collection drift between pages + premature end-of-list + omitted object under an unchanged fingerprint + looping cursor + empty continuation + oversized page + same-page duplicate + live-mode object + boolean amount + malformed status/identifier/currency/customer + wrong-list rejection verified"
 
 
 @patch.object(recording_doubles, "hubspot_write_stamp", return_value="2026-01-08T12:00:00.123Z")
