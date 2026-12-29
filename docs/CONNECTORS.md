@@ -72,8 +72,9 @@ GitHub issue creation and comments, Slack messages and Google Sheets appends use
 
 ## C-04 — Stripe, full read (`stripe.test`)
 
-- **Operations:** read charges, subscriptions, and invoices. Writes stay
-  exactly as B-06 left them: the approval-gated invoice-item staging
+- **Operations:** read charges, subscriptions, and invoices. Every subscription
+  page requests `status=all` so the full read includes canceled subscriptions.
+  Writes stay exactly as B-06 left them: the approval-gated invoice-item staging
   pattern (`stage` invoice-drafts, money-adjacent, point-of-effect
   approval) — no new write surface.
 - **Effect classes:** read; money-adjacent write (staging only, unchanged
