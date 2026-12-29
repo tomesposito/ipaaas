@@ -1,4 +1,6 @@
 """Run the B-06 reference workloads and boundary probes against local recording doubles."""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from datetime import datetime, timezone
 import hashlib
 from html import unescape
@@ -258,6 +260,75 @@ def stripe_approval(e, authority, m, pin):
     return "rejection wrote zero, two exact approvals produced one USD 27.50 item, changed replay held"
 
 
+def marker_replays(e, call, grants, host, resource, row):
+    """Force both searches to finish before POST and both commits before verification."""
+    before, after = Barrier(2, timeout=10), Barrier(2, timeout=10)
+    request = sandbox_connectors.request
+    stored = "appends" if host == SHEETS else resource
+
+    def interleave(origin, method, target, rows, cursor, send, **kwargs):
+        def synchronized(verb, *args):
+            if verb != "POST":
+                return send(verb, *args)
+            before.wait()
+            result = send(verb, *args)
+            after.wait()
+            return result
+        return request(origin, method, target, rows, cursor, synchronized, **kwargs)
+
+    def dispatch(key):
+        return call("dispatch", grants, "warehouse", "POST", [dict(row, key=key)], resource=resource)
+
+    def conflict():
+        try:
+            dispatch("race")
+        except ValueError as err:
+            assert "Conflicting sandbox effect" in str(err)
+            return
+        raise AssertionError("Duplicate accepted as a single write")
+
+    def posts():
+        return destination(e, """SELECT count(*) FROM requests WHERE origin=?
+                               AND method='POST' AND preview=0""", (host,))[0][0]
+
+    def effects(key):
+        receipt = json.dumps([host, resource, key], separators=(",", ":"))
+        return destination(e, """SELECT rowid,payload FROM effects WHERE origin=? AND resource=?
+                              AND instr(payload, ?) > 0""", (host, stored, wire_key(receipt)))
+
+    start = posts()
+    with patch.object(sandbox_connectors, "request", interleave), ThreadPoolExecutor(2) as pool:
+        writers = [pool.submit(conflict) for _ in range(2)]
+        for writer in writers:
+            writer.result()
+    assert len(effects("race")) == 2
+    conflict()  # A subsequent replay must refuse before a third POST.
+    assert posts() == start + 2
+
+    first = dispatch("hidden")
+    [(original, payload)] = effects("hidden")
+    data = json.loads(payload)
+    with connection(e.broker.fixture) as db:
+        if host == SHEETS:
+            changed = db.execute("UPDATE sheets_cells SET payload=? WHERE sheet=? AND col=5 AND payload=?",
+                                 (json.dumps("edited"), row["sheet"], json.dumps(data["values"][4])))
+            assert changed.rowcount == 1
+        else:
+            field = "text" if host == SLACK else "body"
+            data[field] = row[field]
+            db.execute("UPDATE effects SET payload=? WHERE rowid=?", (json.dumps(data), original))
+    # The invisible marker permits a second write under the very same receipt.
+    assert dispatch("hidden") == first
+    assert posts() == start + 4
+    if host == SHEETS:
+        assert len(effects("hidden")) == 2
+    else:
+        [(replacement, _)] = effects("hidden")
+        assert replacement != original
+        assert destination(e, "SELECT payload FROM effects WHERE rowid=?", (original,)) == [(json.dumps(data),)]
+    print(f"PASS {host}/{resource} | two racing writes persisted, both refused, replay refused, edited marker allowed repeat")
+
+
 def github_connector(e):
     grants = ["read github.test/issues", "create github.test/issues", "comment github.test/comments"]
     issues = [dict(number=i, title=f"Issue {i}", body=f"Body {i}", state="closed" if i == 5 else "open",
@@ -293,8 +364,7 @@ def github_connector(e):
     assert call("dispatch", grants, "warehouse", "POST", [row]) == first
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='issues'", (GITHUB,)) == [(1,)]
     # The adapter's search-before-create does the dedupe: the replay never
-    # reaches the double as a second POST (the double's own marker ledger is
-    # only the backstop, proven by the cross-issue case below).
+    # reaches the double as a second POST.
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path='/repos/errand-fixture/demo/issues'""", (GITHUB,)) == [(1,)]
     try:
@@ -417,6 +487,8 @@ def github_connector(e):
             pass
         else:
             raise AssertionError("Restated GitHub total accepted")
+    marker_replays(e, call, grants, GITHUB, "issues", row)
+    marker_replays(e, call, grants, GITHUB, "comments", note)
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
@@ -579,10 +651,11 @@ def slack_connector(e):
             pass
         else:
             raise AssertionError("Drifted Slack member accepted")
+    marker_replays(e, call, grants, SLACK, "messages", msg)
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 members over 3 cursor pages reconciled, preview wrote zero, repeated post one durable effect with one wire POST, changed payload and cross-channel key reuse refused, conflicting batch refused whole, multi-page history replay resolved with no new POST, channel_not_found/not_in_channel classified, tiered throttling retried then surfaced (preview consumes no rate tier), rotation/revocation and drift rejection verified"
+    return "5 members over 3 cursor pages reconciled, preview wrote zero, sequential replay left one durable effect with one wire POST, changed payload and cross-channel key reuse refused, conflicting batch refused whole, multi-page history replay resolved with no new POST, channel_not_found/not_in_channel classified, tiered throttling retried then surfaced (preview consumes no rate tier), rotation/revocation and drift rejection verified"
 
 
 def sheets_connector(e):
@@ -947,10 +1020,11 @@ def sheets_connector(e):
             reply(handler, value, code)
         with patch.object(handler, "reply", bad_window):
             reject_read()
+    marker_replays(e, call, grants, SHEETS, "values", row)
     with connection(e.broker.fixture) as db:
         recording = "\n".join(db.iterdump())
     assert first_token not in recording and current not in recording and bearer() not in recording
-    return "5 contacts at rows 1/4/9/10/11 over six bounded ranges, empty email and typed zero/false preserved, preview wrote zero, empty and existing table appends replayed with three rows and three wire POSTs total, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), expired token refused, refresh preserved the narrowed grant (reads worked and append stayed blocked), refresh exchange refused on a tampered grant hash, rotation/revocation and drift, invalid ranges and incomplete scans refused"
+    return "5 contacts at rows 1/4/9/10/11 over six bounded ranges, empty email and typed zero/false preserved, preview wrote zero, empty and existing table appends replayed with three rows and three wire POSTs in the sequential case, changed payload and cross-sheet key reuse refused, exhaustive dedupe scan refused a conflicting marker behind an identical match, conflicting batch refused whole, quota throttling retried then surfaced (preview consumes no quota), expired token refused, refresh preserved the narrowed grant (reads worked and append stayed blocked), refresh exchange refused on a tampered grant hash, rotation/revocation and drift, invalid ranges and incomplete scans refused"
 
 
 def stripe_connector(e):
