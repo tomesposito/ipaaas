@@ -207,13 +207,8 @@ def slack_send(send, method, path, *args):
 
 
 def find_slack_marker(send, channel, marker):
-    """Stream the channel's history page by page (conversations.history,
-    cursor pagination) looking for the marker. Returns (message, capped):
-    the message carrying the marker, or None when the channel was fully
-    searched; capped says the history reached the traversal limit, in
-    which case absence was not proven. Pages are examined as they arrive,
-    so a replay resolves on the page that holds its marker however long
-    the history grows."""
+    """Check the bounded history for a unique match, including later pages."""
+    found = None
     cursor, seen, count = "", set(), 0
     while True:
         query = {"channel": channel, "limit": PAGE_SIZE}
@@ -240,44 +235,43 @@ def find_slack_marker(send, channel, marker):
                 raise ValueError("Invalid Slack history page")
             count += 1
             if count > SLACK_HISTORY_LIMIT:
-                return None, True
+                return found, True
             if message["text"].endswith(marker):
-                return message, False
+                if found is not None:
+                    raise ValueError("Conflicting sandbox effect")
+                found = message
         cursor = metadata["next_cursor"]
         if cursor == "":
-            return None, count >= SLACK_HISTORY_LIMIT
+            return found, count >= SLACK_HISTORY_LIMIT
         if cursor in seen or len(seen) >= 1024:
             raise ValueError("Invalid Slack continuation")
         seen.add(cursor)
 
 
-def write_slack(row, send):
-    receipt = json.dumps([SLACK, "messages", row["key"]], separators=(",", ":"))
-    key = wire_key(receipt)
-    marker = github_marker(key)
-    text = row["text"] + "\n" + marker
-    # chat.postMessage accepts no idempotency key, so the adapter owns the
-    # business-key guarantee, and the key is global, not per-channel:
-    # search every known channel's history for the marker before posting.
-    # A replay finds its own message and never re-posts; the key found in
-    # any other channel, or with a changed text, is a conflict.
+def scan_slack(row, send, marker, text):
+    matched = None
     capped = False
     for channel in sorted(SLACK_CHANNELS):
         found, at_cap = find_slack_marker(send, channel, marker)
         capped = capped or at_cap
         if found is not None:
-            if channel != row["channel"] or found["text"] != text:
+            if matched is not None or channel != row["channel"] or found["text"] != text:
                 raise ValueError("Conflicting sandbox effect")
-            return receipt
-    if capped:
-        # Some channel's history is at the traversal cap, so the key's
-        # absence was not proven everywhere. A new write fails closed
-        # instead of committing an effect whose replay might exceed the
-        # cap — but only after every channel was searched, so an existing
-        # effect in any channel stays replayable.
+            matched = found["ts"]
+    if matched is None and capped:
         raise ValueError("Slack history at traversal capacity")
+    return matched
+
+
+def write_slack(row, send, *, preview=False):
+    receipt = json.dumps([SLACK, "messages", row["key"]], separators=(",", ":"))
+    key = wire_key(receipt)
+    marker = github_marker(key)
+    text = row["text"] + "\n" + marker
+    if scan_slack(row, send, marker, text) is not None:
+        return receipt
     body = json.dumps({"channel": row["channel"], "text": text})
-    reply = slack_send(send, "POST", "/api/chat.postMessage", body, "application/json", key)
+    reply = slack_send(send, "POST", "/api/chat.postMessage", body, "application/json")
     if reply.get("ok") is not True:
         error = reply.get("error")
         if error in {"invalid_auth", "token_expired", "missing_scope"}:
@@ -288,6 +282,8 @@ def write_slack(row, send):
     message = reply.get("message")
     if (reply.get("channel") != row["channel"] or not isinstance(reply.get("ts"), str)
             or not reply["ts"] or not isinstance(message, dict) or message.get("text") != text):
+        raise ValueError("Unverified Slack message")
+    if not preview and scan_slack(row, send, marker, text) != reply["ts"]:
         raise ValueError("Unverified Slack message")
     return receipt
 
@@ -394,27 +390,21 @@ def github_marker(key):
     return f"<!-- errand-effect:{key} -->"
 
 
-def write_github(resource, row, send):
-    receipt = json.dumps([GITHUB, resource, row["key"]], separators=(",", ":"))
-    key = wire_key(receipt)
-    marker = github_marker(key)
-    if resource == "issues":
-        issues, existing = github_issue_inventory(send)
-        for item in issues:
-            if item["body"].endswith(marker):
-                if item["title"] != row["title"] or item["body"] != row["body"] + "\n" + marker:
-                    raise ValueError("Conflicting sandbox effect")
-                return receipt
-        if len(existing) >= GITHUB_TRAVERSAL_LIMIT:
-            raise ValueError("GitHub collection at traversal capacity")
-        reply = send("POST", GITHUB_REPO + "/issues",
-                     json.dumps({"title": row["title"], "body": row["body"] + "\n" + marker}),
-                     "application/json", key)
-        if (not valid_issue(reply) or reply["title"] != row["title"]
-                or reply["body"] != row["body"] + "\n" + marker or reply["state"] != "open"
-                or reply["number"] in existing):
-            raise ValueError("Unverified GitHub issue")
-        return receipt
+def scan_github_issue(row, send, marker):
+    issues, existing = github_issue_inventory(send)
+    matched = None
+    for item in issues:
+        if item["body"].endswith(marker):
+            if (matched is not None or item["title"] != row["title"]
+                    or item["body"] != row["body"] + "\n" + marker):
+                raise ValueError("Conflicting sandbox effect")
+            matched = item["number"]
+    if matched is None and len(existing) >= GITHUB_TRAVERSAL_LIMIT:
+        raise ValueError("GitHub collection at traversal capacity")
+    return matched, existing
+
+
+def scan_github_comment(row, send, marker):
     number = row["issue_number"]
     comments = github_page(send, f"{GITHUB_REPO}/issues/{number}/comments")
     if any(not (isinstance(comment, dict) and set(comment) == {"id", "issue_number", "body"}
@@ -424,15 +414,13 @@ def write_github(resource, row, send):
         raise ValueError("Invalid GitHub comment")
     if len({comment["id"] for comment in comments}) != len(comments):
         raise ValueError("Duplicate GitHub comment")
+    matched = None
     for comment in comments:
         if comment["body"].endswith(marker):
-            if comment["body"] != row["body"] + "\n" + marker:
+            if matched is not None or comment["body"] != row["body"] + "\n" + marker:
                 raise ValueError("Conflicting sandbox effect")
-            return receipt
-    # A business key is global across issues, and the adapter — not the
-    # destination — owns that guarantee: scan every other issue's comments
-    # for the marker before creating. A key found anywhere else is a
-    # conflict, never a second durable effect under the same receipt.
+            matched = comment["id"]
+    # Even an exact match cannot rule out reuse on another issue.
     issues = read_github(send)["rows"]
     if not any(issue["number"] == number for issue in issues):
         raise ValueError("Unknown GitHub issue")
@@ -443,14 +431,40 @@ def write_github(resource, row, send):
             if isinstance(comment, dict) and isinstance(comment.get("body"), str) \
                     and comment["body"].endswith(marker):
                 raise ValueError("Conflicting sandbox effect")
-    if len(comments) >= GITHUB_TRAVERSAL_LIMIT:
+    if matched is None and len(comments) >= GITHUB_TRAVERSAL_LIMIT:
         raise ValueError("GitHub collection at traversal capacity")
+    return matched
+
+
+def write_github(resource, row, send, *, preview=False):
+    receipt = json.dumps([GITHUB, resource, row["key"]], separators=(",", ":"))
+    key = wire_key(receipt)
+    marker = github_marker(key)
+    if resource == "issues":
+        matched, existing = scan_github_issue(row, send, marker)
+        if matched is not None:
+            return receipt
+        reply = send("POST", GITHUB_REPO + "/issues",
+                     json.dumps({"title": row["title"], "body": row["body"] + "\n" + marker}),
+                     "application/json")
+        if (not valid_issue(reply) or reply["title"] != row["title"]
+                or reply["body"] != row["body"] + "\n" + marker or reply["state"] != "open"
+                or reply["number"] in existing):
+            raise ValueError("Unverified GitHub issue")
+        if not preview and scan_github_issue(row, send, marker)[0] != reply["number"]:
+            raise ValueError("Unverified GitHub issue")
+        return receipt
+    number = row["issue_number"]
+    if scan_github_comment(row, send, marker) is not None:
+        return receipt
     reply = send("POST", f"{GITHUB_REPO}/issues/{number}/comments",
-                 json.dumps({"body": row["body"] + "\n" + marker}), "application/json", key)
+                 json.dumps({"body": row["body"] + "\n" + marker}), "application/json")
     if (not isinstance(reply, dict) or set(reply) != {"id", "issue_number", "body"}
             or type(reply["id"]) is not int or reply["id"] <= 0
             or type(reply["issue_number"]) is not int or reply["issue_number"] != number
             or reply["body"] != row["body"] + "\n" + marker):
+        raise ValueError("Unverified GitHub comment")
+    if not preview and scan_github_comment(row, send, marker) != reply["id"]:
         raise ValueError("Unverified GitHub comment")
     return receipt
 
@@ -558,22 +572,13 @@ def sheets_marker(key):
     return f"errand-effect:{key}"
 
 
-def write_sheets(row, send):
-    receipt = json.dumps([SHEETS, "values", row["key"]], separators=(",", ":"))
-    key = wire_key(receipt)
-    marker = sheets_marker(key)
-    values = [row["id"], row["email"], row["name"], row["updated_at"], marker]
-    # values.append accepts no idempotency key, so the adapter owns the
-    # business-key guarantee, and the key is global across target sheets:
-    # search every target sheet for the marker before appending. A replay
-    # finds its own row and never re-appends; the key found in another
-    # sheet, or with changed cells, is a conflict.
+def scan_sheets(row, send, marker, values):
     # Scan every target sheet fully before deciding: an identical match
     # in the target sheet does not excuse a conflicting marker elsewhere,
     # and the cap refusal is deferred until all sheets were searched so
     # an existing effect stays replayable.
     capped = False
-    matched = False
+    matched = None
     grids = sheets_grids(send)
     for sheet in sorted(SHEETS_TARGETS):
         found = sheets_values(send, sheet, grids)
@@ -583,7 +588,7 @@ def write_sheets(row, send):
             raise ValueError("Narrow Sheets append target")
         if last >= SHEETS_TRAVERSAL_LIMIT or (last + 1) * width > SHEETS_CELL_LIMIT:
             capped = True
-        for _, existing in found:
+        for position, existing in found:
             if not (isinstance(existing, list) and len(existing) == 5
                     and all(isinstance(cell, str) for cell in existing)):
                 # An append-target row that is not exactly the appended
@@ -591,18 +596,26 @@ def write_sheets(row, send):
                 # in an extra cell, so dedupe cannot be proven. Refuse.
                 raise ValueError("Invalid Sheets row in append target")
             if existing[4] == marker:
-                if sheet != row["sheet"] or existing != values:
+                if matched is not None or sheet != row["sheet"] or existing != values:
                     raise ValueError("Conflicting sandbox effect")
-                matched = True
-    if matched:
-        return receipt
-    if capped:
+                matched = position
+    if matched is None and capped:
         raise ValueError("Sheets collection at traversal capacity")
+    return matched
+
+
+def write_sheets(row, send, *, preview=False):
+    receipt = json.dumps([SHEETS, "values", row["key"]], separators=(",", ":"))
+    key = wire_key(receipt)
+    marker = sheets_marker(key)
+    values = [row["id"], row["email"], row["name"], row["updated_at"], marker]
+    if scan_sheets(row, send, marker, values) is not None:
+        return receipt
     body = json.dumps({"range": row["sheet"], "majorDimension": "ROWS", "values": [values]})
     reply = sheets_send(send, "POST",
                         f"/v4/spreadsheets/{SHEETS_SPREADSHEET}/values/{row['sheet']}:append?"
                         + urlencode({"valueInputOption": "RAW"}),
-                        body, "application/json", key)
+                        body, "application/json")
     # tableRange describes the table BEFORE the append and may be empty
     # or absent for the first row. Only updates describes the write.
     updates = reply.get("updates")
@@ -614,6 +627,10 @@ def write_sheets(row, send):
             or not re.fullmatch(re.escape(row["sheet"]) + r"!A([1-9][0-9]*):E\1", updated)
             or any(type(updates.get(k)) is not int or updates[k] != n for k, n in counts.items())):
         raise ValueError("Unverified Sheets append")
+    if not preview:
+        position = scan_sheets(row, send, marker, values)
+        if position is None or updated != f"{row['sheet']}!A{position}:E{position}":
+            raise ValueError("Unverified Sheets append")
     return receipt
 
 
@@ -1612,7 +1629,7 @@ def write_airtable(rows, send, lookup, remember):
     return {"committed": len(receipts), "receipts": receipts}
 
 
-def request(host, method, resource, rows, after, send, *, airtable_state=None):
+def request(host, method, resource, rows, after, send, *, airtable_state=None, preview=False):
     if method == "GET":
         if host == AIRTABLE:
             return read_airtable(send)
@@ -1670,10 +1687,10 @@ def request(host, method, resource, rows, after, send, *, airtable_state=None):
                 raise ValueError("Conflicting sandbox effect")
             if all(u != row for u in unique):
                 unique.append(row)
-        receipts = [write_sheets(row, send) for row in unique]
+        receipts = [write_sheets(row, send, preview=preview) for row in unique]
         return {"committed": len(receipts), "receipts": receipts}
     if host == GITHUB:
-        receipts = [write_github(resource, row, send) for row in rows]
+        receipts = [write_github(resource, row, send, preview=preview) for row in rows]
         return {"committed": len(receipts), "receipts": receipts}
     if host == SLACK:
         # Validate the whole batch before any wire call: two rows under one
@@ -1686,7 +1703,7 @@ def request(host, method, resource, rows, after, send, *, airtable_state=None):
                 raise ValueError("Conflicting sandbox effect")
             if all(u != row for u in unique):
                 unique.append(row)
-        receipts = [write_slack(row, send) for row in unique]
+        receipts = [write_slack(row, send, preview=preview) for row in unique]
         return {"committed": len(receipts), "receipts": receipts}
     receipts = [write_row(host, resource, row, send) for row in rows]
     return {"committed": len(receipts), "receipts": receipts}

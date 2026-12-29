@@ -468,7 +468,7 @@ class Broker:
                     db.rollback()
                 return result
         if adapter:
-            return sandbox.request(host, method, resource, rows, after, send)
+            return sandbox.request(host, method, resource, rows, after, send, preview=lane == "build")
         path = "/" + resource + (f"?after={after}" if after is not None else "")
         body = [reference.encode(host, row) for row in rows] if fixture and rows is not None else rows
         reply = send(method, path, json.dumps(body) if body is not None else None)
