@@ -59,10 +59,11 @@ class PersonalEngine(engine.Engine):
             self.broker.server.shutdown()
             self.broker.server.server_close()
 
-    def remove(self, job, pin):
+    def remove(self, job, pin, creation_nonce):
         with self.tx() as db:
-            if not db.execute("DELETE FROM jobs WHERE id=? AND pin=?", (job, pin)).rowcount:
-                raise ValueError("Job already removed or changed")
+            if not db.execute("DELETE FROM jobs WHERE id=? AND pin=? AND creation_nonce=?",
+                              (job, pin, creation_nonce)).rowcount:
+                raise ValueError("This delete form is out of date. Reload Jobs and check the job before deleting it.")
             for table in ("cards", "inbox", "runs", "run_receipts", "effect_heads", "hooks",
                           "pending", "incidents"):
                 db.execute(f"DELETE FROM {table} WHERE job=?", (job,))
@@ -139,6 +140,8 @@ class Store:
             (root / "objects").symlink_to(runner.ASSETS / "objects", target_is_directory=True)
             workspace = PersonalEngine(root)
             try:
+                with workspace.tx() as db:
+                    engine.migrate_job_identity(db)
                 yield workspace, revision
             finally:
                 workspace.close()

@@ -20,7 +20,7 @@ from runtime import Drift, Incomplete, digest
 ASK = "Sync CRM leads to the warehouse, dedupe on email"
 SCHEMA = """
 CREATE TABLE tenant(id PRIMARY KEY, interval INTEGER, wakes INTEGER DEFAULT 0, agent DEFAULT 'idle');
-CREATE TABLE jobs(id INTEGER PRIMARY KEY, state, pin, artifact, schedule, next REAL, watermark, incident, failed, once_only INTEGER DEFAULT 0);
+CREATE TABLE jobs(id INTEGER PRIMARY KEY, state, pin, artifact, schedule, next REAL, watermark, incident, failed, once_only INTEGER DEFAULT 0, creation_nonce TEXT);
 CREATE TABLE versions(pin PRIMARY KEY, manifest NOT NULL);
 CREATE TABLE cards(id PRIMARY KEY, job, step, version, request_digest, effect_id UNIQUE,
  parent_pin, principal, account, policy_revision, expiry, checkpoint, state);
@@ -47,9 +47,21 @@ INSERT INTO model_meter SELECT 0,1 WHERE NOT EXISTS (SELECT 1 FROM model_meter);
 """
 
 
+def migrate_job_identity(db):
+    if "creation_nonce" in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
+        return
+    db.execute("ALTER TABLE jobs ADD COLUMN creation_nonce TEXT")
+    # Serverless GETs discard the unpacked database. Derive a stable identity
+    # for pre-upgrade rows until the next save. New jobs always get fresh randomness.
+    tenant, = db.execute("SELECT id FROM tenant").fetchone()
+    for job, in db.execute("SELECT id FROM jobs").fetchall():
+        db.execute("UPDATE jobs SET creation_nonce=? WHERE id=?", (digest([tenant, job]), job))
+
+
 def migrate(root):
     with connection((root / "registry.db").resolve().as_uri()+"?mode=rw",uri=True) as db:
         db.executescript("BEGIN IMMEDIATE;"+SUPPORT_SCHEMA)
+        migrate_job_identity(db)
         if "once_only" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
             db.execute("ALTER TABLE jobs ADD COLUMN once_only INTEGER DEFAULT 0")
 
@@ -133,7 +145,8 @@ class Engine:
     def ask(self, ask):
         self.services()
         with self.tx() as db:
-            job = db.execute("INSERT INTO jobs(state) VALUES ('draft')").lastrowid
+            job = db.execute("INSERT INTO jobs(state,creation_nonce) VALUES ('draft',?)",
+                             (secrets.token_hex(16),)).lastrowid
             return self.plan(db, job, ask)
 
     def plan(self, db, job, ask):

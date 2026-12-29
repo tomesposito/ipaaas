@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import sys
@@ -131,10 +132,49 @@ class BackendTests(unittest.TestCase):
         self.tick()
         self.tick()
         self.assertEqual(self.rows("SELECT status FROM runs"), [("complete",), ("complete",)])
-        self.request("/remove", 303, job=1, pin=pin, confirm="yes")
+        self.request("/remove", 303, **self.delete_form())
         self.assertFalse(self.rows("SELECT * FROM jobs"))
         self.assertFalse(self.rows("SELECT * FROM cards"))
         self.assertIn("No pinned jobs yet", self.request("/jobs"))
+
+    def delete_form(self):
+        form = self.request("/jobs").split('action="/remove">', 1)[1].split("</form>", 1)[0]
+        return dict(re.findall(r'name="([^"]+)" value="([^"]*)"', form))
+
+    def test_stale_delete_preserves_recreated_job(self):
+        self.pin()
+        stale = self.delete_form()
+        self.request("/remove", 303, **stale)
+        self.pin()
+        current = self.delete_form()
+        self.assertNotEqual(stale["creation_nonce"], current["creation_nonce"])
+        self.assertEqual({**stale, "creation_nonce": current["creation_nonce"]}, current)
+
+        self.request("/manual", 303, job=current["job"])
+        self.tick()
+        self.assertEqual(self.rows("SELECT status FROM runs"), [("awaiting approval",)])
+        self.assertEqual(self.rows("SELECT state FROM cards WHERE step='effect'"), [("waiting",)])
+        before = self.table.items["workspace"]["snapshot"]["B"]
+        self.assertIn("out of date", self.request("/remove", 409, **stale))
+        self.assertEqual(self.table.items["workspace"]["snapshot"]["B"], before)
+        self.approve("effect")
+        self.tick()
+        self.assertEqual(self.rows("SELECT status FROM runs"), [("complete",)])
+        self.request("/remove", 303, **current)
+        for table in ("jobs", "runs", "cards", "pending"):
+            self.assertFalse(self.rows(f"SELECT * FROM {table}"))
+
+    def test_delete_after_registry_upgrade(self):
+        self.pin()
+        with self.transaction() as db:
+            db.execute("ALTER TABLE jobs DROP COLUMN creation_nonce")
+        current = self.delete_form()
+        old = current.copy()
+        del old["creation_nonce"]
+        self.assertIn("out of date", self.request("/remove", 409, **old))
+        self.assertEqual(current, self.delete_form())
+        self.request("/remove", 303, **current)
+        self.assertFalse(self.rows("SELECT * FROM jobs"))
 
     def test_batched_triggers_and_revoked_pending_effect(self):
         self.pin()

@@ -431,6 +431,7 @@ def tenant_handler(engine, token, *, authority=None, offline=False, vm_identity=
                                     details += self.form("remove",
                                         f'<input type="hidden" name="job" value="{j["id"]}">'
                                         f'<input type="hidden" name="pin" value="{escape(j["pin"])}">'
+                                        f'<input type="hidden" name="creation_nonce" value="{escape(j["creation_nonce"])}">'
                                         '<label><input type="checkbox" name="confirm" value="yes" required>'
                                         f' Delete job #{j["id"]}, its schedule and history</label> '
                                         '<button class="danger">Delete job</button>')
@@ -577,7 +578,7 @@ def tenant_handler(engine, token, *, authority=None, offline=False, vm_identity=
                         return self.send_error(400)
                     engine.enqueue(int(data["job"]),secrets.token_hex(16),"manual")
                 elif self.path == "/remove" and scheduled is not None and data.get("confirm") == "yes":
-                    engine.remove(int(data["job"]), data["pin"])
+                    engine.remove(int(data["job"]), data["pin"], data.get("creation_nonce"))
                 elif self.path == "/connect":
                     engine.services()
                     engine.broker.connect(data["name"],data["host"])
