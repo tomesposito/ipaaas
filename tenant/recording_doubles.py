@@ -226,6 +226,14 @@ def slack_access_error(db, needed):
     return None
 
 
+def slack_channel_error(channel):
+    if channel not in SLACK_CHANNELS:
+        return "channel_not_found"
+    if channel not in SLACK_JOINED_CHANNELS:
+        return "not_in_channel"
+    return None
+
+
 def slack_history(db, url):
     query = parse_qs(url.query, keep_blank_values=True)
     if set(query) - {"channel", "limit", "cursor"} or any(len(v) != 1 for v in query.values()):
@@ -233,22 +241,25 @@ def slack_history(db, url):
     channel = query.get("channel", [""])[0]
     if query.get("limit") != [str(reference.PAGE_SIZE)] or not channel:
         return {}, 400
-    error = slack_access_error(db, SLACK_HISTORY_SCOPES)
+    error = slack_access_error(db, SLACK_HISTORY_SCOPES) or slack_channel_error(channel)
     if error:
         return {"ok": False, "error": error}, 200
-    after = 0
+    before = None
     if "cursor" in query:
         prefix, sep, raw = query["cursor"][0].partition(":")
         if prefix != "page" or not sep or not raw.isascii() or not raw.isdecimal():
             return {}, 400
-        after = int(raw)
+        before = int(raw)
+    # Posts receive increasing timestamps in insertion order. Continue
+    # strictly before the oldest visible row, even if another post arrives.
     records = db.execute("""SELECT rowid,payload FROM effects WHERE origin=? AND resource='messages'
-                            AND rowid>? ORDER BY rowid""", (SLACK, after)).fetchall()
-    messages = [(rowid, json.loads(raw)) for rowid, raw in records
-                if json.loads(raw)["channel"] == channel]
-    visible = messages[:reference.PAGE_SIZE]
-    cursor = f"page:{visible[-1][0]}" if len(messages) > len(visible) else ""
-    return {"ok": True, "messages": [message for _, message in visible],
+                            AND json_extract(payload,'$.channel')=? AND (? IS NULL OR rowid<?)
+                            ORDER BY rowid DESC LIMIT ?""",
+                         (SLACK, channel, before, before, reference.PAGE_SIZE + 1)).fetchall()
+    visible = records[:reference.PAGE_SIZE]
+    cursor = f"page:{visible[-1][0]}" if len(records) > len(visible) else ""
+    messages = [{"type": "message", "user": "U-ERRAND", **json.loads(raw)} for _, raw in visible]
+    return {"ok": True, "messages": messages,
             "response_metadata": {"next_cursor": cursor}}, 200
 
 
@@ -276,10 +287,9 @@ def slack_post(db, body, media, preview):
         db.execute("INSERT OR REPLACE INTO slack_rate VALUES (?,?)", (channel, attempts))
         if channel == "C-FLOOD" or attempts <= 2:
             return {"ok": False, "error": "ratelimited", "retry_after": 1}, 429
-    if channel not in SLACK_CHANNELS:
-        return {"ok": False, "error": "channel_not_found"}, 200
-    if channel not in SLACK_JOINED_CHANNELS:
-        return {"ok": False, "error": "not_in_channel"}, 200
+    error = slack_channel_error(channel)
+    if error:
+        return {"ok": False, "error": error}, 200
     match = MARKER.search(text)
     if not match:
         return {}, 400
