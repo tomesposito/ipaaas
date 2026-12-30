@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -26,6 +27,9 @@ SHEETS_MARKER = re.compile(r"^errand-effect:([0-9a-f]{64})$")
 def initialize(path):
     with connection(path) as db:
         db.executescript(reference.SCHEMA)
+        db.execute("CREATE TABLE IF NOT EXISTS retry_delays(origin PRIMARY KEY, seconds INTEGER NOT NULL CHECK(seconds>0))")
+        db.execute("""CREATE TABLE IF NOT EXISTS github_refusals(
+                      method PRIMARY KEY, remaining INTEGER, status INTEGER, message TEXT, retry_after INTEGER)""")
         db.execute("CREATE TABLE IF NOT EXISTS slack_access(origin PRIMARY KEY, scopes, expires REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS slack_rate(channel PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS sheets_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
@@ -37,6 +41,9 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS sheets_rate(sheet PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_access(origin PRIMARY KEY, scopes)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_throttle(resource PRIMARY KEY, remaining INTEGER)")
+        db.execute("""CREATE TABLE IF NOT EXISTS stripe_windows(
+                      resource PRIMARY KEY, capacity INTEGER CHECK(capacity>0), seconds INTEGER CHECK(seconds>0))""")
+        db.execute("CREATE TABLE IF NOT EXISTS stripe_hits(resource, served REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS hubspot_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
         db.execute("CREATE TABLE IF NOT EXISTS hubspot_rate(resource PRIMARY KEY, remaining INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS hubspot_meta(key PRIMARY KEY, value)")
@@ -134,6 +141,20 @@ def record_effect(db, host, body, media, key, preview):
     if not prior and not preview:
         db.execute("INSERT INTO effects VALUES (?,?,?,?)", (host, resource, receipt, saved))
     return result, 200
+
+
+def retry_delay(db, origin):
+    row = db.execute("SELECT seconds FROM retry_delays WHERE origin=?", (origin,)).fetchone()
+    return row[0] if row else 1
+
+
+def github_refusal(db, method):
+    """Arm a real HTTP status, message and optional header, before any write."""
+    row = db.execute("""SELECT status,message,retry_after FROM github_refusals
+                        WHERE method=? AND remaining>0""", (method,)).fetchone()
+    if row:
+        db.execute("UPDATE github_refusals SET remaining=remaining-1 WHERE method=?", (method,))
+    return row
 
 
 def github_issues(db):
@@ -286,7 +307,7 @@ def slack_post(db, body, media, preview):
         attempts = (attempts[0] if attempts else 0) + 1
         db.execute("INSERT OR REPLACE INTO slack_rate VALUES (?,?)", (channel, attempts))
         if channel == "C-FLOOD" or attempts <= 2:
-            return {"ok": False, "error": "ratelimited", "retry_after": 1}, 429
+            return {"ok": False, "error": "ratelimited", "retry_after": retry_delay(db, SLACK)}, 429
     error = slack_channel_error(channel)
     if error:
         return {"ok": False, "error": error}, 200
@@ -398,7 +419,7 @@ def sheets_append(db, url, sheet, body, media, preview):
         attempts = (attempts[0] if attempts else 0) + 1
         db.execute("INSERT OR REPLACE INTO sheets_rate VALUES (?,?)", (sheet, attempts))
         if sheet == "Flood" or attempts <= 2:
-            return {"error": {"status": "RESOURCE_EXHAUSTED"}, "retry_after": 1}, 429
+            return {"error": {"status": "RESOURCE_EXHAUSTED"}, "retry_after": retry_delay(db, SHEETS)}, 429
     count, = db.execute("SELECT COALESCE(MAX(pos),0) FROM sheets_cells WHERE sheet=?", (sheet,)).fetchone()
     table_range = f"{sheet}!A1:E{count}" if count else ""
     if not preview:
@@ -412,13 +433,29 @@ def sheets_append(db, url, sheet, body, media, preview):
                         "updatedColumns": 5, "updatedCells": 5}}, 200
 
 
+def stripe_window_delay(db, resource):
+    """Count admitted requests in (now - seconds, now]. Rejections don't
+    extend the window. The dispatch transaction serializes check and insert."""
+    window = db.execute("SELECT capacity,seconds FROM stripe_windows WHERE resource=?", (resource,)).fetchone()
+    if not window:
+        return None
+    capacity, seconds = window
+    now = time.time()
+    db.execute("DELETE FROM stripe_hits WHERE resource=? AND served<=?", (resource, now - seconds))
+    count, oldest = db.execute("SELECT count(*),min(served) FROM stripe_hits WHERE resource=?",
+                               (resource,)).fetchone()
+    if count >= capacity:
+        return math.ceil(oldest + seconds - now)
+    db.execute("INSERT INTO stripe_hits VALUES (?,?)", (resource, now))
+    return None
+
+
 def stripe_list(db, url, resource):
     """One Stripe list page against the double: list-object shape,
     starting_after cursor over the seeded test-mode objects, and the
     restricted key's per-resource read scope enforced before any object
-    is served. Rate limiting is modeled only when a test arms it in
-    stripe_throttle: that many attempts on the resource answer 429
-    rate_limit_error with Retry-After, then the resource serves."""
+    is served. A test can arm a fixed number of failures or enable
+    a rolling request limit on a resource."""
     query = parse_qs(url.query, keep_blank_values=True)
     status = query.pop("status", None)
     if status is not None and (resource != "subscriptions" or status != ["all"]):
@@ -433,8 +470,12 @@ def stripe_list(db, url, resource):
     throttle = db.execute("SELECT remaining FROM stripe_throttle WHERE resource=?", (resource,)).fetchone()
     if throttle and throttle[0] > 0:
         db.execute("UPDATE stripe_throttle SET remaining=? WHERE resource=?", (throttle[0] - 1, resource))
+        delay = retry_delay(db, STRIPE)
+    else:
+        delay = stripe_window_delay(db, resource)
+    if delay is not None:
         return {"error": {"type": "rate_limit_error", "code": "rate_limit",
-                          "message": "Too many requests"}, "retry_after": 1}, 429
+                          "message": "Too many requests"}, "retry_after": delay}, 429
     objects = [json.loads(raw) for (raw,) in db.execute(
         "SELECT payload FROM source_rows WHERE origin=? AND resource=? ORDER BY seq", (STRIPE, resource))]
     # Stripe's default subscription list omits canceled rows. Apply the
@@ -560,7 +601,7 @@ def hubspot_list(db, url, resource):
     if error:
         return error
     if hubspot_throttled(db, resource):
-        return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
+        return {"status": "error", "message": "Rate limit exceeded", "retry_after": retry_delay(db, HUBSPOT)}, 429
     universe = hubspot_universe(db, resource)
     result = hubspot_page(db, universe, query.get("after", [None])[0])
     if result is None:
@@ -616,7 +657,7 @@ def hubspot_search(db, body, media):
     if error:
         return error
     if hubspot_throttled(db, "search"):
-        return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
+        return {"status": "error", "message": "Rate limit exceeded", "retry_after": retry_delay(db, HUBSPOT)}, 429
     full_universe = hubspot_universe(db, "contacts")
     # Modeled snapshot binding for search: the response carries the
     # per-object hashes of the FULL universe (before filtering), and
@@ -685,7 +726,7 @@ def hubspot_upsert(db, body, media, preview):
     if error:
         return error
     if hubspot_throttled(db, "upsert"):
-        return {"status": "error", "message": "Rate limit exceeded", "retry_after": 1}, 429
+        return {"status": "error", "message": "Rate limit exceeded", "retry_after": retry_delay(db, HUBSPOT)}, 429
     universe = hubspot_universe(db, "contacts")
     # Filtered searches only validate the target emails. Rank those
     # contacts, but keep the full collection for allocating new IDs.
@@ -1035,6 +1076,7 @@ def airtable_upsert(db, body, media, preview):
 def serve(handler, path, host):
     url = urlsplit(handler.path)
     method = handler.command
+    retry_after = None
     preview = int(handler.headers.get("X-Fixture-Preview") == "1")
     media = handler.headers.get("Content-Type")
     key = handler.headers.get("Idempotency-Key")
@@ -1062,7 +1104,10 @@ def serve(handler, path, host):
                                             + r"/values/([^/]+)", url.path)
             sheets_append_match = re.fullmatch(r"/v4/spreadsheets/" + re.escape(SHEETS_SPREADSHEET)
                                                + r"/values/([A-Za-z]+):append", url.path)
-            if host == AIRTABLE and method == "GET" and url.path == AIRTABLE_PATH:
+            if host == GITHUB and (refusal := github_refusal(db, method)):
+                status, message, retry_after = refusal
+                result = {"message": message}
+            elif host == AIRTABLE and method == "GET" and url.path == AIRTABLE_PATH:
                 result, status = airtable_list(db, url)
             elif host == AIRTABLE and method == "PATCH" and url.path == AIRTABLE_PATH:
                 result, status = airtable_upsert(db, body, media, preview)
@@ -1116,12 +1161,14 @@ def serve(handler, path, host):
             db.execute("ROLLBACK TO SAVEPOINT dispatch")
             result, status = {}, 400
         db.execute("RELEASE SAVEPOINT dispatch")
-    if status == 429:
-        # Slack models throttling as 429 with a Retry-After header, which the
-        # handler's JSON-only reply helper cannot express; write it raw.
+    if status == 429 and host != GITHUB:
+        retry_after = result.get("retry_after", 1)
+    if retry_after is not None:
+        # GitHub can supply the header on either 403 or 429. Its JSON
+        # error body carries only the vendor message.
         raw = json.dumps(result).encode()
-        handler.send_response(429)
-        handler.send_header("Retry-After", str(result.get("retry_after", 1)))
+        handler.send_response(status)
+        handler.send_header("Retry-After", str(retry_after))
         handler.end_headers()
         handler.wfile.write(raw)
         return
