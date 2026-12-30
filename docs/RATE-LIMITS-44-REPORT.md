@@ -39,6 +39,10 @@ The local clone at `5e627f3` contains all code and conformance changes. The run 
 | `python3 tenant/acceptance.py` | 0 | Tenant acceptance and watchdog recovery passed |
 | `python3 tenant/reference_suite.py` | 0 | 4/4 workloads passed on each of two fixture pairs |
 | `python3 tenant/connector_conformance.py` | 0 | 3/3 local contracts and all six library connectors passed |
+| `python3 tenant/controller_acceptance.py` | 0 | Both synthetic tenants passed, including recovery after a failed loopback check |
+| `python3 tenant/drills.py` | 0 | 7/7 gates passed, including reboot, restore and workload capacity |
+
+The clone remained clean after all five commands. Its `tenant` tree matches the final local implementation. Only documentation and help changed after `5e627f3`.
 
 ## Limits and handoff
 
