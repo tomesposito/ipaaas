@@ -18,6 +18,14 @@ A plain API that is not in this library is covered by the generic
 REST/webhook connector from B-06 (see the connector contract); the library
 exists to absorb each named vendor's quirks once, with proof.
 
+## Rate limits for C-01 through C-05
+
+GitHub, Slack, Google Sheets, Stripe reads and HubSpot retry a rate-limited
+request at most twice, keeping its cursor and waiting the full `Retry-After`
+each time. If the wait would reach the current session or worker deadline,
+Errand stops and reports throttling with the full delay. Stripe invoice-item
+staging stays outside these retries. See the [rate-limit tests](RATE-LIMITS-44-REPORT.md).
+
 ## Retry limits for C-01 through C-03
 
 GitHub issue creation and comments, Slack messages and Google Sheets appends use the business receipt to deduplicate sequential retries. When exactly one matching marker and payload are visible, the retry returns the receipt without another POST. Two concurrent writers can both see an absent key and both write. Edits, retention, deletion or delayed visibility can hide a marker and allow a repeat. A duplicate found after a write or on a later retry is a conflict requiring reconciliation. See the [local test results](CONNECTORS-39-REPORT.md).
@@ -34,6 +42,10 @@ GitHub issue creation and comments, Slack messages and Google Sheets appends use
   double's pinned `total_count` before excluding pull requests. It checks
   issue bodies and comments for saved markers so closing an issue preserves
   retry protection while a single matching marker remains visible.
+- **Throttling** · HTTP 429 and a 403 with a numeric `Retry-After` or a
+  recognized rate-limit message count as throttling. Other 403 responses
+  fail immediately. Without a numeric delay, a throttle calls for a
+  one-minute wait that exceeds the time left in the session.
 - **Manifest template:** `tenant/workloads/github-issues-manifest.json`
 - **Report:** `docs/CONNECTORS-C-01-REPORT.md` and [closed issue retries](GITHUB-38-REPORT.md)
 

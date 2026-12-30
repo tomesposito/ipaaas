@@ -26,15 +26,19 @@ GitHub issue creation and comments, Slack messages and Google Sheets appends use
 
 The doubles store each accepted dispatch independently. After a successful write reply, the adapter repeats the bounded search and checks the unique match against the returned issue number, comment ID, message timestamp or row position. A missing or mismatched result leaves the effect unknown. Previews have no saved result to check. A scan cannot exclude changes outside its bounds or after it finishes.
 
+GitHub, Slack, Google Sheets, Stripe reads and HubSpot allow at most three attempts per rate-limited request. Before each retry the adapter waits the full number of seconds in `Retry-After` and repeats the same request, including its cursor. If the wait would reach the broker's 60-second identity expiry or the supervised worker's 30-second heartbeat deadline, the adapter stops immediately. Both deadlines include time already spent. This stop and a third refusal both raise `Throttled` with the full delay. A stopped traversal returns no partial batch. Stripe invoice-item staging keeps its separate refusal behavior.
+
 Slack is *verified against a local double built from the vendor's published API — live interoperability untested.* The vault holds a scoped, expiring OAuth bearer with `users:read`, `users:read.email`, `chat:write` and `channels:history`. Rotation invalidates the old bearer. Revocation cuts access.
 
 The Slack directory read follows `users.list` cursors to the terminal page. Identical copies of one member ID count once. Conflicting copies stop the read, even if one lacks an email address. The returned count covers only members with a nonblank profile email. Different IDs can share an email address.
 
 Slack's `chat.postMessage` accepts no idempotency key. The adapter adds the receipt's SHA-256 as an `errand-effect` marker at the end of the text. It scans known channels before posting and verifies the result after dispatch. Each history message must supply a nonempty timestamp string, the queried channel and a text string. Other fields, including edit metadata, do not affect matching. The scan skips channels that return `channel_not_found` or `not_in_channel`. Inaccessible history can hide a previous write. If the post itself fails with either error, the adapter reports it by name.
 
-A single visible match lets a sequential retry reuse the receipt. A changed payload or a match in another channel raises a conflict. The adapter rejects a batch with conflicting payloads for one key before sending any row. On HTTP 429 it honors `Retry-After` with a two-second cap in the local fixture and surfaces throttling after three attempts.
+A single visible match lets a sequential retry reuse the receipt. A changed payload or a match in another channel raises a conflict. The adapter rejects a batch with conflicting payloads for one key before sending any row. HTTP 429 triggers the bounded retry behavior above.
 
 GitHub is *verified against a local double built from the vendor's published API — live interoperability untested.* The vault holds a personal access token (a fixture Bearer token locally). Rotation invalidates the old value and revocation cuts access.
+
+GitHub reads, marker searches and writes treat HTTP 429 as throttling. A 403 counts as throttling only with a numeric `Retry-After` or a recognized primary or secondary rate-limit message. Other 403 responses fail immediately as permission errors. A GitHub throttle without a numeric delay uses a 60-second fallback, which cannot fit the current identity.
 
 GitHub returns arrays with pagination links in the Link header. The local broker uses reduced rows in an object with `items`, `link_next` and a synthetic `total_count`. Reads and marker searches request all issue states on every page. The adapter pins the first total and checks the raw count and unique numbers across issues and pull requests. It then excludes rows marked with a `pull_request` object and reports the remaining issue count.
 
