@@ -1,4 +1,5 @@
 """Local HTTP peers for B-06. Only the broker has the vault and the numeric socket pin."""
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -22,6 +23,26 @@ from sandbox_connectors import (AIRTABLE, AIRTABLE_FIELDS, AIRTABLE_KEY_FIELD, A
 
 MARKER = re.compile(r"\n<!-- errand-effect:([0-9a-f]{64}) -->$")
 SHEETS_MARKER = re.compile(r"^errand-effect:([0-9a-f]{64})$")
+
+
+class FixtureConnection(sqlite3.Connection):
+    """Share derived read data only within this loopback server."""
+    snapshots: dict
+
+
+def snapshot(db, name, inputs, build):
+    # BEGIN IMMEDIATE serializes dispatch. Compare exact ordered inputs,
+    # including edits made outside the double. Keep only the latest value
+    # per operation. Direct callers on ordinary connections bypass the cache.
+    cache = getattr(db, "snapshots", None)
+    if cache is None:
+        return build()
+    prior = cache.get(name)
+    if prior is not None and prior[0] == inputs:
+        return prior[1]
+    value = build()
+    cache[name] = (inputs, value)
+    return value
 
 
 def initialize_rate_limits(db):
@@ -482,12 +503,17 @@ def stripe_list(db, url, resource):
     if delay is not None:
         return {"error": {"type": "rate_limit_error", "code": "rate_limit",
                           "message": "Too many requests"}, "retry_after": delay}, 429
-    objects = [json.loads(raw) for (raw,) in db.execute(
-        "SELECT payload FROM source_rows WHERE origin=? AND resource=? ORDER BY seq", (STRIPE, resource))]
-    # Stripe's default subscription list omits canceled rows. Apply the
-    # filter before both cursor lookup and the modeled snapshot hash.
-    if resource == "subscriptions" and status is None:
-        objects = [obj for obj in objects if obj.get("status") != "canceled"]
+    rows = tuple(db.execute(
+        "SELECT payload FROM source_rows WHERE origin=? AND resource=? ORDER BY seq", (STRIPE, resource)))
+    omit_canceled = resource == "subscriptions" and status is None
+
+    def build():
+        objects = [json.loads(raw) for raw, in rows]
+        if omit_canceled:
+            objects = [obj for obj in objects if obj.get("status") != "canceled"]
+        return objects, hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest()
+
+    objects, version = snapshot(db, "stripe", (resource, omit_canceled, rows), build)
     start = 0
     if "starting_after" in query:
         cursor = query["starting_after"][0]
@@ -496,14 +522,13 @@ def stripe_list(db, url, resource):
             return {"error": {"type": "invalid_request_error", "code": "resource_missing",
                               "message": f"No such object for starting_after: {cursor}"}}, 400
         start = ids.index(cursor) + 1
-    visible = objects[start:start + reference.PAGE_SIZE]
+    visible = deepcopy(objects[start:start + reference.PAGE_SIZE])
     # The collection version models a snapshot fingerprint of the full
     # ordered collection (Stripe's real list responses carry no such
     # field; this is the double's modeling aid, in the same pattern as
     # GitHub's modeled link_next field). Any change to the collection
     # between pages changes the version, and the adapter refuses a
     # traversal whose version moves.
-    version = hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest()
     return {"object": "list", "data": visible, "has_more": start + len(visible) < len(objects),
             "url": f"/v1/{resource}", "collection_version": version}, 200
 
@@ -588,7 +613,7 @@ def hubspot_page(db, objects, after):
         if after not in ids:
             return None
         start = ids.index(after) + 1
-    visible = objects[start:start + reference.PAGE_SIZE]
+    visible = deepcopy(objects[start:start + reference.PAGE_SIZE])
     result = {"results": visible}
     if start + len(visible) < len(objects):
         result["paging"] = {"next": {"after": visible[-1]["id"]}}
@@ -664,7 +689,18 @@ def hubspot_search(db, body, media):
         return error
     if hubspot_throttled(db, "search"):
         return {"status": "error", "message": "Rate limit exceeded", "retry_after": retry_delay(db, HUBSPOT)}, 429
-    full_universe = hubspot_universe(db, "contacts")
+    rows = tuple(db.execute(
+        "SELECT payload FROM source_rows WHERE origin=? AND resource='contacts' ORDER BY seq", (HUBSPOT,)))
+    effects = tuple(db.execute(
+        "SELECT rowid,payload FROM effects WHERE origin=? AND resource='contacts' ORDER BY rowid", (HUBSPOT,)))
+
+    def build():
+        objects = hubspot_universe(db, "contacts")
+        members, version = hubspot_snapshot(objects)
+        matched = objects if email is None else [obj for obj in objects if obj["properties"]["email"] == email]
+        digest = hashlib.sha256(json.dumps(matched, sort_keys=True).encode()).hexdigest()
+        return matched, members, version, digest
+
     # Modeled snapshot binding for search: the response carries the
     # per-object hashes of the FULL universe (before filtering), and
     # the collection version is the hash of that member list. A
@@ -672,10 +708,8 @@ def hubspot_search(db, body, media):
     # one version, and the adapter can verify that every object it
     # accumulated is a member of the pinned snapshot — a stale
     # object under a genuine version is not.
-    collection_members, collection_version = hubspot_snapshot(full_universe)
-    universe = full_universe
-    if email is not None:
-        universe = [obj for obj in universe if obj["properties"]["email"] == email]
+    universe, collection_members, collection_version, digest = snapshot(
+        db, "search", (rows, effects, email), build)
     limit, = db.execute("SELECT value FROM hubspot_meta WHERE key='search_limit'").fetchone()
     reachable = universe[:int(limit)]
     result = hubspot_page(db, reachable, data.get("after"))
@@ -683,15 +717,14 @@ def hubspot_search(db, body, media):
         return {"status": "error", "message": "Invalid after cursor", "correlationId": "fixture"}, 400
     result["total"] = len(universe)
     result["collection_version"] = collection_version
-    result["collection_members"] = collection_members
+    result["collection_members"] = [member.copy() for member in collection_members]
     # A second modeled fingerprint, over the MATCHED result set
     # (after filtering, before the ceiling truncation): the adapter
     # recomputes it over the objects it accumulated, so a response
     # serving stale objects under the genuine collection version is
     # still caught — for filtered searches too, whose accumulated
     # set is not the whole collection.
-    result["result_version"] = hashlib.sha256(
-        json.dumps(universe, sort_keys=True).encode()).hexdigest()
+    result["result_version"] = digest
     if len(universe) > int(limit):
         # Modeled aid (HubSpot's real responses carry no such field):
         # marks that paging stopped at the search ceiling, so the
@@ -864,9 +897,10 @@ def airtable_created():
 def airtable_universe(db):
     # Mutable table contents are authoritative. The effects log is
     # audit data only and cannot restore an edited or deleted record.
-    return [json.loads(raw) for (raw,) in db.execute(
+    rows = tuple(db.execute(
         "SELECT payload FROM source_rows WHERE origin=? AND resource='records' ORDER BY seq",
-        (AIRTABLE,))]
+        (AIRTABLE,)))
+    return snapshot(db, "airtable", rows, lambda: [json.loads(raw) for raw, in rows])
 
 
 def airtable_usable_id(value):
@@ -890,18 +924,17 @@ def airtable_reserve_raw(db):
     malformed record (one missing its fields); the ids of its valid
     siblings must already be reserved by then, so a later cleanup
     of the malformed collection can never free them for reuse."""
-    # Per-row, and inserted as it goes: a payload that cannot be
-    # parsed at all (NULL or numeric in the column, invalid JSON,
-    # or nesting deep enough to exhaust the parser) is skipped
-    # without taking down the scan or the reservations already made
-    # for its valid siblings. Payloads are fetched CAST AS BLOB:
-    # SQLite decodes TEXT while advancing the cursor, so a payload
-    # holding invalid UTF-8 would raise inside the fetch itself,
-    # before any per-row guard could run; as bytes, the decode
-    # happens inside json.loads, inside the guard.
-    for query in ("SELECT CAST(payload AS BLOB) FROM source_rows WHERE origin=? AND resource='records'",
-                  "SELECT CAST(payload AS BLOB) FROM effects WHERE origin=? AND resource='records'"):
-        for (raw,) in db.execute(query, (AIRTABLE,)):
+    # Decode BLOBs individually so even invalid UTF-8 cannot prevent
+    # reservation of valid siblings. Cache only parsing, never the fact
+    # of reservation: repeat the inserts even after a rollback or edit.
+    rows = tuple(db.execute(
+        "SELECT CAST(payload AS BLOB) FROM source_rows WHERE origin=? AND resource='records'", (AIRTABLE,)))
+    rows += tuple(db.execute(
+        "SELECT CAST(payload AS BLOB) FROM effects WHERE origin=? AND resource='records'", (AIRTABLE,)))
+
+    def recover():
+        ids = []
+        for raw, in rows:
             try:
                 payload = json.loads(raw)
             except (TypeError, ValueError, RecursionError):
@@ -909,7 +942,11 @@ def airtable_reserve_raw(db):
             if isinstance(payload, dict):
                 usable = airtable_usable_id(payload.get("id"))
                 if usable:
-                    db.execute("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)", (usable,))
+                    ids.append((usable,))
+        return ids
+
+    db.executemany("INSERT OR IGNORE INTO airtable_seen_ids VALUES (?)",
+                   snapshot(db, "raw_ids", rows, recover))
 
 
 def airtable_observe_ids(db, records):
@@ -980,7 +1017,7 @@ def airtable_list(db, url):
         start = int(parts[1])
         if start <= 0 or start > len(records) or start % reference.PAGE_SIZE:
             return {}, 400
-    visible = records[start:start + reference.PAGE_SIZE]
+    visible = deepcopy(records[start:start + reference.PAGE_SIZE])
     result = {"records": visible}
     if start + len(visible) < len(records):
         result["offset"] = f"{epoch}:{start + len(visible)}"
@@ -1087,8 +1124,9 @@ def serve(handler, path, host):
     media = handler.headers.get("Content-Type")
     key = handler.headers.get("Idempotency-Key")
     body = handler.rfile.read(int(handler.headers.get("Content-Length", 0))).decode()
-    with connection(path) as db:
+    with connection(path, factory=FixtureConnection) as db:
         db.execute("BEGIN IMMEDIATE")
+        db.snapshots = vars(handler.server).setdefault("_fixture_snapshots", {})
         if not handler.authenticated(db, host):
             return handler.reply({}, 403)
         request = db.execute("INSERT INTO requests VALUES (?,?,?,?,?)", (host, method, handler.path, body, preview))
