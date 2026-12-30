@@ -106,13 +106,21 @@ SLACK_MAX_ATTEMPTS = 3
 
 
 class Throttled(ValueError):
-    """The vendor throttled the request (HTTP 429 with Retry-After). The
-    contract classifies throttling separately from a generic refusal: the
-    adapter retries a bounded number of times, then surfaces this error."""
+    """A rate limit, distinct from a credential or generic refusal."""
 
-    def __init__(self, retry_after):
+    def __init__(self, retry_after, *, deadline=float("inf")):
         super().__init__(f"Vendor throttling: retry after {retry_after}s")
         self.retry_after = retry_after
+        self.deadline = deadline
+
+    def wait(self):
+        """Leave time for a retry under the original execution identity.
+        Never shorten the delay or start a fresh budget for another page."""
+        if self.retry_after >= self.deadline - time.monotonic():
+            raise self
+        time.sleep(self.retry_after)
+        if time.monotonic() >= self.deadline:
+            raise self
 
 
 class StaleOffset(ValueError):
@@ -213,7 +221,7 @@ SLACK_HISTORY_LIMIT = 1024 * PAGE_SIZE
 def slack_send(send, method, path, *args):
     """One Slack wire call with the throttling discipline: HTTP 429 is
     classified as throttling, retried after the vendor's Retry-After
-    (capped for the local double) up to SLACK_MAX_ATTEMPTS total tries."""
+    in full, up to SLACK_MAX_ATTEMPTS total tries."""
     attempt = 0
     while True:
         attempt += 1
@@ -222,7 +230,7 @@ def slack_send(send, method, path, *args):
         except Throttled as err:
             if attempt >= SLACK_MAX_ATTEMPTS:
                 raise
-            time.sleep(min(err.retry_after, 2))
+            err.wait()
 
 
 def find_slack_marker(send, channel, marker):
@@ -492,7 +500,7 @@ def write_github(resource, row, send, *, preview=False):
 def sheets_send(send, method, path, *args):
     """One Sheets wire call with the quota discipline: HTTP 429 (quota
     exceeded) is classified as throttling, retried after the vendor's
-    Retry-After (capped for the local double) up to SHEETS_MAX_ATTEMPTS
+    full Retry-After up to SHEETS_MAX_ATTEMPTS
     total tries, then surfaced as Throttled."""
     attempt = 0
     while True:
@@ -502,7 +510,7 @@ def sheets_send(send, method, path, *args):
         except Throttled as err:
             if attempt >= SHEETS_MAX_ATTEMPTS:
                 raise
-            time.sleep(min(err.retry_after, 2))
+            err.wait()
 
 
 def sheets_grids(send):
@@ -657,7 +665,7 @@ def write_sheets(row, send, *, preview=False):
 def stripe_send(send, method, path, *args):
     """One Stripe wire call with the rate-limit discipline: HTTP 429
     (rate_limit_error) is classified as throttling, retried after the
-    vendor's Retry-After (capped for the local double) up to
+    vendor's full Retry-After up to
     STRIPE_MAX_ATTEMPTS total tries, then surfaced as Throttled."""
     attempt = 0
     while True:
@@ -667,7 +675,7 @@ def stripe_send(send, method, path, *args):
         except Throttled as err:
             if attempt >= STRIPE_MAX_ATTEMPTS:
                 raise
-            time.sleep(min(err.retry_after, 2))
+            err.wait()
 
 
 STRIPE_ID_SUFFIX = re.compile(r"[A-Za-z0-9_-]+")
@@ -808,7 +816,7 @@ def hubspot_send(send, method, path, *args):
         except Throttled as err:
             if attempt >= HUBSPOT_MAX_ATTEMPTS:
                 raise
-            time.sleep(min(err.retry_after, 2))
+            err.wait()
 
 
 HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z)?")

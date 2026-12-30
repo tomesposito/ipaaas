@@ -27,6 +27,9 @@ class Broker:
     def __init__(self, root):
         self.root = root
         self.sessions = {}
+        # A supervised worker also has a 30s heartbeat deadline. This
+        # limits voluntary waits only, never the 60s identity itself.
+        self.worker_deadline = float("inf")
         self.vault = root / "vault.db"
         self.fixture = root / "fixtures.db"
         with connection(self.vault) as db:
@@ -315,6 +318,7 @@ class Broker:
         if not session or session[5] < time.monotonic():
             raise PermissionError("Execution identity expired")
         lane, job, pin, grants, refs, expiry, once = session
+        retry_deadline = min(expiry, self.worker_deadline)
         name = next((name for name in refs if refs[name] == ref), None)
         operations = {("crm", "GET"): "read crm.test/leads",
                       ("warehouse", "POST"): "upsert warehouse.test/leads"}
@@ -431,7 +435,8 @@ class Broker:
                                                             or (host == sandbox.STRIPE and method == "GET")):
                     retry_after = response.getheader("Retry-After")
                     response.read()
-                    raise sandbox.Throttled(int(retry_after) if retry_after and retry_after.isdecimal() else 1)
+                    delay = int(retry_after) if retry_after and retry_after.isdecimal() else 1
+                    raise sandbox.Throttled(delay, deadline=retry_deadline)
                 if adapter and response.status == 409:
                     raise ValueError("Conflicting sandbox effect")
                 if response.status != 200 and not (adapter and host in {sandbox.GITHUB, sandbox.HUBSPOT}

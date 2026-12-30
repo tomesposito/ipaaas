@@ -12,6 +12,8 @@ import uuid
 
 from engine import Engine, migrate
 
+HEARTBEAT_TIMEOUT = 30
+
 
 def lock(authority):
     fd = (authority / "dispatch.lock").open("a")
@@ -65,15 +67,20 @@ def eligible(root, authority):
     return json.loads((authority / "active").read_text()) == binding(root, (root / "epoch").read_text())
 
 
-def worker(root):
+def worker(root, last_heartbeat):
     engine = Engine(root)
     engine.validate()
     with engine.tx() as db:
         db.execute("""UPDATE jobs SET state='paused',incident='effect unknown' WHERE id IN
                       (SELECT job FROM runs WHERE status='claimed')""")
         db.execute("UPDATE runs SET status='effect unknown' WHERE status='claimed'")
+    engine.services()
     while True:
+        # Dispatch can start well after the last heartbeat. Pass its
+        # existing deadline to the broker without refreshing it on retry.
+        engine.broker.worker_deadline = last_heartbeat + HEARTBEAT_TIMEOUT
         engine.dispatch()
+        last_heartbeat = time.monotonic()
         (root / "worker-alive").touch()
         time.sleep(.15)
 
@@ -89,14 +96,15 @@ def supervise(root, authority):
                 runtime = Path(sys.modules[Engine.__module__].__file__).resolve().parent
                 here = Path(__file__).resolve().parent
                 entry = [__file__] if runtime == here else [here / "pinned_service.py", runtime, "watchdog.py"]
-                child = subprocess.Popen([sys.executable, "-B", *entry, str(root), str(fence.fileno())],
+                child = subprocess.Popen([sys.executable, "-B", *entry, str(root), str(fence.fileno()),
+                                          str(time.monotonic())],
                                          pass_fds=(fence.fileno(),))
                 try:
                     started = time.time()
                     while child.poll() is None:
                         alive = root / "worker-alive"
                         last = alive.stat().st_mtime if alive.exists() else 0
-                        if time.time() - max(started,last) > 30:
+                        if time.time() - max(started,last) > HEARTBEAT_TIMEOUT:
                             break
                         if last >= started:
                             (root / "heartbeat").touch()
@@ -112,4 +120,4 @@ def supervise(root, authority):
 
 if __name__ == "__main__":
     os.fstat(int(sys.argv[2]))
-    worker(Path(sys.argv[1]))
+    worker(Path(sys.argv[1]), float(sys.argv[3]))
