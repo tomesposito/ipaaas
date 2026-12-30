@@ -95,6 +95,7 @@ SHEETS_CELL_LIMIT = SHEETS_TRAVERSAL_LIMIT * 26
 SHEETS_PATH = f"/v4/spreadsheets/{SHEETS_SPREADSHEET}"
 GITHUB_REPO = "/repos/errand-fixture/demo"
 GITHUB_STATES = {"open", "closed"}
+GITHUB_MAX_ATTEMPTS = 3
 ORIGINS = {host for _, host, _, _ in OPERATIONS}
 SLACK_SCOPES = {"users:read", "users:read.email", "chat:write", "channels:history"}
 SLACK_DIRECTORY_SCOPES = {"users:read", "users:read.email"}
@@ -360,6 +361,36 @@ def valid_github_write(resource, row):
 GITHUB_TRAVERSAL_LIMIT = 1024 * PAGE_SIZE
 
 
+def github_retry_after(status, header, body):
+    """Classify GitHub 403/429 responses using only wire signals.
+    Without a delay, the one-minute fallback cannot fit a broker session."""
+    if header and header.isdecimal():
+        return int(header)
+    if status == 429:
+        return 60
+    try:
+        error = json.loads(body)
+    except ValueError:
+        return None
+    message = error.get("message") if isinstance(error, dict) else None
+    if isinstance(message, str) and message.lower().startswith((
+            "api rate limit exceeded", "you have exceeded a primary rate limit",
+            "you have exceeded a secondary rate limit")):
+        return 60
+    return None
+
+
+def github_send(send, method, path, *args):
+    """Retry only the refused page or POST, including during marker scans."""
+    for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
+        try:
+            return send(method, path, *args)
+        except Throttled as err:
+            if attempt == GITHUB_MAX_ATTEMPTS:
+                raise
+            err.wait()
+
+
 def github_page(send, path):
     """Traverse a GitHub list. The vendor's Link header arrives modeled as the
     link_next field because the broker reply envelope is a JSON object. The
@@ -368,7 +399,7 @@ def github_page(send, path):
     query = "state=all&" if path == GITHUB_REPO + "/issues" else ""
     rows, seen, page_number, total = [], set(), 1, None
     while True:
-        page = send("GET", f"{path}?{query}per_page={PAGE_SIZE}&page={page_number}")
+        page = github_send(send, "GET", f"{path}?{query}per_page={PAGE_SIZE}&page={page_number}")
         declared, items, nxt = page.get("total_count"), page.get("items"), page.get("link_next")
         if type(declared) is not int or declared < 0 or not isinstance(items, list) or not isinstance(nxt, str):
             raise ValueError("Invalid GitHub page")
@@ -472,9 +503,9 @@ def write_github(resource, row, send, *, preview=False):
         matched, existing = scan_github_issue(row, send, marker)
         if matched is not None:
             return receipt
-        reply = send("POST", GITHUB_REPO + "/issues",
-                     json.dumps({"title": row["title"], "body": row["body"] + "\n" + marker}),
-                     "application/json")
+        reply = github_send(send, "POST", GITHUB_REPO + "/issues",
+                            json.dumps({"title": row["title"], "body": row["body"] + "\n" + marker}),
+                            "application/json")
         if (not valid_issue(reply) or reply["title"] != row["title"]
                 or reply["body"] != row["body"] + "\n" + marker or reply["state"] != "open"
                 or reply["number"] in existing):
@@ -485,8 +516,8 @@ def write_github(resource, row, send, *, preview=False):
     number = row["issue_number"]
     if scan_github_comment(row, send, marker) is not None:
         return receipt
-    reply = send("POST", f"{GITHUB_REPO}/issues/{number}/comments",
-                 json.dumps({"body": row["body"] + "\n" + marker}), "application/json")
+    reply = github_send(send, "POST", f"{GITHUB_REPO}/issues/{number}/comments",
+                        json.dumps({"body": row["body"] + "\n" + marker}), "application/json")
     if (not isinstance(reply, dict) or set(reply) != {"id", "issue_number", "body"}
             or type(reply["id"]) is not int or reply["id"] <= 0
             or type(reply["issue_number"]) is not int or reply["issue_number"] != number

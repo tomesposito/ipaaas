@@ -513,6 +513,60 @@ def github_connector(e):
             pass
         else:
             raise AssertionError("Restated GitHub total accepted")
+
+    def arm(method, count, status, message, delay=None):
+        destination(e, "INSERT OR REPLACE INTO github_refusals VALUES (?,?,?,?,?)",
+                    (method, count, status, message, delay))
+
+    secondary = "You have exceeded a secondary rate limit."
+    arm("GET", 1, 403, secondary, 5)
+    sleeps = []
+    with patch("time.sleep", sleeps.append):
+        assert call("dispatch", grants, "crm", "GET") == batch
+    assert sleeps == [5]
+
+    # Either status can exhaust the bound. A header alone on a 403 is
+    # enough, and the third response must retain its full retry delay.
+    for status, message in [(403, "Forbidden"), (429, "Too many requests")]:
+        arm("GET", 3, status, message, 6)
+        [(before,)] = destination(e, "SELECT max(rowid) FROM requests")
+        sleeps = []
+        with patch("time.sleep", sleeps.append), throttled(6):
+            call("dispatch", grants, "crm", "GET")
+        assert sleeps == [6, 6]
+        assert destination(e, "SELECT path FROM requests WHERE rowid>? ORDER BY rowid", (before,)) == [
+            ("/repos/errand-fixture/demo/issues?state=all&per_page=2&page=1",)] * 3
+
+    # Without a usable header, a rate-limit message still identifies a
+    # throttle. A one-minute backoff cannot fit this identity.
+    with patch("time.sleep") as sleep:
+        for status, message in [(403, secondary), (403, "API rate limit exceeded for user."),
+                                (429, "Too many requests")]:
+            arm("GET", 1, status, message)
+            with throttled(60):
+                call("dispatch", grants, "crm", "GET")
+        arm("GET", 1, 403, "Resource not accessible by personal access token")
+        with refused():
+            call("dispatch", grants, "crm", "GET")
+        with patch.object(handler, "authenticated", return_value=False) as auth, refused():
+            call("dispatch", grants, "crm", "GET")
+        auth.assert_called_once()
+    sleep.assert_not_called()
+
+    for resource, data, status in [("issues", row, 429), ("comments", note, 403)]:
+        arm("POST", 1, status, secondary, 4)
+        start = len(wire_writes(e))
+        sleeps = []
+        with patch("time.sleep", sleeps.append):
+            result = call("dispatch", grants, "warehouse", "POST", [dict(data, key="limited")], resource)
+        assert result["committed"] == 1 and sleeps == [4]
+        posts = wire_writes(e)[start:]
+        assert len(posts) == 2 and posts[0] == posts[1]
+        assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource=?",
+                           (GITHUB, resource)) == [(2,)]
+    print("PASS GitHub | 403/429 reads and writes retried, Throttled after 3 attempts, "
+          "permission and credential 403s refused immediately", flush=True)
+
     marker_replays(e, call, grants, GITHUB, "issues", row)
     marker_replays(e, call, grants, GITHUB, "comments", note)
     with connection(e.broker.fixture) as db:

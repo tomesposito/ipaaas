@@ -411,6 +411,11 @@ class Broker:
             try:
                 conn.request(method, path, body, headers)
                 response = conn.getresponse()
+                if host == sandbox.GITHUB and response.status in {403, 429}:
+                    delay = sandbox.github_retry_after(response.status, response.getheader("Retry-After"),
+                                                       response.read())
+                    if delay is not None:
+                        raise sandbox.Throttled(delay, deadline=retry_deadline)
                 if adapter and response.status in {401, 403}:
                     raise PermissionError("Test credential refused")
                 if adapter and host == sandbox.AIRTABLE and response.status == 422 and method == "GET" \
