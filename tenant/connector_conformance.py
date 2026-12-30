@@ -3208,6 +3208,8 @@ def main():
                     assert sql(root, "SELECT wakes FROM tenant") == [(0,)]
                     print(f"PASS {label} | {detail}", flush=True)
         pinned_library(cache, artifacts)
+        # Retain the isolated broker probes for grant denials, malformed
+        # replies and adversarial interleavings outside a scheduled job.
         with tempfile.TemporaryDirectory(dir=base) as case:
             root, authority = Path(case) / "tenant", Path(case) / "authority"
             init(root, 3600)
@@ -3250,7 +3252,8 @@ def main():
             with engine(root) as e:
                 detail = airtable_connector(e)
                 print(f"PASS Airtable / library connector C-06 | {detail}", flush=True)
-    print("3/3 local connector contracts passed; GitHub, Slack, Sheets, Stripe, HubSpot and Airtable library connectors passed")
+    print("3/3 local connector contracts, 6/6 pinned recoveries, the read-only Stripe pin "
+          "and all six library broker probes passed")
 
 
 if __name__ == "__main__":
