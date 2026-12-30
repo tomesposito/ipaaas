@@ -21,6 +21,7 @@ import recording_doubles
 import sandbox_connectors
 from drills import due, engine, sql, ui
 from engine import init
+from library_conformance import pinned_library
 from reference_suite import INVOICE, destination, polling, prepare, refused, runs, scheduled, webhook, wire_writes
 from runtime import build
 from sandbox_connectors import (AIRTABLE, GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled,
@@ -3206,6 +3207,7 @@ def main():
                     assert sql(root, "SELECT calls FROM model_meter") == [(0,)]
                     assert sql(root, "SELECT wakes FROM tenant") == [(0,)]
                     print(f"PASS {label} | {detail}", flush=True)
+        pinned_library(cache, artifacts)
         with tempfile.TemporaryDirectory(dir=base) as case:
             root, authority = Path(case) / "tenant", Path(case) / "authority"
             init(root, 3600)

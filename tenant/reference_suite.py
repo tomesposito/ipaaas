@@ -41,10 +41,6 @@ def prepare(e, number, hosts, artifacts, cache, *, encode_source=encode):
                        [(hosts["crm"],source,i,json.dumps(encode_source(hosts["crm"],row)))
                         for i,row in enumerate(source_rows,1)])
         db.execute("INSERT INTO totals VALUES (?,?,?)", (hosts["crm"],source,len(source_rows)))
-    for role, host in hosts.items():
-        e.broker.connect_reference(role, host)
-    for field in ("source", "artifact", "dependencies"):
-        shutil.copyfile(cache/artifacts[field], e.objects/artifacts[field])
     operation = ("stage " if number == 4 else "upsert ") + hosts["warehouse"] + "/" + target
     manifest = dict(**artifacts, name=NAMES[number-1], input=source, output=target,
                     write_operation=operation, runtime=environment(), connections=hosts,
@@ -52,13 +48,22 @@ def prepare(e, number, hosts, artifacts, cache, *, encode_source=encode):
                     language="Go / WASI", completeness="Declared source count reconciled before commit",
                     estimated_cost=0, grants=["read "+hosts["crm"]+"/"+source,
                                               ("once " if number == 4 else "")+operation])
+    return preview_and_pin(e, manifest, cache)
+
+
+def preview_and_pin(e, manifest, cache, *, read_only=False):
+    """Share the build lane and both owner decisions with library fixtures."""
+    for role, host in manifest["connections"].items():
+        e.broker.connect_reference(role, host)
+    for field in ("source", "artifact", "dependencies"):
+        shutil.copyfile(cache/manifest[field], e.objects/manifest[field])
     with e.tx() as db:
         job = db.execute("INSERT INTO jobs(state,schedule) VALUES ('draft',?)",(manifest["schedule"],)).lastrowid
     with e.broker.session("build", job, manifest["artifact"], manifest["grants"]) as (identity, refs):
         batch = e.read_batch(manifest,identity,refs)
-        rows, counts = e.host.run(e.objects,manifest["artifact"],batch,refs,source)
+        rows, counts = e.host.run(e.objects,manifest["artifact"],batch,refs,manifest["input"])
         receipt = e.write_batch(manifest,identity,refs,rows)
-        assert rows and receipt["committed"] == counts["accepted"]
+        assert bool(rows) != read_only and receipt["committed"] == counts["accepted"]
         manifest["test_evidence"] = {"source":batch["rows"],"output":rows,"counts":counts}
     pin = digest(manifest)
     with e.tx() as db:
