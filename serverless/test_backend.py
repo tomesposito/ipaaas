@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tenant"))
 import backend
 from broker import HOSTS
 from engine import ASK
-from state import Conflict, Store, WorkspaceFull
+from state import Conflict, MAX_ITEM, Store, WorkspaceFull, pack
 
 
 class MemoryTable:
@@ -105,6 +105,46 @@ class BackendTests(unittest.TestCase):
         self.assertIn("Approve & pin", self.request("/"))
         self.approve("test")
         self.approve("pin")
+
+    def test_rejected_plans_stay_bounded(self):
+        with self.store.load() as (workspace, revision):
+            waiting = workspace.ask(ASK)
+            for _ in range(25):
+                for _ in range(100):
+                    workspace.resolve(workspace.ask(ASK), "reject")
+                self.store.save(workspace.root, revision)
+                item = self.table.items["workspace"]
+                revision = item["revision"]["S"]
+                self.assertLess(len(item["snapshot"]["B"]), 16 * 1024)
+        self.assertEqual(self.rows("SELECT state FROM jobs"), [("draft",)])
+        self.assertEqual(self.rows("SELECT id FROM cards"), [(waiting,)])
+        self.assertEqual(self.approve("plan"), waiting)
+
+    def test_full_unpinned_workspace_recovers_on_unrelated_save(self):
+        with self.store.load() as (workspace, revision):
+            for _ in range(2500):
+                workspace.resolve(workspace.ask(ASK), "reject")
+            legacy = pack(workspace.root)
+            self.assertGreater(len(legacy), MAX_ITEM)
+            # Simulate a pre-upgrade snapshot exactly at its configured limit.
+            with patch("state.pack", return_value=legacy), patch("state.MAX_ITEM", len(legacy) + 28):
+                self.store.save(workspace.root, revision)
+        self.assertEqual(self.rows("SELECT count(*), count(pin) FROM jobs"), [(2500, 0)])
+        self.request("/connect", 303, name="crm", host=HOSTS["crm"])
+        self.assertFalse(self.rows("SELECT * FROM jobs"))
+        self.assertFalse(self.rows("SELECT * FROM cards"))
+        self.assertLess(len(self.table.items["workspace"]["snapshot"]["B"]), 16 * 1024)
+
+    def test_waiting_card_protects_even_an_abandoned_job(self):
+        with self.store.load() as (workspace, revision):
+            plan = workspace.ask(ASK)
+            with workspace.tx() as db:
+                job, = db.execute("SELECT id FROM jobs").fetchone()
+                waiting = workspace.card(db, job, "first use", {})
+            workspace.resolve(plan, "reject")
+            self.store.save(workspace.root, revision)
+        self.assertEqual(self.rows("SELECT id FROM jobs"), [(job,)])
+        self.assertEqual(self.rows("SELECT id FROM cards WHERE state='waiting'"), [(waiting,)])
 
     def test_delivery_after_failed_commit_and_duplicate_tick(self):
         self.pin()
