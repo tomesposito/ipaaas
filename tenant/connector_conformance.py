@@ -1,5 +1,6 @@
 """Run the B-06 reference workloads and boundary probes against local recording doubles."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Barrier
 from datetime import datetime, timezone
 import hashlib
@@ -25,6 +26,28 @@ from runtime import build
 from sandbox_connectors import (AIRTABLE, GITHUB, HUBSPOT, REST, SHEETS, SLACK, STRIPE, Throttled,
                                 wire_key)
 from watchdog import activate
+
+
+@contextmanager
+def throttled(delay):
+    try:
+        yield
+    except Throttled as err:
+        assert err.retry_after == delay
+    else:
+        raise AssertionError(f"Expected Throttled with retry_after={delay}")
+
+
+@contextmanager
+def recorded_retries(e, host, delay, expected):
+    """Advance the broker's clock by the actual requested sleeps."""
+    destination(e, "INSERT INTO retry_delays VALUES (?,?)", (host, delay))
+    sleeps = []
+    with patch("time.sleep", sleeps.append), patch("time.monotonic", lambda: 100 + sum(sleeps)):
+        yield
+    assert sleeps == expected, (host, delay, sleeps)
+    destination(e, "DELETE FROM retry_delays WHERE origin=?", (host,))
+    print(f"PASS {host} Retry-After {delay}s | recorded sleeps {sleeps}", flush=True)
 
 
 def seed_source(host, row):
@@ -637,20 +660,29 @@ def slack_connector(e):
     # tier: the dispatch below still observes the full throttling.
     assert call("build", grants, "warehouse", "POST", [rated], resource="messages")["committed"] == 1
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(2,)]
-    assert call("dispatch", grants, "warehouse", "POST", [rated], resource="messages") == \
-        {"committed": 1, "receipts": ['["slack.test","messages","rate-1"]']}
+    with recorded_retries(e, SLACK, 7, [7, 7]):
+        assert call("dispatch", grants, "warehouse", "POST", [rated], resource="messages") == \
+            {"committed": 1, "receipts": ['["slack.test","messages","rate-1"]']}
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path='/api/chat.postMessage' AND body LIKE '%C-RATE%'""", (SLACK,)) == [(3,)]
-    try:
+    with recorded_retries(e, SLACK, 1, [1, 1]), throttled(1):
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "flood-1", "channel": "C-FLOOD", "text": "hello"}], resource="messages")
-    except Throttled as err:
-        assert err.retry_after == 1
-    else:
-        raise AssertionError("Unbounded Slack throttling not surfaced as throttling")
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path='/api/chat.postMessage' AND body LIKE '%C-FLOOD%'""", (SLACK,)) == [(3,)]
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(3,)]
+
+    # C-RATE would commit on attempt three. Stop before a single oversized
+    # wait or a second wait reaching the same identity's 60-second expiry.
+    # The last case has only five seconds left before the worker heartbeat.
+    for delay, waits, worker_deadline in [(75, [], float("inf")), (30, [30], float("inf")), (7, [], 105)]:
+        destination(e, "DELETE FROM slack_rate WHERE channel='C-RATE'")
+        with patch.object(e.broker, "worker_deadline", worker_deadline):
+            with recorded_retries(e, SLACK, delay, waits), throttled(delay):
+                call("dispatch", grants, "warehouse", "POST", [dict(rated, key=f"bound-{delay}")], resource="messages")
+        assert destination(e, "SELECT attempts FROM slack_rate WHERE channel='C-RATE'") == [(len(waits) + 1,)]
+        assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (SLACK,)) == [(3,)]
+    print("PASS Slack | identity and heartbeat limits surfaced Throttled with no new message", flush=True)
 
     # Multi-page history: five more posts push the channel past three
     # history pages; replaying the first key still resolves from its page
@@ -934,18 +966,15 @@ def sheets_connector(e):
     # A preview neither lands an effect nor consumes the modeled quota.
     assert call("build", grants, "warehouse", "POST", [quota])["committed"] == 1
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(2,)]
-    assert call("dispatch", grants, "warehouse", "POST", [quota]) == \
-        {"committed": 1, "receipts": ['["sheets.test","values","quota-1"]']}
+    with recorded_retries(e, SHEETS, 7, [7, 7]):
+        assert call("dispatch", grants, "warehouse", "POST", [quota]) == \
+            {"committed": 1, "receipts": ['["sheets.test","values","quota-1"]']}
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path LIKE '%/values/Quota:append%'""", (SHEETS,)) == [(3,)]
-    try:
+    with recorded_retries(e, SHEETS, 1, [1, 1]), throttled(1):
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "flood-1", "sheet": "Flood", "id": "10", "email": "h@example.test",
                "name": "Member 10", "updated_at": "2026-01-10"}])
-    except Throttled as err:
-        assert err.retry_after == 1
-    else:
-        raise AssertionError("Unbounded Sheets quota not surfaced as throttling")
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='POST' AND preview=0
                              AND path LIKE '%/values/Flood:append%'""", (SHEETS,)) == [(3,)]
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(3,)]
@@ -1177,18 +1206,15 @@ def stripe_connector(e):
     # and the read completes; an unbounded arm on invoices surfaces
     # Throttled after the bounded attempts, with no partial commit.
     destination(e, "INSERT INTO stripe_throttle VALUES ('charges', 2)")
-    assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+    with recorded_retries(e, STRIPE, 7, [7, 7]):
+        assert call("dispatch", grants, "crm", "GET", resource="charges")["rows"] == charges
     # The initial read, two throttled requests and one successful retry.
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0
                              AND path='/v1/charges?limit=2'""", (STRIPE,)) == [(4,)]
     destination(e, "DELETE FROM stripe_throttle WHERE resource='charges'")
     destination(e, "INSERT INTO stripe_throttle VALUES ('invoices', 99)")
-    try:
+    with recorded_retries(e, STRIPE, 1, [1, 1]), throttled(1):
         call("dispatch", grants, "crm", "GET", resource="invoices")
-    except Throttled as err:
-        assert err.retry_after == 1
-    else:
-        raise AssertionError("Unbounded Stripe rate limiting not surfaced as throttling")
     assert destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0
                              AND path='/v1/invoices?limit=2'""", (STRIPE,)) == [(4,)]
     destination(e, "DELETE FROM stripe_throttle WHERE resource='invoices'")
@@ -1210,17 +1236,41 @@ def stripe_connector(e):
         e, "SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0 "
            "AND path LIKE '/v1/charges?%starting_after=ch_2'", (STRIPE,))
     with patch.object(recording_doubles, "stripe_list", arm_after_first_page):
-        try:
+        with recorded_retries(e, STRIPE, 1, [1, 1]), throttled(1):
             call("dispatch", grants, "crm", "GET", resource="charges")
-        except Throttled:
-            pass
-        else:
-            raise AssertionError("Mid-traversal Stripe throttling not surfaced")
     assert destination(e, "SELECT count(*) FROM requests WHERE origin=? AND method='GET' AND preview=0 "
                           "AND path LIKE '/v1/charges?%starting_after=ch_2'", (STRIPE,)) == \
         [(charge_pages_before + 3,)]
     destination(e, "DELETE FROM stripe_throttle WHERE resource='charges'")
     assert call("dispatch", grants, "crm", "GET", resource="charges")["expected"] == 5
+
+    # Two requests per rolling ten seconds. A prior hit at 97 and page
+    # one at 100 expire separately, so each continuation must retry once.
+    destination(e, "INSERT INTO stripe_windows VALUES ('charges',2,10)")
+    destination(e, "INSERT INTO stripe_hits VALUES ('charges',97)")
+    [(before,)] = destination(e, "SELECT max(rowid) FROM requests")
+    sleeps = []
+    with patch("time.time", lambda: 100 + sum(sleeps)), patch("time.sleep", sleeps.append):
+        assert call("dispatch", grants, "crm", "GET") == {"expected": 5, "rows": charges}
+    assert sleeps == [7, 3]
+    assert destination(e, "SELECT path FROM requests WHERE rowid>? ORDER BY rowid", (before,)) == [
+        ("/v1/charges?limit=2" + suffix,) for suffix in
+        ("", "&starting_after=ch_2", "&starting_after=ch_2", "&starting_after=ch_4", "&starting_after=ch_4")]
+    assert destination(e, "SELECT served FROM stripe_hits ORDER BY served") == [(107,), (110,)]
+    print("PASS Stripe rolling window | waits [7, 3], ch_2 and ch_4 retried unchanged, all 5 charges once", flush=True)
+
+    # A window longer than the session stops on the first continuation.
+    # No retry, next cursor or partial result escapes.
+    destination(e, "UPDATE stripe_windows SET capacity=1,seconds=75 WHERE resource='charges'")
+    [(before,)] = destination(e, "SELECT max(rowid) FROM requests")
+    with patch("time.time", return_value=200), patch("time.sleep") as sleep, throttled(75):
+        call("dispatch", grants, "crm", "GET")
+    sleep.assert_not_called()
+    assert destination(e, "SELECT path FROM requests WHERE rowid>? ORDER BY rowid", (before,)) == [
+        ("/v1/charges?limit=2",), ("/v1/charges?limit=2&starting_after=ch_2",)]
+    destination(e, "DELETE FROM stripe_windows")
+    destination(e, "DELETE FROM stripe_hits")
+
     # A 429 on the money-adjacent WRITE path is not the read path's
     # throttling classification: the broker surfaces it as a plain
     # refusal, exactly as B-06 left it (the read retry wrapper never
@@ -1852,18 +1902,15 @@ def hubspot_connector(e, write_stamp):
     # 8, not 7: the foreign-ID case above landed its effect at the
     # double before the forged reply was refused (a retry finds the
     # marker bound and acknowledges with the true ID).
-    assert call("dispatch", grants, "crm", "GET")["expected"] == 8
+    with recorded_retries(e, HUBSPOT, 7, [7, 7]):
+        assert call("dispatch", grants, "crm", "GET")["expected"] == 8
     [(after_gets,)] = destination(e, """SELECT count(*) FROM requests WHERE origin=? AND method='GET'
                                         AND preview=0 AND path LIKE '/crm/v3/objects/contacts%'""",
                                   (HUBSPOT,))
     assert after_gets - list_gets == 6
     destination(e, "INSERT OR REPLACE INTO hubspot_rate VALUES ('search', 99)")
-    try:
+    with recorded_retries(e, HUBSPOT, 1, [1, 1]), throttled(1):
         call("dispatch", grants, "warehouse", "POST", [fresh])
-    except Throttled as err:
-        assert err.retry_after == 1
-    else:
-        raise AssertionError("Unbounded HubSpot throttling not surfaced")
     assert upsert_posts() == 7
     destination(e, "DELETE FROM hubspot_rate WHERE resource='search'")
     assert call("dispatch", grants, "warehouse", "POST", [fresh])["committed"] == 1
