@@ -80,4 +80,14 @@ With `PYTHONHASHSEED=45`, a separate comparison at 100 rows per scenario hashed 
 
 The clean clone used Python 3.12.3, Node 24.22.1, Go 1.23.4 first on PATH and `IPAAS_DRILL_KERNEL` pointing to `boot/vmlinuz-6.8.0-151-generic` under the supplied drill-kernel directory.
 
+All five programs ran unchanged in the clean local clone at `f485aed`. The clone remained clean. Subsequent commits changed only this report.
+
+| Command | Exit | Result |
+| --- | ---: | --- |
+| `python3 tenant/acceptance.py` | 0 | Tenant acceptance and recovery passed |
+| `python3 tenant/reference_suite.py` | 0 | 4/4 workloads on both fixture pairs |
+| `python3 tenant/connector_conformance.py` | 0 | 3/3 local contracts and all six library connectors |
+| `python3 tenant/controller_acceptance.py` | 0 | Both synthetic tenants passed |
+| `python3 tenant/drills.py` | 0 | 7/7 gates, including reboot, restore and workload envelope |
+
 Only the loopback doubles changed at runtime. There is no user-visible change or release-note entry. The connector catalog and contract remain accurate. No live credentials, vendor calls, deployment or publication were involved.
