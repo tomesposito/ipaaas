@@ -41,6 +41,9 @@ class Broker:
             db.execute("CREATE TABLE IF NOT EXISTS scenario(mode)")
             if not db.execute("SELECT 1 FROM scenario").fetchone():
                 db.execute("INSERT INTO scenario VALUES ('normal')")
+            # Existing recording doubles can reopen without re-enrollment.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wire_headers'").fetchone():
+                recording_doubles.initialize_rate_limits(db)
         broker = self
 
         class Fixture(BaseHTTPRequestHandler):

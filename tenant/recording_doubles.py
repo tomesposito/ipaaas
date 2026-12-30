@@ -24,12 +24,21 @@ MARKER = re.compile(r"\n<!-- errand-effect:([0-9a-f]{64}) -->$")
 SHEETS_MARKER = re.compile(r"^errand-effect:([0-9a-f]{64})$")
 
 
+def initialize_rate_limits(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS retry_delays(
+                  origin PRIMARY KEY, seconds INTEGER NOT NULL CHECK(seconds>0))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS github_refusals(
+                  method PRIMARY KEY, remaining INTEGER, status INTEGER, message TEXT, retry_after INTEGER)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS stripe_windows(
+                  resource PRIMARY KEY, capacity INTEGER NOT NULL CHECK(capacity>0),
+                  seconds INTEGER NOT NULL CHECK(seconds>0))""")
+    db.execute("CREATE TABLE IF NOT EXISTS stripe_hits(resource, served REAL)")
+
+
 def initialize(path):
     with connection(path) as db:
         db.executescript(reference.SCHEMA)
-        db.execute("CREATE TABLE IF NOT EXISTS retry_delays(origin PRIMARY KEY, seconds INTEGER NOT NULL CHECK(seconds>0))")
-        db.execute("""CREATE TABLE IF NOT EXISTS github_refusals(
-                      method PRIMARY KEY, remaining INTEGER, status INTEGER, message TEXT, retry_after INTEGER)""")
+        initialize_rate_limits(db)
         db.execute("CREATE TABLE IF NOT EXISTS slack_access(origin PRIMARY KEY, scopes, expires REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS slack_rate(channel PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS sheets_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
@@ -41,9 +50,6 @@ def initialize(path):
         db.execute("CREATE TABLE IF NOT EXISTS sheets_rate(sheet PRIMARY KEY, attempts INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_access(origin PRIMARY KEY, scopes)")
         db.execute("CREATE TABLE IF NOT EXISTS stripe_throttle(resource PRIMARY KEY, remaining INTEGER)")
-        db.execute("""CREATE TABLE IF NOT EXISTS stripe_windows(
-                      resource PRIMARY KEY, capacity INTEGER CHECK(capacity>0), seconds INTEGER CHECK(seconds>0))""")
-        db.execute("CREATE TABLE IF NOT EXISTS stripe_hits(resource, served REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS hubspot_access(origin PRIMARY KEY, scopes, expires REAL, refresh_hash)")
         db.execute("CREATE TABLE IF NOT EXISTS hubspot_rate(resource PRIMARY KEY, remaining INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS hubspot_meta(key PRIMARY KEY, value)")
