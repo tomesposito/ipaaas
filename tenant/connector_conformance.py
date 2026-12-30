@@ -1651,8 +1651,15 @@ def hubspot_connector(e, write_stamp):
         (f"/crm/v3/objects/contacts?limit=2&{props}&after=2",),
         (f"/crm/v3/objects/contacts?limit=2&{props}&after=4",)]
     companies = call("dispatch", grants, "crm", "GET", resource="companies")
-    assert companies["expected"] == 3 and companies["rows"][0] == {
-        "id": "101", "name": "Acme 1", "domain": "acme1.example.test", "updated_at": "2026-02-01"}
+    assert companies["expected"] == 3 and companies["rows"] == [
+        {"id": str(100 + i), "name": f"Acme {i}", "domain": f"acme{i}.example.test",
+         "updated_at": f"2026-02-{i:02d}"} for i in (1, 2, 3)]
+    company_props = "properties=name%2Cdomain%2Chs_lastmodifieddate"
+    assert destination(e, """SELECT path FROM requests WHERE origin=? AND method='GET' AND preview=0
+                             AND path LIKE '/crm/v3/objects/companies%' ORDER BY rowid""",
+                       (HUBSPOT,)) == [
+        (f"/crm/v3/objects/companies?limit=2&{company_props}",),
+        (f"/crm/v3/objects/companies?limit=2&{company_props}&after=102",)]
 
     # Grant and role separation at the broker, before any egress.
     row = {"key": "sync-2", "email": "a@example.test", "name": "Member 2", "updated_at": "2026-01-02"}
