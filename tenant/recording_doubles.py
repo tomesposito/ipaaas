@@ -185,11 +185,12 @@ def github_refusal(db, method):
 
 
 def github_issues(db):
-    rows = [json.loads(raw) for (raw,) in db.execute(
-        "SELECT payload FROM source_rows WHERE origin=? AND resource='issues' ORDER BY seq", (GITHUB,))]
-    rows += [json.loads(raw) for (raw,) in db.execute(
-        "SELECT payload FROM effects WHERE origin=? AND resource='issues'", (GITHUB,))]
-    return sorted(rows, key=lambda row: row["number"])
+    rows = tuple(db.execute(
+        "SELECT payload FROM source_rows WHERE origin=? AND resource='issues' ORDER BY seq", (GITHUB,)))
+    rows += tuple(db.execute(
+        "SELECT payload FROM effects WHERE origin=? AND resource='issues'", (GITHUB,)))
+    return snapshot(db, "issues", rows,
+                    lambda: sorted((json.loads(raw) for raw, in rows), key=lambda row: row["number"]))
 
 
 def github_list(db, url, items):
@@ -206,7 +207,7 @@ def github_list(db, url, items):
     if per_page != str(reference.PAGE_SIZE) or not page.isascii() or not page.isdecimal() or int(page) < 1:
         return {}, 400
     start = (int(page) - 1) * reference.PAGE_SIZE
-    visible = items[start:start + reference.PAGE_SIZE]
+    visible = deepcopy(items[start:start + reference.PAGE_SIZE])
     nxt = f"page:{int(page) + 1}" if start + len(visible) < len(items) else ""
     return {"items": visible, "total_count": len(items), "link_next": nxt}, 200
 
@@ -257,9 +258,10 @@ def github_effect(db, url, body, media, preview):
 
 
 def github_comments(db, number):
-    return [json.loads(raw) for (raw,) in db.execute(
-        "SELECT payload FROM effects WHERE origin=? AND resource='comments'", (GITHUB,))
-        if json.loads(raw)["issue_number"] == number]
+    rows = tuple(db.execute(
+        "SELECT payload FROM effects WHERE origin=? AND resource='comments'", (GITHUB,)))
+    comments = snapshot(db, "comments", rows, lambda: [json.loads(raw) for raw, in rows])
+    return [comment for comment in comments if comment["issue_number"] == number]
 
 
 def slack_access_error(db, needed):
