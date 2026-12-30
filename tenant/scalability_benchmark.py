@@ -101,3 +101,80 @@ def exercise(case, send, size):
     rows = adapter.hubspot_search(send) if case == "hubspot-search" else reads[case](send)["rows"]
     if len(rows) != size:
         raise AssertionError((case, size, len(rows)))
+
+
+def measure(case, size, root):
+    host = (READS | WRITES)[case]
+    root = root / "fixture"
+    root.mkdir()
+    broker = Broker(root)
+    broker.connect_reference("warehouse" if case in WRITES else "crm", host)
+    with connection(broker.fixture) as db:
+        seed(db, case, host, size)
+    with connection(broker.vault) as db:
+        token, = db.execute("SELECT token FROM keys WHERE name=?", (host,)).fetchone()
+    requests = response_bytes = 0
+
+    def send(method, path, body=None, content_type=None, replay_key=None):
+        nonlocal requests, response_bytes
+        headers = {"Host": host, "Authorization": token, "X-Fixture-Preview": "0"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if replay_key:
+            headers["Idempotency-Key"] = replay_key
+        client = http.client.HTTPConnection("127.0.0.1", broker.server.server_port, timeout=10)
+        try:
+            client.request(method, path, body, headers)
+            response = client.getresponse()
+            raw = response.read()
+            if response.status not in (200, 201):
+                raise RuntimeError((path, response.status))
+            requests += 1
+            response_bytes += len(raw)
+            return json.loads(raw)
+        finally:
+            client.close()
+
+    start = time.perf_counter()
+    exercise(case, send, size)
+    elapsed = time.perf_counter() - start
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    with connection(broker.fixture) as db:
+        recorded, = db.execute("SELECT count(*) FROM requests").fetchone()
+        effects, payload_bytes = db.execute(
+            "SELECT count(*), coalesce(sum(length(CAST(payload AS BLOB))),0) FROM effects").fetchone()
+        reserved, = db.execute("SELECT count(*) FROM airtable_seen_ids").fetchone()
+    seeded = size if case in ("github-comment", "slack-history", "slack-post") else 0
+    if recorded != requests or effects != seeded + int(case in WRITES):
+        raise AssertionError((case, recorded, requests, effects))
+    return dict(case=case, records=size, requests=requests, response_bytes=response_bytes,
+                seconds=round(elapsed, 4), peak_kib=peak // 1024 if sys.platform == "darwin" else peak,
+                effects=effects, effect_payload_bytes=payload_bytes, reserved_ids=reserved)
+
+
+def main():
+    # Fresh process per measurement so RSS peaks never carry over between cases.
+    results = []
+    print(f"{'case':18} {'rows':>5} {'requests':>8} {'body bytes':>12} {'seconds':>9} {'peak KiB':>9}",
+          file=sys.stderr)
+    cases = [(case, size) for size in (100, 1000, 2048) for case in READS]
+    for case, size in cases + [(case, 1000) for case in WRITES]:
+        with tempfile.TemporaryDirectory() as root:
+            try:
+                result = json.loads(subprocess.check_output(
+                    [sys.executable, __file__, case, str(size), root], timeout=180))
+            except subprocess.TimeoutExpired:
+                results.append(dict(case=case, records=size, timeout_seconds=180))
+                print(f"{case} {size}: exceeded 180 seconds", file=sys.stderr)
+                continue
+        results.append(result)
+        print(f"{case:18} {size:5} {result['requests']:8} {result['response_bytes']:12} "
+              f"{result['seconds']:9.4f} {result['peak_kib']:9}", file=sys.stderr)
+    print(json.dumps(dict(page_size=adapter.PAGE_SIZE, results=results), indent=2))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        main()
+    else:
+        print(json.dumps(measure(sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]))))
