@@ -67,9 +67,29 @@ class PersonalEngine(engine.Engine):
             for table in ("cards", "inbox", "runs", "run_receipts", "effect_heads", "hooks",
                           "pending", "incidents"):
                 db.execute(f"DELETE FROM {table} WHERE job=?", (job,))
-            db.execute("""DELETE FROM versions WHERE pin NOT IN
-                (SELECT pin FROM jobs WHERE pin IS NOT NULL UNION SELECT json_extract(checkpoint,'$.digest')
-                 FROM cards WHERE step IN ('test','patch','pin'))""")
+            prune_versions(db)
+
+
+def prune_versions(db):
+    db.execute("""DELETE FROM versions WHERE pin NOT IN
+        (SELECT pin FROM jobs WHERE pin IS NOT NULL UNION SELECT json_extract(checkpoint,'$.digest')
+         FROM cards WHERE step IN ('test','patch','pin'))""")
+
+
+def trim_abandoned(root):
+    # An unpinned workspace may never have runnable work to trigger trim_history.
+    with PersonalEngine(root).tx() as db:
+        if not db.execute("SELECT 1 FROM jobs WHERE state='abandoned' AND pin IS NULL").fetchone():
+            return
+        # pack() includes SQLite free pages. Clear their old contents even on
+        # builds where secure_delete defaults to off.
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute("""CREATE TEMP TABLE abandoned AS
+            SELECT id FROM jobs WHERE state='abandoned' AND pin IS NULL
+            AND id NOT IN (SELECT job FROM cards WHERE state='waiting' OR step='effect')""")
+        db.execute("DELETE FROM cards WHERE job IN (SELECT id FROM abandoned)")
+        db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM abandoned)")
+        prune_versions(db)
 
 
 def pack(root):
@@ -106,6 +126,7 @@ class Store:
         return f"errand:1:{self.table}:{revision}".encode()
 
     def save(self, root, previous):
+        trim_abandoned(root)
         revision = uuid.uuid4().hex
         nonce = os.urandom(12)
         body = nonce + self.cipher.encrypt(nonce, pack(root), self._aad(revision))
