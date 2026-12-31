@@ -160,11 +160,34 @@ def manifest_summary(m):
     return out
 
 
+def effect_row_sentence(row):
+    # Issue #52: the material effect belongs in the summary, not only
+    # behind Details. Sentences are built by template from the row's own
+    # structured fields (the B-16 rule), so a summary cannot drift from
+    # the artifact it describes.
+    if not isinstance(row, dict):
+        return None
+    if {"invoice", "payee", "currency", "amount_minor"} <= set(row) \
+            and type(row["amount_minor"]) is int:
+        minor = row["amount_minor"]
+        amount = f"{'-' if minor < 0 else ''}{abs(minor) // 100}.{abs(minor) % 100:02d}"
+        shown = f"${amount}" if row["currency"] == "USD" else f'{row["currency"]} {amount}'
+        return (f'Create a draft invoice item for {shown} for {row["payee"]} '
+                f'against invoice {row["invoice"]}.')
+    if row.get("email"):
+        return f'Save the contact for {row["email"]}.'
+    return None
+
+
 def effect_summary(data):
     out = (f'<p>This step needs your approval before it runs. Operation '
            f'<span class="mono">{escape(str(data.get("operation", "")))}</span>.</p>')
     rows = data.get("rows")
     if isinstance(rows, list):
+        for row in rows:
+            sentence = effect_row_sentence(row)
+            if sentence:
+                out += f'<p>{escape(sentence)}</p>'
         out += f'<p>It will send {len(rows)} row{"s" if len(rows) != 1 else ""}. The full rows are under Details below.</p>'
     if data.get("counts"):
         out += f'<p>Counts so far: {counts_line(data["counts"])}</p>'
