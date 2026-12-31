@@ -222,6 +222,20 @@ class Engine:
             return self.card(db, job, "patch" if patch else "test", data)
 
 
+    def expire(self, now=None):
+        """Close overdue effect approvals and return the number of runs expired."""
+        with self.tx() as db:
+            if now is None:
+                now = time.time()
+            # Match the runs while their cards are still waiting.
+            expired = db.execute("""UPDATE runs SET status='expired' WHERE status='awaiting approval'
+                AND EXISTS (SELECT 1 FROM cards c WHERE c.job=runs.job AND c.step='effect'
+                  AND c.state='waiting' AND c.expiry<=?
+                  AND json_extract(c.checkpoint,'$.occurrence')=runs.occurrence)""", (now,)).rowcount
+            db.execute("UPDATE cards SET state='expired' WHERE step='effect' AND state='waiting' AND expiry<=?",
+                       (now,))
+            return expired
+
     def resolve(self, ident, action, revision=""):
         self.services()
         with self.tx() as db:
@@ -384,7 +398,10 @@ class Engine:
     def reschedule(self, manifest, previous):
         return next_fire(manifest, time.time())
 
-    def dispatch(self):
+    def dispatch(self, *, expiry_checked=False):
+        # The VM calls dispatch even when idle. Check before either early return.
+        if not expiry_checked:
+            self.expire()
         self.services()
         if self.resume_effect():
             return

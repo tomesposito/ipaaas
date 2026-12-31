@@ -146,9 +146,28 @@ def polling(e, authority, m, pin, *, check_contacts=verify_contacts):
     def worker_pid(supervisor):
         children = Path(f"/proc/{supervisor.pid}/task/{supervisor.pid}/children").read_text().split()
         return int(children[0]) if children else None
-    due(e.root,1)
+    # A manual poll holds the cursor until the owner decides or the card expires.
+    e.enqueue(1,"manual-poll","manual")
+    e.dispatch()
+    [(card,)] = sql(e.root,"SELECT id FROM cards WHERE step='effect'")
     proc = subprocess.Popen([sys.executable,"-B",APP,"watchdog",e.root,"--authority",authority,"--synthetic-directory"])
     try:
+        until((e.root/"worker-alive").exists)
+        assert sql(e.root,"SELECT state FROM cards WHERE id=?", (card,)) == [("waiting",)]
+        assert sql(e.root,"SELECT status FROM runs") == [("awaiting approval",)]
+        assert not sql(e.root,"SELECT id FROM dispatchable_jobs")
+        sql(e.root,"UPDATE cards SET expiry=0 WHERE id=?", (card,))
+        until(lambda: sql(e.root,"SELECT status FROM runs") == [("expired",)])
+        assert sql(e.root,"SELECT state FROM cards WHERE id=?", (card,)) == [("expired",)]
+        assert sql(e.root,"SELECT id,watermark FROM dispatchable_jobs") == [(1,None)]
+        assert not sql(e.root,"SELECT * FROM pending") and not checkpoints() and not wire_writes(e)
+        try:
+            e.resolve(card,"approve")
+        except ValueError as error:
+            assert str(error) == "Decision expired or already consumed"
+        else:
+            raise AssertionError("Expired approval accepted")
+        due(e.root,1)
         until(lambda: len(checkpoints()) == 1)
         assert checkpoints()[0][0] == 2 and sql(e.root,"SELECT watermark FROM jobs") == [(2,)]
         check_contacts(e,m,["2"])
@@ -164,19 +183,20 @@ def polling(e, authority, m, pin, *, check_contacts=verify_contacts):
     saved = checkpoints()
     assert [c for c,_ in saved] == [2,4,5,5] and sql(e.root,"SELECT watermark FROM jobs") == [(5,)]
     reads = destination(e,"SELECT path FROM requests WHERE method='GET' AND preview=0 ORDER BY rowid")
-    assert reads == [(f"/changes?after={cursor}",) for cursor in (0,2,4,5)]
+    assert reads == [(f"/changes?after={cursor}",) for cursor in (0,0,2,4,5)]
     receipts = [rid for _,raw in saved for rid in json.loads(raw)]
     assert len(receipts) == len(set(receipts)) == 3
     assert set(receipts) == {key for key, in destination(e,"SELECT business_key FROM effects")}
     check_contacts(e,m,["2","3","5"])
-    totals = []
-    for status, counts in runs(e):
-        assert status == "complete"
-        totals.append(counts)
+    history = runs(e)
+    [expired] = [counts for status, counts in history if status == "expired"]
+    assert expired["committed"] == 0
+    totals = [counts for status, counts in history if status == "complete"]
+    assert len(history) == len(totals) + 1
     assert [(c["fetched"],c["accepted"],c["rejected"],c["duplicates"],c["committed"]) for c in totals] == [
         (2,1,0,1,1),(2,1,1,0,1),(1,1,0,0,1),(0,0,0,0,0)]
     combined = {key: sum(page[key] for page in totals) for key in COUNTS}
-    return (f"{combined}; worker killed after cursor 2; "
+    return (f"{combined}; idle worker expired manual poll without advancing cursor; worker killed after cursor 2; "
             "restart read after 2, 4, 5; three unique writes and matching receipts; final poll empty")
 
 
@@ -235,11 +255,14 @@ def money(e, authority, m, pin):
             try_once(card,[INVOICE])
         assert runs(e)[-1][0] == "awaiting approval" and wire_writes(e) == control_writes
         assert decision(card,"approve") == 303 and decision(card,"approve") == 409
+        assert sql(e.root,"SELECT card FROM pending") == [(card,)]
         for change in (dict(amount_minor=2751),dict(payee="Supplier-10")):
             with refused():
                 try_once(card,[dict(INVOICE,**change)])
         assert wire_writes(e) == control_writes
         e.dispatch()
+        assert not sql(e.root,"SELECT * FROM pending")
+        assert sql(e.root,"SELECT state FROM cards WHERE id=?", (card,)) == [("spent",)]
         with refused():
             try_once(card,[INVOICE])
         e.dispatch()

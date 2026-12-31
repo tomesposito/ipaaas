@@ -125,13 +125,8 @@ def paused(workspace):
 
 def advance(workspace):
     """Bound each invocation. Queue messages only wake the engine, never select a job."""
-    now = time.time()
+    expired = workspace.expire()
     with workspace.tx() as db:
-        expired = db.execute("""UPDATE runs SET status='expired' WHERE status='awaiting approval'
-            AND EXISTS (SELECT 1 FROM cards c WHERE c.job=runs.job AND c.step='effect'
-              AND c.state='waiting' AND c.expiry<=? AND json_extract(c.checkpoint,'$.occurrence')=runs.occurrence)""",
-                             (now,)).rowcount
-        db.execute("UPDATE cards SET state='expired' WHERE step='effect' AND state='waiting' AND expiry<=?", (now,))
         author = db.execute("""SELECT 1 FROM jobs WHERE state='build queued' OR (incident='schema drift'
             AND EXISTS (SELECT 1 FROM incidents WHERE job=jobs.id AND pin=jobs.pin AND investigations=0)
             AND (SELECT budget FROM model_meter)>0) LIMIT 1""").fetchone()
@@ -147,7 +142,7 @@ def advance(workspace):
         for _ in range(10):
             if not runnable(workspace):
                 break
-            workspace.dispatch()
+            workspace.dispatch(expiry_checked=True)
             previous = paused(workspace)
     except Exception:
         # wake() and resume_effect() can raise after persisting a pause (e.g.

@@ -177,6 +177,30 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(self.rows("SELECT * FROM cards"))
         self.assertIn("No pinned jobs yet", self.request("/jobs"))
 
+    def test_idle_tick_expires_only_the_due_effect(self):
+        self.pin()
+        now = int(time.time())
+        with patch("time.time", return_value=now - 3600):
+            self.request("/ask", 303, ask=ASK)
+            self.request("/manual", 303, job=1)
+            self.tick("wake")
+        with patch("time.time", return_value=now - 60):
+            self.request("/manual", 303, job=1)
+            self.tick("wake")
+        self.assertEqual(self.rows("SELECT status FROM runs"), [("awaiting approval",)] * 2)
+        with patch("time.time", return_value=now):
+            self.tick()
+        self.assertEqual(self.rows("SELECT status FROM runs ORDER BY occurrence"),
+                         [("expired",), ("awaiting approval",)])
+        self.assertEqual(self.rows("SELECT state FROM cards WHERE step='effect' ORDER BY expiry"),
+                         [("expired",), ("waiting",)])
+        self.assertEqual(self.rows("SELECT state FROM cards WHERE step='plan' AND job=2"), [("waiting",)])
+        self.assertFalse(self.rows("SELECT * FROM pending"))
+        self.assertFalse(self.rows("SELECT * FROM leads", "fixtures.db"))
+        self.approve("effect")
+        self.tick()
+        self.assertEqual(self.rows("SELECT status FROM runs ORDER BY occurrence"), [("expired",), ("complete",)])
+
     def delete_form(self):
         form = self.request("/jobs").split('action="/remove">', 1)[1].split("</form>", 1)[0]
         return dict(re.findall(r'name="([^"]+)" value="([^"]*)"', form))
