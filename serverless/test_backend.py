@@ -1,5 +1,6 @@
 """Run after build.py --jobs-only. No AWS connection or vendor account required."""
 from contextlib import contextmanager
+import http.client
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,8 @@ from cryptography.exceptions import InvalidTag
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tenant"))
 import backend
-from broker import HOSTS
-from engine import ASK
+from broker import Broker, HOSTS
+from engine import ASK, Engine
 from state import Conflict, MAX_ITEM, Store, WorkspaceFull, pack
 
 
@@ -251,8 +252,63 @@ class BackendTests(unittest.TestCase):
         self.request("/revoke", 303, name="warehouse")
         self.tick()
         self.tick()
-        self.assertEqual(self.rows("SELECT state FROM jobs"), [("paused",)])
-        self.assertFalse(self.rows("SELECT * FROM leads", "fixtures.db"))
+        self.assertCountEqual(self.rows("SELECT status FROM runs"),
+                              [("not attempted",), ("awaiting approval",)])
+        self.check_failure("not attempted")
+
+    def check_failure(self, status, committed=0):
+        self.assertEqual(self.rows("SELECT state,incident,watermark FROM jobs"),
+                         [("paused", status, None)])
+        self.assertEqual(self.rows("SELECT status FROM runs WHERE status != 'awaiting approval'"),
+                         [(status,)])
+        self.assertEqual(self.rows("SELECT count(*) FROM leads", "fixtures.db"), [(committed,)])
+        page = self.request("/jobs")
+        badge = "unknown" if status == "effect unknown" else "failure"
+        self.assertIn(f'class="status status-{badge}"', page)
+        self.assertIn(f"Job 1 · {status}", page)
+
+    def test_scheduled_write_refused_before_send(self):
+        self.pin()
+        self.request("/revoke", 303, name="warehouse")
+        with self.transaction() as db:
+            db.execute("UPDATE jobs SET next=0")
+        with patch.object(http.client.HTTPConnection, "putrequest", autospec=True,
+                          side_effect=http.client.HTTPConnection.putrequest) as wire:
+            self.tick()
+        self.assertEqual([call.args[1] for call in wire.call_args_list], ["GET"])
+        self.check_failure("not attempted")
+
+    def test_read_failure_before_write(self):
+        self.pin()
+        with self.transaction() as db:
+            db.execute("UPDATE jobs SET next=0")
+        with patch.object(Engine, "read_batch", side_effect=TimeoutError):
+            self.tick()
+        self.check_failure("not attempted")
+
+    def test_resumed_connection_refused(self):
+        self.pin()
+        self.request("/manual", 303, job=1)
+        self.tick()
+        self.approve("effect")
+        with patch.object(http.client.HTTPConnection, "connect", side_effect=ConnectionRefusedError):
+            self.tick()
+        self.check_failure("failed safely")
+
+    def test_resumed_reply_lost_after_commit(self):
+        self.pin()
+        self.request("/manual", 303, job=1)
+        self.tick()
+        self.approve("effect")
+        original = Broker.request
+
+        def drop_reply(*args, **kwargs):
+            original(*args, **kwargs)
+            raise ConnectionResetError
+
+        with patch.object(Broker, "request", drop_reply):
+            self.tick()
+        self.check_failure("effect unknown", committed=2)
 
     def test_owner_boundary_and_queue(self):
         self.request("/", 403, user="someone else")

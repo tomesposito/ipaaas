@@ -278,7 +278,9 @@ def stripe_approval(e, authority, m, pin):
             assert str(err) == "Conflicting sandbox effect"
         else:
             raise AssertionError("Conflicting approved invoice acknowledged")
-        assert sql(e.root, "SELECT state,incident FROM jobs") == [("paused", "effect unknown")]
+        # The first and only write was explicitly rejected with HTTP 409.
+        assert sql(e.root, "SELECT state,incident FROM jobs") == [("paused", "failed safely")]
+        assert runs(e)[-1][0] == "failed safely"
         with refused():
             attempt([changed], once=conflict)
     [(saved_id, payload)] = destination(e, "SELECT business_key,payload FROM effects")

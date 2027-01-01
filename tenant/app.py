@@ -14,9 +14,9 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 from identity import authenticated, enroll, redeem
-from broker import Failure, HOSTS
+from broker import HOSTS
 from engine import ASK, Engine, init
-from watchdog import activate, eligible, supervise
+from watchdog import EFFECT_UNKNOWN, activate, eligible, supervise
 
 # Brand foundation (B-09): tokens and type stacks are the values in
 # docs/brand/tokens/brand.css, inlined so the app renders correctly offline
@@ -345,7 +345,7 @@ def tenant_handler(engine, token, *, authority=None, offline=False, vm_identity=
                         for j in jobs:
                             if not j["incident"]:
                                 continue
-                            kind = "unknown" if j["incident"] == Failure.UNKNOWN else "failure"
+                            kind = "unknown" if j["incident"] == EFFECT_UNKNOWN else "failure"
                             rendered.append(badge(kind) + f'<p>Job {j["id"]} · {escape(j["incident"])}</p>')
                         body += "<aside>" + "".join(rendered) + "</aside>"
                     if route == "/keys":

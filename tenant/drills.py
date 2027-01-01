@@ -244,7 +244,8 @@ def lost_ack(root, authority):
             return result
         e.broker.request = dropped
         e.dispatch()
-    assert sql(root,"SELECT incident FROM jobs") == [("effect unknown",)]
+    assert sql(root,"SELECT state,incident FROM jobs") == [("paused","effect unknown")]
+    assert sql(root,"SELECT status FROM runs") == [("effect unknown",)]
     with engine(root) as rebooted:
         rebooted.dispatch()
         assert len(sql(root,"SELECT * FROM runs")) == 1

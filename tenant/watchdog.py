@@ -10,9 +10,11 @@ import sys
 import time
 import uuid
 
-from broker import Failure
+import broker
 from engine import Engine, migrate
 
+# pinned_service can pair today's UI and supervisor with a pre-#54 broker.
+EFFECT_UNKNOWN = broker.Failure.UNKNOWN if hasattr(broker, "Failure") else "effect unknown"
 HEARTBEAT_TIMEOUT = 30
 
 
@@ -54,7 +56,7 @@ def activate(root, authority):
             for job, nonce in journal.execute("SELECT job,nonce FROM heads"):
                 if not db.execute("SELECT 1 FROM effect_heads WHERE job=? AND nonce=?", (job,nonce)).fetchone():
                     if not db.execute("UPDATE jobs SET state='paused',incident=? WHERE id=?",
-                                      (Failure.UNKNOWN,job)).rowcount:
+                                      (EFFECT_UNKNOWN,job)).rowcount:
                         raise ValueError("Effect journal newer than recovered job registry; reconcile before activation")
         (root / "authority-path").write_text(str(authority.resolve()))
         epoch = uuid.uuid4().hex
@@ -73,8 +75,8 @@ def worker(root, last_heartbeat):
     engine.validate()
     with engine.tx() as db:
         db.execute("""UPDATE jobs SET state='paused',incident=? WHERE id IN
-                      (SELECT job FROM runs WHERE status='claimed')""", (Failure.UNKNOWN,))
-        db.execute("UPDATE runs SET status=? WHERE status='claimed'", (Failure.UNKNOWN,))
+                      (SELECT job FROM runs WHERE status='claimed')""", (EFFECT_UNKNOWN,))
+        db.execute("UPDATE runs SET status=? WHERE status='claimed'", (EFFECT_UNKNOWN,))
     engine.services()
     while True:
         # Dispatch can start well after the last heartbeat. Pass its
