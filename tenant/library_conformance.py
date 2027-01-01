@@ -7,6 +7,9 @@ from http.client import RemoteDisconnected
 import json
 import multiprocessing
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 from unittest.mock import patch
@@ -19,6 +22,7 @@ import recording_doubles
 from reference_suite import destination, preview_and_pin, runs
 import runtime
 from sandbox_connectors import AIRTABLE, GITHUB, HUBSPOT, SHEETS, SLACK, STRIPE
+import watchdog
 from watchdog import activate, eligible, lock, worker
 
 
@@ -32,6 +36,7 @@ TEMPLATES = (
 )
 EPOCH = 1767225600  # 2026-01-01 UTC
 HUBSPOT_SEARCH = "/crm/v3/objects/contacts/search"
+TIME_SCALE = 10
 
 
 def stamp(n):
@@ -310,6 +315,64 @@ def recover(e, authority, m, pin):
             assert mutations(e) == attempts
 
 
+def cooldown_worker(root, authority):
+    """Run the real pinned dispatch, then hang on the next dispatch."""
+    dispatch = Engine.dispatch
+    sleep, monotonic = time.sleep, time.monotonic
+
+    def stuck():
+        (root / "stuck").touch()
+        signal.pause()
+
+    def once(engine):
+        dispatch(engine)
+        engine.dispatch = stuck
+
+    with patch.object(Engine, "dispatch", once), \
+            patch("time.monotonic", lambda: monotonic() * TIME_SCALE), \
+            patch("time.sleep", lambda delay: sleep(delay / TIME_SCALE)):
+        replacement(root, authority)
+
+
+def supervised_airtable(e, authority, m, pin):
+    """Scale the worker clock and supervisor polling together. Keep Retry-After at 30."""
+    root = e.root
+    seed(e, m, 3)
+    destination(e, "INSERT INTO airtable_rate VALUES ('upsert', 1)")
+    destination(e, "INSERT INTO airtable_meta VALUES ('retry_after', '30')")
+    due(root, 1)
+    before = len(mutations(e))
+    timeout = watchdog.HEARTBEAT_TIMEOUT / TIME_SCALE
+    alive = root / "worker-alive"
+    previous = alive.stat().st_mtime_ns
+    beats = set()
+    sleep = time.sleep
+    limit = time.monotonic() + 4 * timeout
+
+    def sample(delay):
+        assert time.monotonic() < limit, "Supervisor left stalled worker running"
+        if len(mutations(e)) == before + 1:
+            stamp = alive.stat().st_mtime_ns
+            if stamp > previous:
+                beats.add(stamp)
+        sleep(delay / TIME_SCALE)
+
+    with patch.object(watchdog, "HEARTBEAT_TIMEOUT", timeout), patch("time.sleep", sample):
+        child = subprocess.Popen([sys.executable, "-B", __file__, root, authority])
+        watchdog.monitor(root, child)
+    assert child.returncode == -signal.SIGTERM and (root / "stuck").exists()
+    assert time.time() - alive.stat().st_mtime > timeout
+    assert len(beats) >= 2 and (root / "heartbeat").exists()
+    assert len(mutations(e)) == before + 2 and len(effects(e, m)) == 3
+    # Both pages must be read again between the refused and accepted PATCH.
+    assert destination(e, "SELECT method FROM requests WHERE preview=0 ORDER BY rowid DESC LIMIT 4") == [
+        ("PATCH",), ("GET",), ("GET",), ("PATCH",)]
+    assert sql(root, "SELECT duration FROM runs ORDER BY occurrence DESC LIMIT 1")[0][0] >= 30
+    check_checkpoint(e, m, pin, ["complete", "effect unknown", "complete", "complete"])
+    print("PASS Airtable | supervised 30s PATCH wait advanced worker-alive, one new effect, "
+          "stalled next dispatch terminated", flush=True)
+
+
 def exercise(root, authority, m, cache):
     with fixture_host(m), engine(root) as e, \
             patch.object(recording_doubles, "hubspot_write_stamp", return_value=stamp(1)):
@@ -342,6 +405,8 @@ def exercise(root, authority, m, cache):
         lose_ack(e, m, pin)
     with engine(root) as owner:
         recover(owner, authority, m, pin)
+        if host == AIRTABLE:
+            supervised_airtable(owner, authority, m, pin)
     print(f"PASS {host} pinned dispatch | lost reply held checkpoint 1, restarted worker "
           "confirmed both receipts at checkpoint 2, zero calls and wakes", flush=True)
 
@@ -366,3 +431,7 @@ def pinned_library(cache, artifacts):
                 init(root, 3600)
                 activate(root, authority)
                 exercise(root, authority, m, cache)
+
+
+if __name__ == "__main__":
+    cooldown_worker(*map(Path, sys.argv[1:]))

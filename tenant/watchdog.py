@@ -94,6 +94,23 @@ def worker(root, last_heartbeat):
         time.sleep(.15)
 
 
+def monitor(root, child):
+    try:
+        started = time.time()
+        while child.poll() is None:
+            alive = root / "worker-alive"
+            last = alive.stat().st_mtime if alive.exists() else 0
+            if time.time() - max(started,last) > HEARTBEAT_TIMEOUT:
+                break
+            if last >= started:
+                (root / "heartbeat").touch()
+            time.sleep(1)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.wait()
+
+
 def supervise(root, authority):
     while True:
         try:
@@ -108,20 +125,7 @@ def supervise(root, authority):
                 child = subprocess.Popen([sys.executable, "-B", *entry, str(root), str(fence.fileno()),
                                           str(time.monotonic())],
                                          pass_fds=(fence.fileno(),))
-                try:
-                    started = time.time()
-                    while child.poll() is None:
-                        alive = root / "worker-alive"
-                        last = alive.stat().st_mtime if alive.exists() else 0
-                        if time.time() - max(started,last) > HEARTBEAT_TIMEOUT:
-                            break
-                        if last >= started:
-                            (root / "heartbeat").touch()
-                        time.sleep(1)
-                finally:
-                    if child.poll() is None:
-                        child.terminate()
-                    child.wait()
+                monitor(root, child)
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, IndexError) as error:
             print(f"Dispatch inhibited: {error}", file=sys.stderr, flush=True)
         time.sleep(1)
