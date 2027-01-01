@@ -98,6 +98,10 @@ A contact webhook carries one event per row. Staging maps the invoice, payee, US
 | Schema or protocol drift | Reject an unexpected envelope, invalid page cursor or unverifiable success. The contact workload also detects missing required fields. |
 | Incomplete source | Reconcile the declared REST total or contiguous changes page before writing. Slack supplies a continuation cursor. Its terminal page establishes traversal completion, without an independent directory total. |
 | Duplicate or conflict | A unique visible match acknowledges a sequential replay. A changed payload or multiple matches require reconciliation. |
-| Transport error, non-success response, throttling or missing/mismatched receipt | Stop. Dispatch treats an uncertain write as `effect unknown`, pauses the job and retains the checkpoint. Reconcile the destination before resuming. |
+| Local refusal before any attempt, or preparation stopped before writing | `not attempted`. Check the input, connection, grant or approval. |
+| Failed read, connection refused before send, or explicit rejection ruling out a commit | `failed safely`. No write from this run could have committed. |
+| Lost acknowledgement, uncertain response or unverified receipt after sending a write | `effect unknown`. Reconcile the destination before resuming. A later refusal cannot rule out a prior write in the same batch. |
+
+After any applicable bounded retries, these terminal failures pause the job and retain the checkpoint. The job incident and run status use the same label.
 
 The [B-04 reference suite](../tenant/reference_suite.py) defines the behavior exercised at the job boundary. Its value checks, signed webhook delivery, page checkpoints, worker replacement and owner decisions are the baseline for the local doubles.

@@ -23,6 +23,16 @@ ROWS = [
 ]
 
 
+class Failure:
+    """Failure evidence for one logical request, including all rows and retries."""
+    NOT_ATTEMPTED = "not attempted"
+    SAFE = "failed safely"
+    UNKNOWN = "effect unknown"
+
+    def __init__(self):
+        self.status = self.NOT_ATTEMPTED
+
+
 class Broker:
     def __init__(self, root):
         self.root = root
@@ -317,6 +327,15 @@ class Broker:
             self.sessions.pop(identity, None)
 
     def request(self, identity, ref, host, method, rows=None, *, resource="leads", after=None):
+        failure = Failure()
+        try:
+            return self._request(identity, ref, host, method, rows, resource, after, failure)
+        except Exception as exc:
+            # Preserve the connector exception type for existing callers.
+            exc.failure_status = failure.status
+            raise
+
+    def _request(self, identity, ref, host, method, rows, resource, after, failure):
         session = self.sessions.get(identity)
         if not session or session[5] < time.monotonic():
             raise PermissionError("Execution identity expired")
@@ -412,8 +431,20 @@ class Broker:
                 headers["Idempotency-Key"] = replay_key
             conn = http.client.HTTPConnection(token[1], self.server.server_port, timeout=3)
             try:
+                # A later refusal cannot rule out an earlier write in this batch.
+                # HubSpot uses POST for its read-only preflight search.
+                write = method != "GET" and not (
+                    host == sandbox.HUBSPOT and path == "/crm/v3/objects/contacts/search")
+                prior_write = failure.status == Failure.UNKNOWN
+                if not prior_write:
+                    failure.status = Failure.SAFE
+                conn.connect()
+                if write:
+                    failure.status = Failure.UNKNOWN
                 conn.request(method, path, body, headers)
                 response = conn.getresponse()
+                if not prior_write and 400 <= response.status < 500 and response.status != 408:
+                    failure.status = Failure.SAFE
                 if host == sandbox.GITHUB and response.status in {403, 429}:
                     delay = sandbox.github_retry_after(response.status, response.getheader("Retry-After"),
                                                        response.read())

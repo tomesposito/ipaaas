@@ -13,7 +13,7 @@ import time
 import uuid
 import threading
 
-from broker import Broker, HOSTS
+from broker import Broker, Failure, HOSTS
 import runtime
 from runtime import Drift, Incomplete, digest
 
@@ -375,16 +375,21 @@ class Engine:
             m = self.manifest(db,effect["pin"])
             db.execute("DELETE FROM pending WHERE job=? AND occurrence=?",key)
             db.execute("UPDATE runs SET status='claimed' WHERE job=? AND occurrence=?",key)
-        rows = json.loads(effect["rows"])
-        counts = json.loads(effect["counts"])
-        status = "effect unknown"
+        status = Failure.NOT_ATTEMPTED
+        counts = {}
         try:
+            counts = json.loads(effect["counts"])
+            rows = json.loads(effect["rows"])
             self.write_intent(key[0])
             with self.broker.session("dispatch",key[0],effect["pin"],m["grants"],once=effect["card"]) as (identity,refs):
+                status = Failure.UNKNOWN
                 receipt = self.write_batch(m, identity, refs, rows)
                 counts["committed"] = receipt["committed"]
             if counts["committed"] == counts["accepted"]:
                 status = "complete"
+        except Exception as exc:
+            status = getattr(exc, "failure_status", status)
+            raise
         finally:
             with self.tx() as db:
                 db.execute("UPDATE runs SET status=?,counts=? WHERE job=? AND occurrence=?",
@@ -426,6 +431,7 @@ class Engine:
         start = time.monotonic()
         counts = {}
         batch = None
+        status = Failure.NOT_ATTEMPTED
         try:
             with self.broker.session("dispatch", j["id"], j["pin"], m["grants"]) as (identity, refs):
                 batch = self.read_batch(m, identity, refs, j["watermark"])
@@ -441,6 +447,7 @@ class Engine:
                     return
                 if output or "output" not in m:
                     self.write_intent(j["id"])
+                    status = Failure.UNKNOWN
                 receipt = self.write_batch(m, identity, refs, output)
                 counts["committed"] = receipt["committed"]
             if counts["committed"] != counts["accepted"]:
@@ -451,8 +458,8 @@ class Engine:
         except Incomplete:
             counts.update(fetched=len(batch["rows"]), expected=batch["expected"])
             status = "completeness discrepancy"
-        except Exception:
-            status = "effect unknown"
+        except Exception as exc:
+            status = getattr(exc, "failure_status", status)
         with self.tx() as db:
             db.execute("UPDATE runs SET status=?,counts=?,duration=? WHERE job=? AND occurrence=?",
                        (status, json.dumps(counts), time.monotonic()-start, *key))

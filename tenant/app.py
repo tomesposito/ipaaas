@@ -14,7 +14,7 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 from identity import authenticated, enroll, redeem
-from broker import HOSTS
+from broker import Failure, HOSTS
 from engine import ASK, Engine, init
 from watchdog import activate, eligible, supervise
 
@@ -345,7 +345,7 @@ def tenant_handler(engine, token, *, authority=None, offline=False, vm_identity=
                         for j in jobs:
                             if not j["incident"]:
                                 continue
-                            kind = "unknown" if j["incident"] == "effect unknown" else "failure"
+                            kind = "unknown" if j["incident"] == Failure.UNKNOWN else "failure"
                             rendered.append(badge(kind) + f'<p>Job {j["id"]} · {escape(j["incident"])}</p>')
                         body += "<aside>" + "".join(rendered) + "</aside>"
                     if route == "/keys":

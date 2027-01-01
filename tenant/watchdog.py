@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 
+from broker import Failure
 from engine import Engine, migrate
 
 HEARTBEAT_TIMEOUT = 30
@@ -52,8 +53,8 @@ def activate(root, authority):
             journal.execute("CREATE TABLE IF NOT EXISTS heads(job PRIMARY KEY, nonce)")
             for job, nonce in journal.execute("SELECT job,nonce FROM heads"):
                 if not db.execute("SELECT 1 FROM effect_heads WHERE job=? AND nonce=?", (job,nonce)).fetchone():
-                    if not db.execute("UPDATE jobs SET state='paused',incident='effect unknown' WHERE id=?",
-                                      (job,)).rowcount:
+                    if not db.execute("UPDATE jobs SET state='paused',incident=? WHERE id=?",
+                                      (Failure.UNKNOWN,job)).rowcount:
                         raise ValueError("Effect journal newer than recovered job registry; reconcile before activation")
         (root / "authority-path").write_text(str(authority.resolve()))
         epoch = uuid.uuid4().hex
@@ -71,9 +72,9 @@ def worker(root, last_heartbeat):
     engine = Engine(root)
     engine.validate()
     with engine.tx() as db:
-        db.execute("""UPDATE jobs SET state='paused',incident='effect unknown' WHERE id IN
-                      (SELECT job FROM runs WHERE status='claimed')""")
-        db.execute("UPDATE runs SET status='effect unknown' WHERE status='claimed'")
+        db.execute("""UPDATE jobs SET state='paused',incident=? WHERE id IN
+                      (SELECT job FROM runs WHERE status='claimed')""", (Failure.UNKNOWN,))
+        db.execute("UPDATE runs SET status=? WHERE status='claimed'", (Failure.UNKNOWN,))
     engine.services()
     while True:
         # Dispatch can start well after the last heartbeat. Pass its
