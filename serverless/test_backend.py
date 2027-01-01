@@ -178,6 +178,93 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(self.rows("SELECT * FROM cards"))
         self.assertIn("No pinned jobs yet", self.request("/jobs"))
 
+    def test_runnable_work_and_advance(self):
+        self.pin()
+        with self.store.load() as (workspace, _):
+            def advance(expected):
+                with workspace.tx() as db:
+                    work = workspace.runnable_work(db)
+                self.assertEqual(work[0] if work else None, expected)
+                self.assertEqual(backend.runnable(workspace), expected is not None)
+                self.assertEqual(backend.advance(workspace), expected is not None)
+
+            advance(None)
+            with workspace.tx() as db:
+                db.execute("UPDATE jobs SET next=?", (time.time() - 1,))
+            advance("due")
+            workspace.enqueue(1, "manual-1", "manual")
+            advance("inbox")
+            advance(None)  # A claimed event awaiting approval cannot run again.
+            with workspace.tx() as db:
+                card, = db.execute("SELECT id FROM cards WHERE step='effect'").fetchone()
+            workspace.resolve(card, "approve")
+            advance("effect")
+            advance(None)
+            with workspace.tx() as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT status FROM runs")],
+                                 ["complete", "complete"])
+
+    def test_pending_effect_can_resume_while_new_polls_are_blocked(self):
+        # Exercise the shared polling rules without running a poll in the browser.
+        with self.store.load() as (workspace, _):
+            with workspace.tx() as db:
+                db.execute("INSERT INTO versions VALUES ('poll', ?)", (json.dumps({"input": "changes"}),))
+                db.execute("INSERT INTO jobs(id,state,pin,next) VALUES (1,'live','poll',0)")
+                db.execute("INSERT INTO runs(job,occurrence,pin,status) VALUES (1,1,'poll','approved')")
+                card = workspace.card(db, 1, "effect", {"occurrence": 1})
+                db.execute("UPDATE cards SET state='approve' WHERE id=?", (card,))
+                self.assertIsNone(workspace.runnable_work(db))
+                db.execute("INSERT INTO pending VALUES (1,1,'poll','[]','{}',?)", (card,))
+                self.assertEqual(workspace.runnable_work(db)[0], "effect")
+            self.assertTrue(backend.runnable(workspace))
+            with workspace.tx() as db:
+                db.execute("UPDATE jobs SET state='paused'")
+            self.assertFalse(backend.runnable(workspace))
+
+    def pin_with_drift(self):
+        self.pin()
+        with self.transaction() as db:
+            db.execute("UPDATE jobs SET state='paused', incident='schema drift'")
+            db.execute("INSERT INTO incidents(job,pin,reason,events) SELECT id,pin,incident,1 FROM jobs")
+
+    def test_drift_author_eligibility(self):
+        self.pin_with_drift()
+        for case, eligible in (("current patch", False), ("used", False), ("no budget", False),
+                               ("wrong pin", False), ("wrong reason", False), ("old patch", True)):
+            with self.subTest(case=case), self.store.load() as (workspace, _):
+                with workspace.tx() as db:
+                    if case in ("current patch", "old patch"):
+                        card = workspace.card(db, 1, "patch", {})
+                        if case == "old patch":
+                            db.execute("UPDATE cards SET parent_pin='old' WHERE id=?", (card,))
+                    elif case == "used":
+                        db.execute("UPDATE incidents SET investigations=1")
+                    elif case == "no budget":
+                        db.execute("UPDATE model_meter SET budget=0")
+                    elif case == "wrong pin":
+                        db.execute("UPDATE incidents SET pin='old'")
+                    elif case == "wrong reason":
+                        db.execute("UPDATE incidents SET reason='other'")
+                    self.assertEqual(workspace.author_candidate(db) is not None, eligible)
+                with patch.object(workspace, "preview") as preview:
+                    self.assertEqual(backend.advance(workspace), eligible)
+                    if eligible:
+                        preview.assert_called_once_with(1, True)
+                        preview.reset_mock()
+                    workspace.wake()  # No second investigation after a successful claim.
+                    preview.assert_not_called()
+
+    def test_ineligible_drift_does_not_block_queued_build(self):
+        self.pin_with_drift()
+        with self.store.load() as (workspace, _):
+            with workspace.tx() as db:
+                db.execute("UPDATE model_meter SET budget=0")
+                db.execute("INSERT INTO jobs(state) VALUES ('build queued')")
+                self.assertEqual(workspace.author_candidate(db)["id"], 2)
+            with patch.object(workspace, "preview") as preview:
+                self.assertTrue(backend.advance(workspace))
+                preview.assert_called_once_with(2, False)
+
     def test_idle_tick_expires_only_the_due_effect(self):
         self.pin()
         now = int(time.time())
