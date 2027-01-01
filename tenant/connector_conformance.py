@@ -15,7 +15,7 @@ import tempfile
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from broker import ROWS
+from broker import Failure, ROWS
 from database import connection
 import recording_doubles
 import sandbox_connectors
@@ -37,6 +37,18 @@ def throttled(delay):
         assert err.retry_after == delay
     else:
         raise AssertionError(f"Expected Throttled with retry_after={delay}")
+
+
+@contextmanager
+def batch_conflict():
+    """A conflicting batch must fail before even a lookup reaches the double."""
+    try:
+        yield
+    except ValueError as err:
+        assert str(err) == "Conflicting sandbox effect"
+        assert err.failure_status == Failure.NOT_ATTEMPTED
+    else:
+        raise AssertionError("Conflicting batch acknowledged")
 
 
 @contextmanager
@@ -570,6 +582,23 @@ def github_connector(e):
     print("PASS GitHub | 403/429 reads and writes retried, Throttled after 3 attempts, "
           "permission and credential 403s refused immediately", flush=True)
 
+    # GitHub processes each row in order. Preview saves neither row, so
+    # both pass. In dispatch the second scan sees the first row's write.
+    fresh = dict(row, key="sequential")
+    clash = [fresh, dict(fresh, title="Changed")]
+    expected = {"committed": 2, "receipts": ['["github.test","issues","sequential"]'] * 2}
+    assert call("build", grants, "warehouse", "POST", clash) == expected
+    start = len(wire_writes(e))
+    try:
+        call("dispatch", grants, "warehouse", "POST", clash)
+    except ValueError as err:
+        assert str(err) == "Conflicting sandbox effect"
+        assert err.failure_status == Failure.UNKNOWN
+    else:
+        raise AssertionError("Conflicting second GitHub row acknowledged")
+    assert call("dispatch", grants, "warehouse", "POST", [fresh, dict(fresh)]) == expected
+    assert len(wire_writes(e)) == start + 1
+
     marker_replays(e, call, grants, GITHUB, "issues", row)
     marker_replays(e, call, grants, GITHUB, "comments", note)
     with connection(e.broker.fixture) as db:
@@ -691,12 +720,8 @@ def slack_connector(e):
     clash = [{"key": "batch-1", "channel": "C-GENERAL", "text": "one"},
              {"key": "batch-1", "channel": "C-GENERAL", "text": "two"}]
     for lane in ("build", "dispatch"):
-        try:
+        with batch_conflict():
             call(lane, grants, "warehouse", "POST", clash, resource="messages")
-        except ValueError as err:
-            assert "Conflicting" in str(err)
-        else:
-            raise AssertionError("Conflicting Slack batch acknowledged")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='messages'", (SLACK,)) == [(1,)]
     dup = {"key": "batch-2", "channel": "C-GENERAL", "text": "Same row twice"}
     assert call("dispatch", grants, "warehouse", "POST", [dup, dict(dup)], resource="messages") == \
@@ -1003,12 +1028,8 @@ def sheets_connector(e):
              {"key": "batch-1", "sheet": "Appends", "id": "8", "email": "f@example.test",
               "name": "Member 8", "updated_at": "2026-01-08"}]
     for lane in ("build", "dispatch"):
-        try:
+        with batch_conflict():
             call(lane, grants, "warehouse", "POST", clash)
-        except ValueError as err:
-            assert "Conflicting" in str(err)
-        else:
-            raise AssertionError("Conflicting Sheets batch acknowledged")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='appends'", (SHEETS,)) == [(1,)]
     dup = {"key": "batch-2", "sheet": "Appends", "id": "7", "email": "e@example.test",
            "name": "Member 7", "updated_at": "2026-01-07"}
@@ -1733,12 +1754,8 @@ def hubspot_connector(e, write_stamp):
              {"key": "batch-1", "email": "f@example.test", "name": "Member 8",
               "updated_at": "2026-01-08"}]
     for lane in ("build", "dispatch"):
-        try:
+        with batch_conflict():
             call(lane, grants, "warehouse", "POST", clash)
-        except ValueError as err:
-            assert "Conflicting" in str(err)
-        else:
-            raise AssertionError("Conflicting HubSpot batch acknowledged")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='contacts'",
                        (HUBSPOT,)) == [(3,)]
     dup = {"key": "batch-2", "email": "e@example.test", "name": "Member 7", "updated_at": "2026-01-07"}
@@ -1804,31 +1821,23 @@ def hubspot_connector(e, write_stamp):
     # adapter would then have to disown.
     posts_now = upsert_posts()
     [(effects_now,)] = destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,))
-    try:
+    with batch_conflict():
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "twin-1", "email": "twin@example.test", "name": "Member 40",
                "updated_at": "2026-01-24"},
               {"key": "twin-2", "email": "twin@example.test", "name": "Member 40b",
                "updated_at": "2026-01-25"}])
-    except ValueError as err:
-        assert "Conflicting" in str(err)
-    else:
-        raise AssertionError("Two occurrences for one email in a batch acknowledged")
     assert upsert_posts() == posts_now
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now,)]
     # The same refusal covers two keys with one identical payload:
     # a batch carries at most one occurrence per email, so every
     # acknowledged key stays the visible binding for its email.
-    try:
+    with batch_conflict():
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "twin-1", "email": "twin@example.test", "name": "Member 40",
                "updated_at": "2026-01-24"},
               {"key": "twin-2", "email": "twin@example.test", "name": "Member 40",
                "updated_at": "2026-01-24"}])
-    except ValueError as err:
-        assert "Conflicting" in str(err)
-    else:
-        raise AssertionError("Two occurrences for one email in a batch acknowledged")
     assert upsert_posts() == posts_now
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=?", (HUBSPOT,)) == [(effects_now,)]
 
@@ -2753,12 +2762,8 @@ def airtable_connector(e):
              {"key": "batch-1", "email": "f@example.test", "name": "Member 8",
               "updated_at": "2026-01-08"}]
     for lane in ("build", "dispatch"):
-        try:
+        with batch_conflict():
             call(lane, grants, "warehouse", "POST", clash)
-        except ValueError as err:
-            assert "Conflicting" in str(err)
-        else:
-            raise AssertionError("Conflicting Airtable batch acknowledged")
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
                        (AIRTABLE,)) == [(3,)]
     dup = {"key": "batch-2", "email": "e@example.test", "name": "Member 7", "updated_at": "2026-01-07"}
@@ -2769,16 +2774,12 @@ def airtable_connector(e):
     # One batch, one upsert key (email), differing payloads: refused
     # whole before any wire call.
     calls_now = upsert_calls()
-    try:
+    with batch_conflict():
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "twin-1", "email": "twin@example.test", "name": "Member 40",
                "updated_at": "2026-01-24"},
               {"key": "twin-2", "email": "twin@example.test", "name": "Member 40b",
                "updated_at": "2026-01-25"}])
-    except ValueError as err:
-        assert "Conflicting" in str(err)
-    else:
-        raise AssertionError("Two Airtable occurrences for one email acknowledged")
     assert upsert_calls() == calls_now
     # Supersession: a strictly newer occurrence for the same email
     # updates the record; replaying the superseded key afterwards is

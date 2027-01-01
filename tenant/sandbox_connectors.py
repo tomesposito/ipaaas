@@ -1644,6 +1644,19 @@ def write_airtable(rows, send, lookup, remember):
     return {"committed": len(receipts), "receipts": receipts}
 
 
+def _preflight_batch(rows, *, unique_email=False):
+    """Reject conflicting keys before any wire call. Keep the first copy in input order."""
+    by_key = {}
+    for row in rows:
+        if by_key.setdefault(row["key"], row) != row:
+            raise ValueError("Conflicting sandbox effect")
+    # HubSpot and Airtable store one current marker per email. Two
+    # distinct keys for that email cannot both remain visible.
+    if unique_email and len({row["email"] for row in by_key.values()}) != len(by_key):
+        raise ValueError("Conflicting sandbox effect")
+    return list(by_key.values())
+
+
 def request(host, method, resource, rows, after, send, *, airtable_state=None, preview=False):
     if method == "GET":
         if host == AIRTABLE:
@@ -1658,67 +1671,16 @@ def request(host, method, resource, rows, after, send, *, airtable_state=None, p
             return read_stripe(resource, send)
         return read_slack(send) if host == SLACK else read_rest(resource, after or 0, send)
     if host == HUBSPOT:
-        # Validate the whole batch before any wire call, as with Slack:
-        # one key with two payloads is refused whole; identical
-        # duplicates collapse to one upserted row. A batch carries at
-        # most one occurrence per email (the vendor keeps one contact
-        # per email, and the search can expose only that contact's
-        # current marker): two rows for one email are refused whole,
-        # whatever their payloads, so the destination can never land
-        # two writes the adapter then has to disown, and every
-        # acknowledged key stays the visible binding for its email.
-        unique = []
-        for row in rows:
-            if any(u["key"] == row["key"] and u != row for u in unique):
-                raise ValueError("Conflicting sandbox effect")
-            if all(u != row for u in unique):
-                unique.append(row)
-        if len({row["email"] for row in unique}) != len(unique):
-            raise ValueError("Conflicting sandbox effect")
-        return write_hubspot(unique, send)
+        return write_hubspot(_preflight_batch(rows, unique_email=True), send)
     if host == AIRTABLE:
-        # Validate the whole batch before any wire call, as with
-        # HubSpot: one key with two payloads is refused whole;
-        # identical duplicates collapse to one upserted row; a batch
-        # carries at most one occurrence per email (the upsert key),
-        # so the destination can never land two writes for one key
-        # field value that the adapter then has to disown.
-        unique = []
-        for row in rows:
-            if any(u["key"] == row["key"] and u != row for u in unique):
-                raise ValueError("Conflicting sandbox effect")
-            if all(u != row for u in unique):
-                unique.append(row)
-        if len({row["email"] for row in unique}) != len(unique):
-            raise ValueError("Conflicting sandbox effect")
-        return write_airtable(unique, send, *airtable_state)
+        return write_airtable(_preflight_batch(rows, unique_email=True), send, *airtable_state)
     if host == SHEETS:
-        # Validate the whole batch before any wire call, as with Slack:
-        # one key with two payloads is refused whole; identical duplicates
-        # collapse to one append.
-        unique = []
-        for row in rows:
-            if any(u["key"] == row["key"] and u != row for u in unique):
-                raise ValueError("Conflicting sandbox effect")
-            if all(u != row for u in unique):
-                unique.append(row)
-        receipts = [write_sheets(row, send, preview=preview) for row in unique]
-        return {"committed": len(receipts), "receipts": receipts}
-    if host == GITHUB:
+        receipts = [write_sheets(row, send, preview=preview) for row in _preflight_batch(rows)]
+    elif host == SLACK:
+        receipts = [write_slack(row, send, preview=preview) for row in _preflight_batch(rows)]
+    elif host == GITHUB:
+        # Each row scans the destination, including earlier writes in this dispatch.
         receipts = [write_github(resource, row, send, preview=preview) for row in rows]
-        return {"committed": len(receipts), "receipts": receipts}
-    if host == SLACK:
-        # Validate the whole batch before any wire call: two rows under one
-        # business key with different payloads are a conflict, refused
-        # before the first row can commit (in preview and dispatch alike);
-        # identical duplicates collapse to one write.
-        unique = []
-        for row in rows:
-            if any(u["key"] == row["key"] and u != row for u in unique):
-                raise ValueError("Conflicting sandbox effect")
-            if all(u != row for u in unique):
-                unique.append(row)
-        receipts = [write_slack(row, send, preview=preview) for row in unique]
-        return {"committed": len(receipts), "receipts": receipts}
-    receipts = [write_row(host, resource, row, send) for row in rows]
+    else:
+        receipts = [write_row(host, resource, row, send) for row in rows]
     return {"committed": len(receipts), "receipts": receipts}
