@@ -365,10 +365,29 @@ class Engine:
             db.execute("UPDATE jobs SET watermark=max(coalesce(watermark,''),?) WHERE id=?",
                        (max(r["updated_at"] for r in rows),key[0]))
 
+    def _pending_effect(self, db):
+        # An approved write can resume even when its run blocks a new poll.
+        return db.execute("""SELECT p.*,c.checkpoint FROM pending p JOIN cards c ON c.id=p.card JOIN jobs j ON j.id=p.job
+            AND j.pin=p.pin WHERE j.state='live' LIMIT 1""").fetchone()
+
+    def runnable_work(self, db, *, pending_checked=False):
+        """Return the next (kind, row) in dispatch order, or None without claiming it."""
+        if not pending_checked:
+            effect = self._pending_effect(db)
+            if effect:
+                return "effect", effect
+        job = db.execute("SELECT * FROM dispatchable_jobs WHERE next<=? ORDER BY next LIMIT 1",
+                         (time.time(),)).fetchone()
+        if job:
+            return "due", job
+        event = db.execute("""SELECT i.* FROM inbox i JOIN dispatchable_jobs j ON j.id=i.job AND j.pin=i.pin
+            WHERE i.claimed IS NULL ORDER BY arrived LIMIT 1""").fetchone()
+        if event:
+            return "inbox", event
+
     def resume_effect(self):
         with self.tx() as db:
-            effect = db.execute("""SELECT p.*,c.checkpoint FROM pending p JOIN cards c ON c.id=p.card JOIN jobs j ON j.id=p.job
-                AND j.pin=p.pin WHERE j.state='live' LIMIT 1""").fetchone()
+            effect = self._pending_effect(db)
             if not effect:
                 return False
             key = (effect["job"],effect["occurrence"])
@@ -411,17 +430,17 @@ class Engine:
         if self.resume_effect():
             return
         with self.tx() as db:
-            j = db.execute("SELECT * FROM dispatchable_jobs WHERE next<=? ORDER BY next LIMIT 1",
-                           (time.time(),)).fetchone()
-            event = None
-            if not j:
-                event = db.execute("""SELECT i.* FROM inbox i JOIN dispatchable_jobs j ON j.id=i.job AND j.pin=i.pin
-                    WHERE i.claimed IS NULL ORDER BY arrived LIMIT 1""").fetchone()
-                if not event:
-                    return
+            work = self.runnable_work(db, pending_checked=True)
+            if not work:
+                return
+            kind, row = work
+            if kind == "inbox":
+                event = row
                 j = db.execute("SELECT * FROM jobs WHERE id=?", (event["job"],)).fetchone()
                 db.execute("UPDATE inbox SET claimed=? WHERE job=? AND lane=? AND event=?",
                            (time.time(),event["job"],event["lane"],event["event"]))
+            else:
+                j, event = row, None
             m = self.manifest(db, j["pin"])
             key = (j["id"], event["arrived"] if event else j["next"])
             db.execute("INSERT INTO runs VALUES (?,?,?,?,'claimed',NULL,NULL,0)",
@@ -473,6 +492,16 @@ class Engine:
                     db.execute("""INSERT INTO incidents(job,pin,reason,events) VALUES (?,?,?,1)
                         ON CONFLICT(job,pin,reason) DO UPDATE SET events=events+1""",(j["id"],j["pin"],status))
 
+    def author_candidate(self, db):
+        """Select the first eligible job. Only wake() can claim an investigation."""
+        return db.execute("""SELECT * FROM jobs WHERE state='build queued' OR
+            (incident='schema drift'
+             AND NOT EXISTS (SELECT 1 FROM cards WHERE job=jobs.id AND step='patch' AND parent_pin=jobs.pin)
+             AND EXISTS (SELECT 1 FROM incidents WHERE job=jobs.id AND pin=jobs.pin
+                         AND reason=jobs.incident AND investigations=0)
+             AND (SELECT budget FROM model_meter)>0)
+            ORDER BY id LIMIT 1""").fetchone()
+
     def wake(self):
         # A crash releases this kernel lock. Queued work is then retried from its
         # persisted step without consuming another approval or blocking dispatch.
@@ -482,9 +511,7 @@ class Engine:
             except BlockingIOError:
                 return
             with self.tx() as db:
-                j = db.execute("""SELECT * FROM jobs WHERE state='build queued' OR
-                    (incident='schema drift' AND NOT EXISTS (SELECT 1 FROM cards WHERE
-                    job=jobs.id AND step='patch' AND parent_pin=jobs.pin)) ORDER BY id LIMIT 1""").fetchone()
+                j = self.author_candidate(db)
                 if not j:
                     return
                 patch = j["incident"] == "schema drift"

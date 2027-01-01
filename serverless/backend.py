@@ -3,7 +3,6 @@ import base64
 from functools import lru_cache
 from io import BytesIO
 import os
-import time
 
 import boto3
 
@@ -113,9 +112,7 @@ def serve(method, path, body, csrf=None):
 
 def runnable(workspace):
     with workspace.tx() as db:
-        return db.execute("""SELECT 1 FROM dispatchable_jobs j WHERE j.next<=?
-            OR EXISTS (SELECT 1 FROM inbox WHERE job=j.id AND pin=j.pin AND claimed IS NULL)
-            OR EXISTS (SELECT 1 FROM pending WHERE job=j.id AND pin=j.pin) LIMIT 1""", (time.time(),)).fetchone()
+        return workspace.runnable_work(db) is not None
 
 
 def paused(workspace):
@@ -127,9 +124,7 @@ def advance(workspace):
     """Bound each invocation. Queue messages only wake the engine, never select a job."""
     expired = workspace.expire()
     with workspace.tx() as db:
-        author = db.execute("""SELECT 1 FROM jobs WHERE state='build queued' OR (incident='schema drift'
-            AND EXISTS (SELECT 1 FROM incidents WHERE job=jobs.id AND pin=jobs.pin AND investigations=0)
-            AND (SELECT budget FROM model_meter)>0) LIMIT 1""").fetchone()
+        author = workspace.author_candidate(db)
     if not (expired or author or runnable(workspace)):
         return False
     workspace.validate()
