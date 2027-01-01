@@ -15,6 +15,15 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOSTS = {"crm": "crm.test", "warehouse": "warehouse.test"}
+# Only these fixed table names are used in grant queries.
+_ACCESS_TABLES = {
+    sandbox.SLACK: "slack_access",
+    sandbox.STRIPE: "stripe_access",
+    sandbox.SHEETS: "sheets_access",
+    sandbox.HUBSPOT: "hubspot_access",
+    sandbox.AIRTABLE: "airtable_access",
+}
+_OAUTH_HOSTS = {sandbox.SHEETS, sandbox.HUBSPOT}
 ROWS = [
     {"id": "1", "email": "a@example.test", "updated_at": "2026-01-01"},
     {"id": "2", "email": "a@example.test", "updated_at": "2026-01-02"},
@@ -142,91 +151,60 @@ class Broker:
     def revoke(self, name):
         if name not in HOSTS:
             raise ValueError("Unknown fixture connection")
-        with connection(self.vault) as db:
-            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            db.execute("DELETE FROM keys WHERE name=?", (name,))
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (name,))
+        self._revoke(name, require_key=False)
 
     def rotate_airtable(self):
         self._enroll(sandbox.AIRTABLE, rotate=True)
 
     def revoke_airtable(self):
-        # Revocation establishes the same final state regardless of
-        # which records already exist, as with Stripe: the vault key,
-        # the verifier, and the modeled scope grant all go. The
-        # grant table is the double's schema, created on first use;
-        # revoking before any enrollment must still succeed, so the
-        # table is ensured here first.
-        with connection(self.vault) as db:
-            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            db.execute("CREATE TABLE IF NOT EXISTS fixture.airtable_access(origin PRIMARY KEY, scopes)")
-            db.execute("DELETE FROM keys WHERE name=?", (sandbox.AIRTABLE,))
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.AIRTABLE,))
-            db.execute("DELETE FROM fixture.airtable_access WHERE origin=?", (sandbox.AIRTABLE,))
+        self._revoke(sandbox.AIRTABLE, require_key=False)
 
     def rotate_github(self):
         self._enroll(sandbox.GITHUB, rotate=True)
 
     def revoke_github(self):
-        with connection(self.vault) as db:
-            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.GITHUB,)).rowcount:
-                return
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.GITHUB,))
+        self._revoke(sandbox.GITHUB, require_key=True)
 
     def rotate_sheets(self):
-        # Models the OAuth refresh exchange: the broker presents the
-        # refresh token it holds and receives a new short-lived access
-        # token; the double stores only the refresh token's hash.
         self._enroll(sandbox.SHEETS, rotate=True)
 
     def revoke_sheets(self):
-        with connection(self.vault) as db:
-            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.SHEETS,)).rowcount:
-                return
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.SHEETS,))
-            db.execute("DELETE FROM fixture.sheets_access WHERE origin=?", (sandbox.SHEETS,))
-            db.execute("DELETE FROM refresh_tokens WHERE name=?", (sandbox.SHEETS,))
+        self._revoke(sandbox.SHEETS, require_key=True)
 
     def rotate_hubspot(self):
-        # Models the OAuth refresh exchange, as with Sheets: the broker
-        # presents the refresh token it holds and receives a new
-        # short-lived access token; the double stores only its hash.
         self._enroll(sandbox.HUBSPOT, rotate=True)
 
     def revoke_hubspot(self):
-        with connection(self.vault) as db:
-            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.HUBSPOT,)).rowcount:
-                return
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.HUBSPOT,))
-            db.execute("DELETE FROM fixture.hubspot_access WHERE origin=?", (sandbox.HUBSPOT,))
-            db.execute("DELETE FROM refresh_tokens WHERE name=?", (sandbox.HUBSPOT,))
+        self._revoke(sandbox.HUBSPOT, require_key=True)
 
     def rotate_stripe(self):
         self._enroll(sandbox.STRIPE, rotate=True)
 
     def revoke_stripe(self):
-        # Revocation establishes the same final state regardless of
-        # which records already exist: the vault key, the verifier, and
-        # the modeled scope grant all go, unconditionally.
-        with connection(self.vault) as db:
-            db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            db.execute("DELETE FROM keys WHERE name=?", (sandbox.STRIPE,))
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.STRIPE,))
-            db.execute("DELETE FROM fixture.stripe_access WHERE origin=?", (sandbox.STRIPE,))
+        self._revoke(sandbox.STRIPE, require_key=False)
 
     def rotate_slack(self):
         self._enroll(sandbox.SLACK, rotate=True)
 
     def revoke_slack(self):
+        self._revoke(sandbox.SLACK, require_key=True)
+
+    def _revoke(self, name, *, require_key):
+        """Remove the vault and fixture records in one transaction."""
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
-            if not db.execute("DELETE FROM keys WHERE name=?", (sandbox.SLACK,)).rowcount:
+            if name == sandbox.AIRTABLE:
+                # Airtable supports revocation even before the double is initialized.
+                db.execute("CREATE TABLE IF NOT EXISTS fixture.airtable_access(origin PRIMARY KEY, scopes)")
+            removed = db.execute("DELETE FROM keys WHERE name=?", (name,)).rowcount
+            # Stripe, Airtable and the legacy fixtures also clean up orphaned records.
+            if require_key and not removed:
                 return
-            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (sandbox.SLACK,))
-            db.execute("DELETE FROM fixture.slack_access WHERE origin=?", (sandbox.SLACK,))
+            db.execute("DELETE FROM fixture.verifiers WHERE name=?", (name,))
+            if name in _ACCESS_TABLES:
+                db.execute(f"DELETE FROM fixture.{_ACCESS_TABLES[name]} WHERE origin=?", (name,))
+            if name in _OAUTH_HOSTS:
+                db.execute("DELETE FROM refresh_tokens WHERE name=?", (name,))
 
     def _enroll(self, name, *, rotate=False):
         # The private .test zone routes to localhost. Resolve the
@@ -240,12 +218,12 @@ class Broker:
         with connection(self.vault) as db:
             db.execute("ATTACH DATABASE ? AS fixture", (str(self.fixture),))
             refresh_hash = None
-            if name in {sandbox.SHEETS, sandbox.HUBSPOT}:
+            if name in _OAUTH_HOSTS:
                 # The broker retains the refresh token in its own vault
                 # table; the double stores only its hash. Rotation is the
                 # exchange: the retained token's hash must match the
                 # grant on record before a new access token is issued.
-                access_table = "sheets_access" if name == sandbox.SHEETS else "hubspot_access"
+                access_table = _ACCESS_TABLES[name]
                 stored = db.execute("SELECT token FROM refresh_tokens WHERE name=?", (name,)).fetchone()
                 if rotate:
                     grant = db.execute(f"SELECT refresh_hash FROM fixture.{access_table} WHERE origin=?",
@@ -268,11 +246,11 @@ class Broker:
                        (name, hashlib.sha256(secret.encode()).hexdigest()))
             # Like Airtable, rotate credentials without creating or
             # widening a grant. Stripe has no expiry to renew.
-            if rotate and name in {sandbox.SLACK, sandbox.STRIPE, sandbox.SHEETS, sandbox.HUBSPOT}:
+            if rotate and (name in {sandbox.SLACK, sandbox.STRIPE} or name in _OAUTH_HOSTS):
                 if name == sandbox.SLACK:
                     db.execute("UPDATE fixture.slack_access SET expires=? WHERE origin=?",
                                (time.time() + 3600, name))
-                elif name in {sandbox.SHEETS, sandbox.HUBSPOT}:
+                elif name in _OAUTH_HOSTS:
                     db.execute(f"UPDATE fixture.{access_table} SET expires=?, refresh_hash=? WHERE origin=?",
                                (time.time() + 3600, refresh_hash, name))
                 return

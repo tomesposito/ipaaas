@@ -1131,6 +1131,8 @@ def sheets_connector(e):
     stale_bearer(first_token)
     current = bearer()
     e.broker.revoke_sheets()
+    assert not sql(e.root, "SELECT 1 FROM refresh_tokens WHERE name=?", (SHEETS,), "vault.db")
+    assert not destination(e, "SELECT 1 FROM sheets_access WHERE origin=?", (SHEETS,))
     with refused():
         call("dispatch", grants, "crm", "GET")
     with refused():
@@ -2053,6 +2055,8 @@ def hubspot_connector(e, write_stamp):
     stale_bearer(first_token)
     current = bearer()
     e.broker.revoke_hubspot()
+    assert not sql(e.root, "SELECT 1 FROM refresh_tokens WHERE name=?", (HUBSPOT,), "vault.db")
+    assert not destination(e, "SELECT 1 FROM hubspot_access WHERE origin=?", (HUBSPOT,))
     with refused():
         call("dispatch", grants, "crm", "GET")
     with refused():
@@ -2651,6 +2655,9 @@ def hubspot_connector(e, write_stamp):
 def airtable_connector(e):
     grants = ["read airtable.test/records", "upsert airtable.test/records"]
     members = [*ROWS, dict(id="5", email="c@example.test", updated_at="2026-01-05")]
+    # Revocation also works before the first enrollment initializes the double.
+    e.broker.revoke_airtable()
+    assert not destination(e, "SELECT 1 FROM airtable_access")
     e.broker.connect_reference("crm", AIRTABLE)
     e.broker.connect_reference("warehouse", AIRTABLE)
 
