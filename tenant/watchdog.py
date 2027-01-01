@@ -78,13 +78,19 @@ def worker(root, last_heartbeat):
                       (SELECT job FROM runs WHERE status='claimed')""", (EFFECT_UNKNOWN,))
         db.execute("UPDATE runs SET status=? WHERE status='claimed'", (EFFECT_UNKNOWN,))
     engine.services()
-    while True:
-        # Dispatch can start well after the last heartbeat. Pass its
-        # existing deadline to the broker without refreshing it on retry.
-        engine.broker.worker_deadline = last_heartbeat + HEARTBEAT_TIMEOUT
-        engine.dispatch()
-        last_heartbeat = time.monotonic()
+
+    def heartbeat():
+        engine.broker.worker_deadline = time.monotonic() + HEARTBEAT_TIMEOUT
         (root / "worker-alive").touch()
+        return HEARTBEAT_TIMEOUT / 3
+
+    # Keep the original deadline until dispatch finishes or a connector
+    # explicitly reports progress from inside a bounded wait.
+    engine.broker.worker_deadline = last_heartbeat + HEARTBEAT_TIMEOUT
+    engine.broker.wait_heartbeat = heartbeat
+    while True:
+        engine.dispatch()
+        heartbeat()
         time.sleep(.15)
 
 

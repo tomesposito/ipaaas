@@ -759,7 +759,8 @@ def slack_connector(e):
     # The last case has only five seconds left before the worker heartbeat.
     for delay, waits, worker_deadline in [(75, [], float("inf")), (30, [30], float("inf")), (7, [], 105)]:
         destination(e, "DELETE FROM slack_rate WHERE channel='C-RATE'")
-        with patch.object(e.broker, "worker_deadline", worker_deadline):
+        with patch.object(e.broker, "worker_deadline", worker_deadline), \
+                patch.object(e.broker, "wait_heartbeat", side_effect=AssertionError("Unexpected Slack heartbeat")):
             with recorded_retries(e, SLACK, delay, waits), throttled(delay):
                 call("dispatch", grants, "warehouse", "POST", [dict(rated, key=f"bound-{delay}")], resource="messages")
         assert destination(e, "SELECT attempts FROM slack_rate WHERE channel='C-RATE'") == [(len(waits) + 1,)]
@@ -2856,28 +2857,59 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 2)")
     assert call("dispatch", grants, "crm", "GET")["expected"] == 6
-    # Airtable sleeps through the full cooldown even when it exceeds
-    # the worker's wait budget. The 60s execution identity still holds.
+    # #60: five seconds left on the heartbeat must still allow a full
+    # cooldown when the worker can publish progress. No session renewal.
     with connection(e.broker.fixture) as db:
         db.execute("INSERT OR REPLACE INTO airtable_meta VALUES ('retry_after', '30')")
         db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 1)")
-    sleeps = []
-    with patch.object(e.broker, "worker_deadline", 105), patch("time.sleep", sleeps.append), \
-            patch("time.monotonic", lambda: 100 + sum(sleeps)):
+    sleeps, beats = [], []
+
+    def progress():
+        beats.append(sum(sleeps))
+        return 10
+
+    with patch.object(e.broker, "worker_deadline", 105), patch.object(e.broker, "wait_heartbeat", progress), \
+            patch("time.sleep", sleeps.append), patch("time.monotonic", lambda: 100 + sum(sleeps)):
         assert call("dispatch", grants, "crm", "GET")["expected"] == 6
-    assert sleeps == [30]
+        assert sleeps == [10, 10, 10] and beats == [0, 10, 20, 30]
+
+        # Two cooldowns would consume the entire identity. Refuse the
+        # second immediately, before a third PATCH or another heartbeat.
+        sleeps.clear()
+        beats.clear()
+        before = upsert_calls()
+        destination(e, "INSERT OR REPLACE INTO airtable_rate VALUES ('upsert', 2)")
+        with throttled(30):
+            call("dispatch", grants, "warehouse", "POST",
+                 [dict(row, key="twice", email="twice@example.test")])
+        assert sleeps == [10, 10, 10] and beats == [0, 10, 20, 30]
+        assert upsert_calls() == before + 2
+
+        # A late wake can exhaust the budget mid-wait. No further sleep,
+        # progress report or wire attempt under the expired identity.
+        sleeps.clear()
+        beats.clear()
+        before = get_calls()
+        destination(e, "INSERT OR REPLACE INTO airtable_rate VALUES ('list', 1)")
+        with patch("time.sleep", lambda delay: sleeps.append(delay + 50)), throttled(30):
+            call("dispatch", grants, "crm", "GET")
+        assert sleeps == [60] and beats == [0] and get_calls() == before + 1
+    # Without a progress callback a finite worker deadline is binding.
+    destination(e, "INSERT OR REPLACE INTO airtable_rate VALUES ('list', 1)")
+    with patch.object(e.broker, "worker_deadline", 105), patch("time.monotonic", return_value=100), \
+            patch("time.sleep") as sleep, throttled(30):
+        call("dispatch", grants, "crm", "GET")
+    sleep.assert_not_called()
+    print("PASS Airtable | full 30s with 5s to heartbeat, second 30s refused at session limit", flush=True)
     with connection(e.broker.fixture) as db:
         db.execute("DELETE FROM airtable_meta WHERE key='retry_after'")
-    with connection(e.broker.fixture) as db:
         db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('upsert', 99)")
-    try:
+    before = upsert_calls()
+    with throttled(1):
         call("dispatch", grants, "warehouse", "POST",
              [{"key": "flood-1", "email": "flood@example.test", "name": "Member 90",
                "updated_at": "2026-03-01"}])
-    except Throttled:
-        pass
-    else:
-        raise AssertionError("Unbounded Airtable throttling not surfaced")
+    assert upsert_calls() == before + 3
     assert destination(e, "SELECT count(*) FROM effects WHERE origin=? AND resource='records'",
                        (AIRTABLE,)) == [(7,)]
     with connection(e.broker.fixture) as db:

@@ -49,6 +49,7 @@ class Broker:
         # A supervised worker also has a 30s heartbeat deadline. This
         # limits voluntary waits only, never the 60s identity itself.
         self.worker_deadline = float("inf")
+        self.wait_heartbeat = None
         self.vault = root / "vault.db"
         self.fixture = root / "fixtures.db"
         with connection(self.vault) as db:
@@ -453,6 +454,10 @@ class Broker:
                     retry_after = response.getheader("Retry-After")
                     response.read()
                     delay = int(retry_after) if retry_after and retry_after.isdecimal() else 1
+                    # Only a supervised Airtable wait can report progress
+                    # through a full base cooldown. Its identity stays fixed.
+                    if host == sandbox.AIRTABLE and self.wait_heartbeat:
+                        raise sandbox.Throttled(delay, deadline=expiry, heartbeat=self.wait_heartbeat)
                     raise sandbox.Throttled(delay, deadline=retry_deadline)
                 if adapter and response.status == 409:
                     raise ValueError("Conflicting sandbox effect")

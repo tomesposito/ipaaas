@@ -109,22 +109,37 @@ SLACK_MAX_ATTEMPTS = 3
 class Throttled(ValueError):
     """A rate limit, distinct from a credential or generic refusal."""
 
-    def __init__(self, retry_after, *, deadline=float("inf")):
+    def __init__(self, retry_after, *, deadline=float("inf"), heartbeat=None):
         super().__init__(f"Vendor throttling: retry after {retry_after}s")
         self.retry_after = retry_after
         self.deadline = deadline
+        self.heartbeat = heartbeat
+
+    def _check_budget(self, remaining):
+        if remaining >= self.deadline - time.monotonic():
+            raise self
 
     def wait(self):
         """Leave time for a retry under the original execution identity.
         Never shorten the delay or start a fresh budget for another page."""
-        if self.retry_after >= self.deadline - time.monotonic():
-            raise self
-        time.sleep(self.retry_after)
-        if time.monotonic() >= self.deadline:
-            raise self
+        remaining = self.retry_after
+        self._check_budget(remaining)
+        if self.heartbeat and remaining:
+            # Report progress before the first sleep, even if the previous
+            # heartbeat is nearly stale. Charge any overhead to the session.
+            while remaining:
+                chunk = min(remaining, self.heartbeat())
+                self._check_budget(remaining)
+                time.sleep(chunk)
+                remaining -= chunk
+                self._check_budget(remaining)
+            self.heartbeat()
+        else:
+            time.sleep(remaining)
+        self._check_budget(0)
 
 
-def _retry_send(send, method, path, *args, max_attempts, deadline_bound, before_attempt=None):
+def _retry_send(send, method, path, *args, max_attempts, before_attempt=None):
     """Retry only a throttled wire call. Never shorten Retry-After."""
     for attempt in range(1, max_attempts + 1):
         if before_attempt:
@@ -134,10 +149,7 @@ def _retry_send(send, method, path, *args, max_attempts, deadline_bound, before_
         except Throttled as err:
             if attempt == max_attempts:
                 raise
-            if deadline_bound:
-                err.wait()
-            else:
-                time.sleep(err.retry_after)
+            err.wait()
 
 
 class StaleOffset(ValueError):
@@ -236,8 +248,7 @@ SLACK_HISTORY_LIMIT = 1024 * PAGE_SIZE
 
 
 def slack_send(send, method, path, *args):
-    return _retry_send(send, method, path, *args, max_attempts=SLACK_MAX_ATTEMPTS,
-                       deadline_bound=True)
+    return _retry_send(send, method, path, *args, max_attempts=SLACK_MAX_ATTEMPTS)
 
 
 def find_slack_marker(send, channel, marker):
@@ -388,8 +399,7 @@ def github_retry_after(status, header, body):
 
 def github_send(send, method, path, *args):
     """Retry only the refused page or POST, including during marker scans."""
-    return _retry_send(send, method, path, *args, max_attempts=GITHUB_MAX_ATTEMPTS,
-                       deadline_bound=True)
+    return _retry_send(send, method, path, *args, max_attempts=GITHUB_MAX_ATTEMPTS)
 
 
 def github_page(send, path):
@@ -530,8 +540,7 @@ def write_github(resource, row, send, *, preview=False):
 
 
 def sheets_send(send, method, path, *args):
-    return _retry_send(send, method, path, *args, max_attempts=SHEETS_MAX_ATTEMPTS,
-                       deadline_bound=True)
+    return _retry_send(send, method, path, *args, max_attempts=SHEETS_MAX_ATTEMPTS)
 
 
 def sheets_grids(send):
@@ -684,8 +693,7 @@ def write_sheets(row, send, *, preview=False):
 
 
 def stripe_send(send, method, path, *args):
-    return _retry_send(send, method, path, *args, max_attempts=STRIPE_MAX_ATTEMPTS,
-                       deadline_bound=True)
+    return _retry_send(send, method, path, *args, max_attempts=STRIPE_MAX_ATTEMPTS)
 
 
 STRIPE_ID_SUFFIX = re.compile(r"[A-Za-z0-9_-]+")
@@ -815,8 +823,7 @@ def read_stripe(resource, send):
 
 
 def hubspot_send(send, method, path, *args):
-    return _retry_send(send, method, path, *args, max_attempts=HUBSPOT_MAX_ATTEMPTS,
-                       deadline_bound=True)
+    return _retry_send(send, method, path, *args, max_attempts=HUBSPOT_MAX_ATTEMPTS)
 
 
 HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z)?")
@@ -1419,7 +1426,7 @@ def write_hubspot(rows, send):
 def airtable_send(send, method, path, *args, before_attempt=None):
     # Honor the full base cooldown (normally 30s) and revalidate before each PATCH.
     return _retry_send(send, method, path, *args, max_attempts=AIRTABLE_MAX_ATTEMPTS,
-                       deadline_bound=False, before_attempt=before_attempt)
+                       before_attempt=before_attempt)
 
 
 def valid_airtable_record(record):
