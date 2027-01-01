@@ -68,9 +68,9 @@ class Machines:
             else:
                 write(custody/"recipient", email)
         elif index == 1:
-            templates = IMAGE.parent/"spike/workload"
+            templates = IMAGE.parent/"workload"
             if templates.is_dir():
-                shutil.copytree(templates, vm/"spike/workload", dirs_exist_ok=True)
+                shutil.copytree(templates, vm/"workload", dirs_exist_ok=True)
             shutil.copytree(IMAGE, vm/"image", dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__"))
             self.verify(vm)

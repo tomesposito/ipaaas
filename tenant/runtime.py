@@ -14,7 +14,7 @@ from reference_connectors import PAIRS, valid_draft
 from sandbox_connectors import PAIRS as SANDBOX_PAIRS
 
 HERE = Path(__file__).resolve().parent
-WORKLOAD = HERE.parent / "spike/workload"
+WORKLOAD = HERE.parent / "workload"
 
 
 def digest(value):
