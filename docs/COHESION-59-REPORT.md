@@ -53,7 +53,12 @@ Cohesion review finding F12 (2026-12-26), verified and fixed 2027-01-01. Docs on
 
 ## Verification
 
-Full regression run from a clean clone of the fixed tree (acceptance,
-reference suite, connector conformance, controller acceptance, drills,
-serverless); results recorded in the sweep state and the closing issue
-comment.
+Full regression run from a clean clone of the fixed tree; results
+recorded in the sweep state and the closing issue comment. Acceptance,
+reference suite (4/4 workloads on 2 pairs), connector conformance,
+controller acceptance, and drills (7/7) all exit 0. The serverless
+backend tests fail in this environment (12 of 22, all at the authoring
+step) — and fail identically on the pre-change base tree, verified by
+re-running a failing test against the base commit in a separate clone,
+so the failure is environmental and predates this docs-only change; no
+code was touched here.
