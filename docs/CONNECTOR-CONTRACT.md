@@ -1,10 +1,12 @@
-# Errand connector contract · B-06
+# Errand connector contract
 
-A connector translates a pinned job operation into a bounded request. The job supplies a broker-issued reference, a logical origin, an operation and classified data. The broker owns the credential, network destination and preview flag. B-06 uses disposable tenants and HTTP recording doubles on `127.0.0.1`. All host names below are fixture `Host` headers. Enrollment accepts a catalog entry and generates synthetic credentials locally.
+This contract covers every connector Errand ships: the three B-06 fixtures (generic REST / webhook, the Slack-style directory, and the Stripe test-mode pattern) and the Phase 4 library connectors C-01 through C-06 (GitHub, Slack, Google Sheets, Stripe full read, HubSpot, Airtable), which extend two of the B-06 fixtures to named systems. The per-connector sections below state each connector's rules; where a library section and a B-06 section both cover one system, the library section is the current one.
+
+A connector translates a pinned job operation into a bounded request. The job supplies a broker-issued reference, a logical origin, an operation and classified data. The broker owns the credential, network destination and preview flag. Every run uses disposable tenants and HTTP recording doubles on `127.0.0.1`. All host names below are fixture `Host` headers. Enrollment accepts a catalog entry and generates synthetic credentials locally.
 
 ## Supported operations and maintenance
 
-| Connector and logical origin | Job operation | Double's wire contract (B-06 revision 1) | Effect class | Fixture maintainer |
+| Connector and logical origin | Job operation | Double's wire contract | Effect class | Fixture maintainer |
 | --- | --- | --- | --- | --- |
 | Generic REST / webhook, `rest.test` | `read` contacts, changes or invoices | `GET /contacts`, `GET /changes?after=N`, `GET /invoices` | Read | Codex |
 | Generic REST / webhook, `rest.test` | `upsert` contacts | `POST /hooks/contacts` with a contact update event and an idempotency key | Write | Codex |
@@ -72,13 +74,13 @@ Before acknowledging replays or sending fresh rows in one PATCH with `performUps
 
 Matching traversals cannot prove completeness or prevent a concurrent write after a row's final observation. Airtable provides no atomic check across the reads and PATCH. The local ledger and destination also commit separately. An uncertain result requires reconciliation before resuming.
 
-Codex owns adapter drift, double fidelity and synthetic reproduction for these three local fixtures. Tom Esposito is the fallback contact for ownership or scope decisions. Each conformance run provisions its own test identity. The sweep owns independent verification and publication. These assignments cover the local build. A vendor account, live scope or production maintenance commitment requires Tom's ruling.
+Maintenance follows the table above: Codex owns adapter drift, double fidelity and synthetic reproduction for the three B-06 fixtures, and the Errand sweep (Muse) maintains the library connectors C-01 through C-06 the same way. Tom Esposito is the fallback contact for ownership or scope decisions. Each conformance run provisions its own test identity. The sweep owns independent verification and publication. These assignments cover the local build. A vendor account, live scope or production maintenance commitment requires Tom's ruling.
 
 ## Authority and credentials
 
 * Follow the `operation(role, method, resource)` pattern in `tenant/reference_connectors.py`. Match the entire role, origin, verb and logical resource before looking up a key. A read reference cannot write. `tenant/broker.py` requires a live build or dispatch session and the exact manifest grant, e.g. `upsert rest.test/contacts`. Unknown methods, fields and routes fail closed. A caller cannot supply a URL, authorization header or idempotency key.
 * The broker connects to the enrolled numeric loopback address and its own fixture port. A fixture checks the presented credential against a verifier before serving the exact wire route. Credentials stay in the tenant vault. Requests recorded for evidence contain paths, synthetic payloads, replay keys and preview state. They omit authorization headers. Job inputs, results and receipts contain no credentials.
-* REST uses a generated fixture credential. Slack models a scoped, expiring OAuth bearer for `users:read`, `users:read.email`, `chat:write` and `channels:history`. Local rotation replaces the bearer and invalidates the old value. Revocation prevents subsequent use. Stripe uses a generated test-only credential. None of the three needs a vendor login, OAuth redirect, external token exchange, payment instrument or network registration.
+* REST uses a generated fixture credential. Slack models a scoped, expiring OAuth bearer for `users:read`, `users:read.email`, `chat:write` and `channels:history`. Local rotation replaces the bearer and invalidates the old value. Revocation prevents subsequent use. Stripe uses a generated test-only credential. The library connectors use the credential shapes their sections above describe, all generated locally the same way: a personal access token for GitHub, OAuth with a broker-held refresh token for Google Sheets and HubSpot, a test-mode restricted key for Stripe's full read, and a per-base personal access token for Airtable. None of the connectors — B-06 fixtures or library — needs a vendor login, OAuth redirect, external token exchange, payment instrument or network registration.
 * A build preview validates the same request and receipt shape as dispatch. The double records it as a preview and leaves its effect ledger untouched. A standing write grant can authorize the generic webhook. A dispatch to Stripe always requires `once stage stripe.test/invoice-drafts` and an owner-approved effect card for the live job and pin. The broker checks expiry, operation and exact rows and consumes the approval in a transaction before egress. Decline, expiry, changed amount or payee, and reuse cannot produce a second write. Only pending invoice items are in scope.
 
 ## Business identity and acknowledgement
@@ -96,7 +98,7 @@ A contact webhook carries one event per row. Staging maps the invoice, payee, US
 | Unclassified operation or payload, missing grant, expired session or invalid approval | Broker denies before sending the effect. |
 | Missing, revoked, expired or insufficiently scoped credential | Enrollment or identity needs attention. Refuse the operation and suppress the credential in diagnostics. |
 | Schema or protocol drift | Reject an unexpected envelope, invalid page cursor or unverifiable success. The contact workload also detects missing required fields. |
-| Incomplete source | Reconcile the declared REST total or contiguous changes page before writing. Slack supplies a continuation cursor. Its terminal page establishes traversal completion, without an independent directory total. |
+| Incomplete source | Reconcile the declared REST total or contiguous changes page before writing. Slack supplies a continuation cursor. Its terminal page establishes traversal completion, without an independent directory total. Each library connector's completeness rule is in its own section above (for example, Sheets reads carry no record total and are bounded by grid dimensions; HubSpot writes wait for the search total to reconcile). |
 | Duplicate or conflict | A unique visible match acknowledges a sequential replay. A changed payload or multiple matches require reconciliation. |
 | Local refusal before any attempt, or preparation stopped before writing | `not attempted`. Check the input, connection, grant or approval. |
 | Failed read, connection refused before send, or explicit rejection ruling out a commit | `failed safely`. No write from this run could have committed. |
