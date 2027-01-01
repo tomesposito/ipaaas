@@ -2848,14 +2848,14 @@ def airtable_connector(e):
     with connection(e.broker.fixture) as db:
         db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 2)")
     assert call("dispatch", grants, "crm", "GET")["expected"] == 6
-    # Retry-After is honored in full, never truncated to a local
-    # cap: with the vendor's documented 30-second cooldown modeled,
-    # the adapter waits the whole delay before its retry.
+    # Airtable sleeps through the full cooldown even when it exceeds
+    # the worker's wait budget. The 60s execution identity still holds.
     with connection(e.broker.fixture) as db:
         db.execute("INSERT OR REPLACE INTO airtable_meta VALUES ('retry_after', '30')")
         db.execute("INSERT OR REPLACE INTO airtable_rate VALUES ('list', 1)")
     sleeps = []
-    with patch("time.sleep", sleeps.append):
+    with patch.object(e.broker, "worker_deadline", 105), patch("time.sleep", sleeps.append), \
+            patch("time.monotonic", lambda: 100 + sum(sleeps)):
         assert call("dispatch", grants, "crm", "GET")["expected"] == 6
     assert sleeps == [30]
     with connection(e.broker.fixture) as db:

@@ -124,6 +124,22 @@ class Throttled(ValueError):
             raise self
 
 
+def _retry_send(send, method, path, *args, max_attempts, deadline_bound, before_attempt=None):
+    """Retry only a throttled wire call. Never shorten Retry-After."""
+    for attempt in range(1, max_attempts + 1):
+        if before_attempt:
+            before_attempt()
+        try:
+            return send(method, path, *args)
+        except Throttled as err:
+            if attempt == max_attempts:
+                raise
+            if deadline_bound:
+                err.wait()
+            else:
+                time.sleep(err.retry_after)
+
+
 class StaleOffset(ValueError):
     """The vendor refused a list offset as expired (HTTP 422
     LIST_RECORDS_ITERATOR_NOT_AVAILABLE). Airtable offsets are opaque and expire; the
@@ -220,18 +236,8 @@ SLACK_HISTORY_LIMIT = 1024 * PAGE_SIZE
 
 
 def slack_send(send, method, path, *args):
-    """One Slack wire call with the throttling discipline: HTTP 429 is
-    classified as throttling, retried after the vendor's Retry-After
-    in full, up to SLACK_MAX_ATTEMPTS total tries."""
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            return send(method, path, *args)
-        except Throttled as err:
-            if attempt >= SLACK_MAX_ATTEMPTS:
-                raise
-            err.wait()
+    return _retry_send(send, method, path, *args, max_attempts=SLACK_MAX_ATTEMPTS,
+                       deadline_bound=True)
 
 
 def find_slack_marker(send, channel, marker):
@@ -382,13 +388,8 @@ def github_retry_after(status, header, body):
 
 def github_send(send, method, path, *args):
     """Retry only the refused page or POST, including during marker scans."""
-    for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
-        try:
-            return send(method, path, *args)
-        except Throttled as err:
-            if attempt == GITHUB_MAX_ATTEMPTS:
-                raise
-            err.wait()
+    return _retry_send(send, method, path, *args, max_attempts=GITHUB_MAX_ATTEMPTS,
+                       deadline_bound=True)
 
 
 def github_page(send, path):
@@ -529,19 +530,8 @@ def write_github(resource, row, send, *, preview=False):
 
 
 def sheets_send(send, method, path, *args):
-    """One Sheets wire call with the quota discipline: HTTP 429 (quota
-    exceeded) is classified as throttling, retried after the vendor's
-    full Retry-After up to SHEETS_MAX_ATTEMPTS
-    total tries, then surfaced as Throttled."""
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            return send(method, path, *args)
-        except Throttled as err:
-            if attempt >= SHEETS_MAX_ATTEMPTS:
-                raise
-            err.wait()
+    return _retry_send(send, method, path, *args, max_attempts=SHEETS_MAX_ATTEMPTS,
+                       deadline_bound=True)
 
 
 def sheets_grids(send):
@@ -694,19 +684,8 @@ def write_sheets(row, send, *, preview=False):
 
 
 def stripe_send(send, method, path, *args):
-    """One Stripe wire call with the rate-limit discipline: HTTP 429
-    (rate_limit_error) is classified as throttling, retried after the
-    vendor's full Retry-After up to
-    STRIPE_MAX_ATTEMPTS total tries, then surfaced as Throttled."""
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            return send(method, path, *args)
-        except Throttled as err:
-            if attempt >= STRIPE_MAX_ATTEMPTS:
-                raise
-            err.wait()
+    return _retry_send(send, method, path, *args, max_attempts=STRIPE_MAX_ATTEMPTS,
+                       deadline_bound=True)
 
 
 STRIPE_ID_SUFFIX = re.compile(r"[A-Za-z0-9_-]+")
@@ -836,18 +815,8 @@ def read_stripe(resource, send):
 
 
 def hubspot_send(send, method, path, *args):
-    """One HubSpot wire call with the rate-limit discipline: HTTP 429
-    with a Retry-After header is classified as throttling, retried up to
-    HUBSPOT_MAX_ATTEMPTS total tries, then surfaced as Throttled."""
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            return send(method, path, *args)
-        except Throttled as err:
-            if attempt >= HUBSPOT_MAX_ATTEMPTS:
-                raise
-            err.wait()
+    return _retry_send(send, method, path, *args, max_attempts=HUBSPOT_MAX_ATTEMPTS,
+                       deadline_bound=True)
 
 
 HUBSPOT_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z)?")
@@ -1448,24 +1417,9 @@ def write_hubspot(rows, send):
 
 
 def airtable_send(send, method, path, *args, before_attempt=None):
-    """One Airtable wire call with the rate-limit discipline: the base
-    limit (5 requests per second per base, published) arrives as HTTP
-    429 with Retry-After, classified as throttling, retried up to
-    AIRTABLE_MAX_ATTEMPTS total tries, then surfaced as Throttled.
-    The delay is honored in full — the vendor documents a 30-second
-    cooldown, and retrying inside it only spends the bounded
-    attempts against a window that has not reopened."""
-    attempt = 0
-    while True:
-        attempt += 1
-        if before_attempt:
-            before_attempt()
-        try:
-            return send(method, path, *args)
-        except Throttled as err:
-            if attempt >= AIRTABLE_MAX_ATTEMPTS:
-                raise
-            time.sleep(err.retry_after)
+    # Honor the full base cooldown (normally 30s) and revalidate before each PATCH.
+    return _retry_send(send, method, path, *args, max_attempts=AIRTABLE_MAX_ATTEMPTS,
+                       deadline_bound=False, before_attempt=before_attempt)
 
 
 def valid_airtable_record(record):
