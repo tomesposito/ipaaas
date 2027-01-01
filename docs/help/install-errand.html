@@ -76,7 +76,7 @@
   <a class="back" href="index.html">← All guides</a>
   <h1>Install Errand</h1>
   <p>For the person setting Errand up on their own machine. At the end, Errand is installed, your workspace is claimed by you, and it is running.</p>
-  <p class="updated">Last updated: <time datetime="2026-12-21">December 21, 2026</time></p>
+  <p class="updated">Last updated: <time datetime="2027-01-01">January 1, 2027</time></p>
 
   <section>
     <h2>Check what you need</h2>
@@ -123,25 +123,40 @@ test -f "$PLATFORM/tenant/controller.py"
 test "$(python3 -B install.py platform.zip "$DIGEST" "$ROOT")" = "$PLATFORM"
 python3 -B "$PLATFORM/tenant/upgrade_channel.py" init state.json "$PLATFORM" "$VERSION"</pre>
       <p>Keep <code>state.json</code>, the <code>releases/</code> folder next to it, and this first installation together. Keep them outside your workspace data.</p>
+      <p>Installing alone does not set up or start a workspace. Setting up a workspace that stays is a separate step, covered in the operator guide. The operator guide also has a practice run that sets up test workspaces and deletes them again at the end — it is a rehearsal, not a way to set up a workspace you keep.</p>
     </div>
   </section>
 
   <section>
     <h2>Claim your workspace</h2>
+    <p>There are two ways a workspace gets claimed, and they are not the same. Use the one that matches how your workspace was set up. A workspace can only be claimed once.</p>
+    <h3>Claim a workspace you installed yourself</h3>
     <div class="card">
+      <p>Before this step, the person who set up the workspace enrolled a fingerprint of your owner credential and received a one-time claim value. The claim value expires five minutes after it is issued, so start only when you are ready to finish.</p>
       <ol>
-        <li>When a workspace is set up for you, you receive an invitation in your mailbox.</li>
-        <li>Open the claim link in the invitation.</li>
-        <li>Check that the machine identity on the claim screen matches the one you were given (1).</li>
-        <li>Paste the one-time claim value from your invitation (2).</li>
-        <li>Choose your owner credential and type it in (3). This is the credential you will sign in with from now on.</li>
+        <li>Open your workspace and select “Claim this tenant.”</li>
+        <li>Type the provisioned machine identity you were given (1).</li>
+        <li>Paste the one-time claim value (2).</li>
+        <li>Type your owner credential (3). This is the same credential that was enrolled for you — you do not choose a new one on this screen.</li>
         <li>Select Claim (4).</li>
-        <li>Save the recovery key the screen gives you somewhere safe. If you lose it, a locked workspace cannot be opened again.</li>
       </ol>
+      <p>This path has no recovery key. Keep your owner credential safe: it is the credential you sign in with from now on.</p>
       <figure>
         <img src="../help-28-screenshots/claim-annotated.png" alt="The claim screen with the machine identity, one-time claim value, owner credential, and Claim button numbered">
-        <figcaption>The claim screen. The numbered marks match the steps above. A claiming workspace can only be claimed once.</figcaption>
+        <figcaption>The claim screen for a workspace you installed yourself. The numbered marks match the steps above.</figcaption>
       </figure>
+    </div>
+    <h3>Claim a workspace that was set up for you</h3>
+    <div class="card">
+      <p>When a workspace is set up for you, you receive an invitation in your mailbox. The invitation link works for 48 hours. Its screens look different from the ones above, and there is nothing to paste: the link itself carries your invitation.</p>
+      <ol>
+        <li>Open the claim link in the invitation.</li>
+        <li>Check that the machine fingerprint on the screen matches the one you were given. You will see this same fingerprint every time you sign in.</li>
+        <li>Set your owner credential and type it in. This is the credential you will sign in with from now on.</li>
+        <li>Select “Show backup key.”</li>
+        <li>Save the recovery key the screen gives you somewhere safe. If you lose it, a locked workspace cannot be opened again.</li>
+        <li>Select Claim.</li>
+      </ol>
     </div>
   </section>
 
@@ -150,7 +165,7 @@ python3 -B "$PLATFORM/tenant/upgrade_channel.py" init state.json "$PLATFORM" "$V
     <div class="card">
       <ol>
         <li>Open your workspace.</li>
-        <li>Type the owner credential you chose when you claimed it.</li>
+        <li>Type the owner credential for your workspace — the one that was enrolled for you, or the one you set when you claimed a workspace that was set up for you.</li>
         <li>Select Sign in. You land in Chat, and your workspace is running.</li>
       </ol>
       <figure>

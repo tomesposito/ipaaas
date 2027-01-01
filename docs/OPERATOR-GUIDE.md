@@ -43,9 +43,13 @@ A second install of the same ZIP and digest returns the same directory.
 The owner keeps `state.json`, its sibling `releases/` directory and the
 initial installation together, outside tenant data.
 
-## Provision, hand over the claim and read lifecycle state
+## Rehearse provisioning and claim (synthetic exercise — destroys its test tenants)
 
-Run the fleet console exercise on the installed software.
+Run the fleet console exercise on the installed software. This is a
+rehearsal only: it provisions two synthetic tenants, exercises the claim
+hand-over end to end, and then destroys its test instance before it
+returns. Nothing it creates is a tenant you keep — to provision a tenant
+that stays, use the fleet console section below instead.
 
 ```sh
 python3 -B "$PLATFORM/tenant/controller_acceptance.py"
@@ -58,6 +62,45 @@ the invitation. The console shows “Claimed” and then “Running”. Repeat c
 is refused. The result includes lifecycle events, platform version,
 heartbeat and resource use. Owner credentials, vault contents and the
 claim link stay outside the fleet store.
+
+## Provision a tenant that stays (fleet console)
+
+Start the fleet console against a state directory you keep. Tenants
+provisioned from the console stay provisioned — running, stopped or
+awaiting claim — until you destroy them from the console.
+
+```sh
+python3 -B "$PLATFORM/tenant/fleet_ui.py" "$PWD/fleet-state" \
+  --mailboxes "$PWD/mailboxes" --operator-key "$PWD/operator.key" \
+  --scan-address <the address the console scans for guests>
+```
+
+It prints the console's loopback address. Provision the tenant from the
+console; the invitation goes to the recipient's mailbox and works for
+48 hours. The recipient opens the link, confirms the VM fingerprint,
+sets an owner credential, saves the recovery key the claim shows, and
+redeems the invitation. The console then shows the tenant as running.
+This invitation flow is the fleet claim described in the install help
+article; it is not the standalone enrollment below.
+
+## Enroll a standalone tenant (no fleet)
+
+A tenant installed on its own, outside the fleet, is claimed by
+enrollment, not by invitation. The owner credential is chosen before
+enrollment: enrollment records only a fingerprint of it, and the claim
+screen asks for that same credential — it does not let the owner pick a
+new one, and it issues no recovery key. Enrollment prints a one-time
+claim value that expires five minutes later, so enroll only when the
+owner is ready to claim right away.
+
+```sh
+python3 -B "$PLATFORM/tenant/app.py" enroll <tenant-root> --owner-fingerprint <SHA-256 hex of the owner credential>
+```
+
+The owner then opens the tenant, selects “Claim this tenant”, and enters
+the provisioned VM identity, the one-time claim value and the enrolled
+owner credential. See the install help article for the owner-facing
+steps and the claim screen.
 
 ## Run the reference workloads
 
