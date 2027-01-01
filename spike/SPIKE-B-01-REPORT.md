@@ -2,6 +2,8 @@
 
 Dec 3, 2026. Build queue item B-01. Settles the open half of D-03 (runtime form) with evidence, per the queue's acceptance.
 
+> The shared Go source and module moved to [`workload/`](../workload/) at the repository root. This directory now holds only the B-01 experiment record, including the harness, host, local binaries, results and report. The paths below describe the original run.
+
 ## What was built
 
 Reference workload #1 (scheduled two-system sync) as ONE shared Go source (stdlib only), compiled two ways:
