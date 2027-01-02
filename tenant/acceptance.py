@@ -40,6 +40,32 @@ def until(fn, seconds=45):
     raise AssertionError(f"Timed out: {fn}")
 
 
+def card_section(screen, card):
+    """Select one card by its resolve form before decoding any escaped data."""
+    matches = []
+    for part in screen.split("<section")[1:]:
+        if not part.startswith(' class="card"'):
+            continue
+        section = part.split("</section>", 1)[0]
+        forms = re.findall(r'<form [^>]*action="/resolve"[^>]*>(.*?)</form>', section, re.S)
+        if any(f'name="id" value="{card}"' in form for form in forms):
+            matches.append(section)
+    section, = matches
+    return section
+
+
+def check_test_card(screen, card):
+    section = card_section(screen, card)
+    # The earlier first-use card also mentions test connections.
+    assert 'data-step="first use"' in screen and 'data-step="first use"' not in section
+    visible, disclosure, rest = section.partition("<details><summary>Details</summary>")
+    details, end, _ = rest.partition("</details>")
+    assert disclosure and end and "<details" not in visible
+    assert "test connection" in visible.split("<h3>Summary</h3>", 1)[1]
+    sample = details.split("<h4>test connection</h4><p>Input</p>", 1)[1]
+    assert "a@example.test" in re.match(r"<pre>(.*?)</pre>", sample, re.S)[1]
+
+
 def snapshot(root, destination):
     # Both fixture scenarios take snapshots at a paused job boundary.
     destination.mkdir()
@@ -114,9 +140,9 @@ def drill(base):
             raise AssertionError("Duplicate approval accepted")
         except HTTPError as e:
             assert e.code == 409
-        until(lambda: query("SELECT 1 FROM cards WHERE step='test'"))
-        assert "test connection" in get() and "a@example.test" in get()
-        decision("test")
+        [(card,)] = until(lambda: query("SELECT id FROM cards WHERE step='test' AND job=1 AND state='waiting'"))
+        check_test_card(get(), card)
+        post("/resolve", id=card, action="approve")
         decision("pin")
         pin1, nonce = query("SELECT pin,creation_nonce FROM jobs")[0]
         assert nonce and 'action="/remove"' not in get("/jobs")

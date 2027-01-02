@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from acceptance import APP, until
+from acceptance import APP, card_section, until
 from broker import ROWS
 from database import connection
 from drills import delivery, due, engine, sql, ui
@@ -247,10 +247,10 @@ def money(e, authority, m, pin):
         due(e.root,1)
         e.dispatch()
         card = waiting()
-        screen = unescape(request("/")[1])
-        section, = [part for part in screen.split("<section>") if f'value="{card}"' in part]
-        assert json.loads(re.search(r"<pre>(.*?)</pre>",section,re.S)[1])["rows"] == [INVOICE]
-        assert operation in section
+        section = card_section(request("/")[1], card)
+        payload = re.search(r"<pre>(.*?)</pre>", section, re.S)[1]
+        assert json.loads(unescape(payload))["rows"] == [INVOICE]
+        assert operation in unescape(section)
         with refused():
             try_once(card,[INVOICE])
         assert runs(e)[-1][0] == "awaiting approval" and wire_writes(e) == control_writes

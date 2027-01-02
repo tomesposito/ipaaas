@@ -15,6 +15,7 @@ import tempfile
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from acceptance import card_section
 from broker import Failure, ROWS
 from database import connection
 import recording_doubles
@@ -243,8 +244,10 @@ def stripe_approval(e, authority, m, pin):
         with refused():
             attempt([INVOICE], once=rejected)
         card = waiting(INVOICE)
-        section, = [part for part in unescape(request("/")[1]).split("<section>") if f'value="{card}"' in part]
-        assert json.loads(re.search(r"<pre>(.*?)</pre>", section, re.S)[1])["rows"] == [INVOICE] and op in section
+        section = card_section(request("/")[1], card)
+        payload = re.search(r"<pre>(.*?)</pre>", section, re.S)[1]
+        assert json.loads(unescape(payload))["rows"] == [INVOICE]
+        assert op in unescape(section)
         with refused():
             attempt([INVOICE], once=card)
         assert decide(card, "approve") == 303 and decide(card, "approve") == 409
