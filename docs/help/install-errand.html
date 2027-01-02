@@ -76,7 +76,7 @@
   <a class="back" href="index.html">← All guides</a>
   <h1>Install Errand</h1>
   <p>For the person setting Errand up on their own machine. At the end, Errand is installed, your workspace is claimed by you, and it is running.</p>
-  <p class="updated">Last updated: <time datetime="2027-01-01">January 1, 2027</time></p>
+  <p class="updated">Last updated: <time datetime="2027-01-02">January 2, 2027</time></p>
 
   <section>
     <h2>Check what you need</h2>
@@ -86,8 +86,10 @@
         <li>Have Python 3.12, Go 1.23, and Node 24 ready, with Go on your PATH.</li>
         <li>Have OpenSSL ready, with libseccomp and Landlock ABI 3 available.</li>
         <li>Keep at least 1 GiB of free space in your temporary folder for the install files and builds.</li>
-        <li>For the encrypted-volume exercises, also have QEMU, busybox-static, cpio, gocryptfs, and fusermount3 ready, and set <code>IPAAS_DRILL_KERNEL</code> to the full path of your kernel image.</li>
+        <li>For the encrypted-volume exercises with QEMU, have busybox-static, cpio, gocryptfs, and fusermount3 ready. Set <code>ERRAND_DRILL_KERNEL</code> to the full path of your kernel image. <code>IPAAS_DRILL_KERNEL</code> is also accepted.</li>
+        <li>If you run the setup rehearsal as root with FUSE directly on your machine, set <code>ERRAND_SCAN_ADDRESS</code> to a non-loopback IPv4 address assigned to your machine. <code>IPAAS_SCAN_ADDRESS</code> is also accepted. QEMU supplies its own test address.</li>
       </ol>
+      <p>For either setting, if you use both names, Errand uses the one that starts with <code>ERRAND_</code>.</p>
     </div>
   </section>
 

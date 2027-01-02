@@ -6,9 +6,21 @@ Use x86-64 Linux with Python 3.12, Go 1.23 on PATH, Node 24, OpenSSL,
 libseccomp and Landlock ABI 3. The synthetic tenant exercises use loopback
 sockets. For the encrypted guest exercises, provide QEMU with TCG and its
 firmware, busybox-static, cpio, gocryptfs, fusermount3 and a distribution
-kernel with built-in FUSE and devtmpfs. Set `IPAAS_DRILL_KERNEL` to the
-absolute path of its vmlinuz. Use a temporary filesystem with at least
+kernel with built-in FUSE and devtmpfs. Use a temporary filesystem with at least
 1 GiB free for the guest images and Go builds (`TMPDIR` selects it).
+
+For QEMU, set `ERRAND_DRILL_KERNEL` to the absolute path of the kernel
+image. `IPAAS_DRILL_KERNEL` is also accepted. Without an explicit path,
+the provisioning and storage exercises look for
+`/usr/local/share/errand/drill-vmlinuz`, then
+`/usr/local/share/ipaaas/drill-vmlinuz`, then the last file in
+alphabetical order matching `/boot/vmlinuz*`.
+
+When running the provisioning exercise as root with native FUSE, set
+`ERRAND_SCAN_ADDRESS` to a non-loopback IPv4 address assigned to the
+host. `IPAAS_SCAN_ADDRESS` is also accepted. QEMU supplies its own test
+address. For both settings, the `ERRAND_` name takes precedence if you
+set both names.
 
 Start a shell in a fresh directory containing the custodian's `platform.zip`
 and standalone `install.py`. Obtain the installer, initial release number
@@ -59,7 +71,7 @@ Look for `B05_RESULT`. The console provisions two synthetic tenants.
 Each invitation goes to the recipient mailbox. The recipient confirms the
 VM fingerprint, sets an owner credential, saves the recovery key and redeems
 the invitation. The console shows “Claimed” and then “Running”. Repeat claim
-is refused. The result includes lifecycle events, platform version,
+is refused. The result includes lifecycle events, the fleet build label,
 heartbeat and resource use. Owner credentials, vault contents and the
 claim link stay outside the fleet store.
 
@@ -69,7 +81,7 @@ Start the fleet console against a state directory you keep. Tenants
 provisioned from the console stay provisioned — running, stopped or
 awaiting claim — until you destroy them from the console.
 
-```sh
+```text
 python3 -B "$PLATFORM/tenant/fleet_ui.py" "$PWD/fleet-state" \
   --mailboxes "$PWD/mailboxes" --operator-key "$PWD/operator.key" \
   --scan-address <the address the console scans for guests>
@@ -93,7 +105,7 @@ new one, and it issues no recovery key. Enrollment prints a one-time
 claim value that expires five minutes later, so enroll only when the
 owner is ready to claim right away.
 
-```sh
+```text
 python3 -B "$PLATFORM/tenant/app.py" enroll <tenant-root> --owner-fingerprint <SHA-256 hex of the owner credential>
 ```
 

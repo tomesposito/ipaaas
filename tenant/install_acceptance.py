@@ -290,7 +290,7 @@ def run_guide():
         sections = re.findall(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", guide, re.M | re.S)
         phases = [(title, block) for title, body in sections
                   for block in re.findall(r"^```sh\n(.*?)^```$", body, re.M | re.S)]
-        expected = ["Install", "Provision, hand over the claim and read lifecycle state",
+        expected = ["Install", "Rehearse provisioning and claim (synthetic exercise — destroys its test tenants)",
                     "Run the reference workloads", "Check the signed advisory",
                     "Rehearse a suspended run (synthetic kit only)", "Apply the signed release",
                     "Verify the resumed run (synthetic kit only)", "Back up and restore"]
