@@ -59,6 +59,7 @@ def check_test_card(screen, card):
     # The earlier first-use card also mentions test connections.
     assert 'data-step="first use"' in screen and 'data-step="first use"' not in section
     visible, disclosure, rest = section.partition("<details><summary>Details</summary>")
+    assert 'data-step="test"' in visible and "<h2>Job 1 · Test results</h2>" in visible
     details, end, _ = rest.partition("</details>")
     assert disclosure and end and "<details" not in visible
     assert "test connection" in visible.split("<h3>Summary</h3>", 1)[1]

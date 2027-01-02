@@ -87,6 +87,16 @@ def pre(value):
     return "<pre>" + escape(json.dumps(value, indent=2, ensure_ascii=False)) + "</pre>"
 
 
+STEP_LABELS = {
+    "plan": "Job plan",
+    "first use": "Test connections",
+    "test": "Test results",
+    "pin": "Job version",
+    "patch": "Proposed fix",
+    "effect": "One write",
+}
+
+
 # B-11: status is always a labeled badge — an icon glyph plus text, with the
 # guide's status color as a third signal, never color alone. Denied (owner or
 # broker refused the operation), effect-unknown (the effect may have happened;
@@ -467,7 +477,9 @@ def tenant_handler(engine, token, *, authority=None, offline=False, vm_identity=
                             body += "<p>Describe the CRM sync to create your first job. I’ll ask for test connections when needed.</p>"
                         body += self.form("ask",f'<input type="text" name="ask" aria-label="Job request" value="{ASK}"><button>Plan job</button>')
                         for c in cards:
-                            body += f'<section class="card" data-step="{escape(c["step"])}" data-state="{escape(c["state"])}"><h2>Job {c["job"]} · {escape(c["step"])}</h2>'
+                            label = STEP_LABELS.get(c["step"], c["step"])
+                            body += (f'<section class="card" data-step="{escape(c["step"])}" data-state="{escape(c["state"])}">'
+                                     f'<h2>Job {c["job"]} · {escape(label)}</h2>')
                             # B-11: labeled status badge on every card state.
                             if c["state"] == "waiting" and c["expiry"] > time.time():
                                 body += badge("waiting")

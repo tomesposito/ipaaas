@@ -1,5 +1,5 @@
 [Unit]
-Description=B-02 synthetic tenant schedule supervisor
+Description=Errand schedule supervisor for synthetic tenants
 After=local-fs.target
 RequiresMountsFor=/var/lib/ipaaas-fence
 

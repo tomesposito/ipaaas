@@ -48,12 +48,14 @@ def exercise(base, address):
         return json.loads(fleet.record(run).read_text())
     try:
         http(ui,expected=401)
-        assert "New tenant" in op("/")
+        index = op("/")
+        assert "New tenant" in index and "<th>Build label</th>" in index
         for number in (1,2):
             email = f"owner{number}@example.test"
             box = host.mail/email
             box.mkdir(mode=0o700)
             form = op("/new")
+            assert f'Build label <select name=version><option>{VERSION}</option>' in form
             run = re.search('name=run value="([^"]+)"',form)[1]
             fields = dict(run=run,name=f"Tenant {number}",email=email,size=SIZE,version=VERSION)
             if number==2:

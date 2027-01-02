@@ -125,13 +125,13 @@ def console(fleet, operator):
                                     +escape(str(row["resources"]))+"</td></tr>")
                     body = ('<h1>Tenant fleet</h1><p><a class="btnlink" href="/new">New tenant</a></p>'
                             '<div class="tblwrap"><table class="tbl"><thead><tr><th>Tenant</th><th>Status</th>'
-                            "<th>Version</th><th>Heartbeat</th><th>Resources</th></tr></thead><tbody>"
+                            "<th>Build label</th><th>Heartbeat</th><th>Resources</th></tr></thead><tbody>"
                             +"".join(rows)+"</tbody></table></div>")
                 elif self.command == "GET" and route == "new":
                     body = self.form("create", '<label>Tenant name <input name=name required></label>'
                         '<label>Owner email <input type=email name=email required></label>'
                         f'<label>VM size <select name=size><option>{SIZE}</option></select></label>'
-                        f'<label>Agent image <select name=version><option>{VERSION}</option></select></label>'
+                        f'<label>Build label <select name=version><option>{VERSION}</option></select></label>'
                         '<button>Create</button><a href="/">Cancel</a>', str(uuid.uuid4()))
                 else:
                     raw = self.rfile.read(min(int(self.headers.get("Content-Length",0)),8192)).decode() if self.command=="POST" else url.query
