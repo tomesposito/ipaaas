@@ -16,6 +16,8 @@ import time
 from urllib.parse import urlencode
 import zipfile
 
+from storage_guest import configured_drill_kernel, scan_address
+
 HERE = Path(__file__).resolve().parent
 STATE = Path("state.json")
 CASE = Path("rehearsal").absolute()
@@ -305,8 +307,11 @@ def run_guide():
             program_dirs.append(str(Path(path).resolve().parent))
         env = dict(PATH=os.pathsep.join(dict.fromkeys([*program_dirs, "/usr/bin", "/bin"])),
                    HOME=str(home), TMPDIR=str(scratch), LC_ALL="C.UTF-8", DIGEST=digest, VERSION="1")
-        if "IPAAS_DRILL_KERNEL" in os.environ:
-            env["IPAAS_DRILL_KERNEL"] = str(Path(os.environ["IPAAS_DRILL_KERNEL"]).resolve())
+        env["ERRAND_SCAN_ADDRESS"] = scan_address()
+        kernel = configured_drill_kernel()
+        if kernel:
+            # Resolve before the guide shell changes to the delivery directory.
+            env["ERRAND_DRILL_KERNEL"] = str(Path(kernel).resolve())
         started = time.monotonic()
         required = ["B05_RESULT ", "4/4 workloads passed on 2 pairs each", "Signed security release 2",
                     "SUSPENDED ", "upgraded", "RESUMED ", "RESTORE_RESULT "]

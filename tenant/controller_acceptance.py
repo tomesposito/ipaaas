@@ -17,7 +17,7 @@ from controller import Fleet, Machines, SIZE, VERSION, STEPS
 from database import connection
 from fleet_host import operator_console
 from storage_drill import operator_access
-from storage_guest import initramfs
+from storage_guest import drill_kernel, initramfs, scan_address
 from volume import crypt
 
 
@@ -224,14 +224,10 @@ def main():
         raise RuntimeError("Assertions must be enabled")
     os.umask(0o077)
     if Path("/dev/fuse").exists() and os.geteuid()==0:
-        address = os.environ.get("IPAAS_SCAN_ADDRESS","192.0.2.1")
         with tempfile.TemporaryDirectory() as folder:
-            print("B05_RESULT "+json.dumps(exercise(Path(folder),address)),flush=True)
+            print("B05_RESULT "+json.dumps(exercise(Path(folder),scan_address())),flush=True)
         return
-    kernels = sorted(Path("/boot").glob("vmlinuz*"))+[Path("/usr/local/share/ipaaas/drill-vmlinuz")]
-    kernel = os.environ.get("IPAAS_DRILL_KERNEL") or next((p for p in kernels if p.exists()),None)
-    if not kernel:
-        raise RuntimeError("Set IPAAS_DRILL_KERNEL to the B-03 drill kernel")
+    kernel = drill_kernel()
     with tempfile.TemporaryDirectory() as folder:
         archive = initramfs(Path(folder), entry="controller_acceptance",
                             extra_programs=("node",), extra_modules=("claim_guest","controller","fleet_ui","fleet_host","controller_acceptance","storage_guest"))

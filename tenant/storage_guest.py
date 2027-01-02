@@ -14,6 +14,29 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
+def scan_address():
+    return os.environ.get("ERRAND_SCAN_ADDRESS", os.environ.get("IPAAS_SCAN_ADDRESS", "192.0.2.1"))
+
+
+def configured_drill_kernel():
+    return os.environ.get("ERRAND_DRILL_KERNEL", os.environ.get("IPAAS_DRILL_KERNEL"))
+
+
+def drill_kernel(root=Path("/")):
+    """Use the requested image, then a dedicated drill image, then the last /boot name."""
+    configured = configured_drill_kernel()
+    if configured:
+        return Path(configured)
+    for name in ("errand", "ipaaas"):
+        image = root / "usr/local/share" / name / "drill-vmlinuz"
+        if image.is_file():
+            return image
+    images = sorted(p for p in (root / "boot").glob("vmlinuz*") if p.is_file())
+    if not images:
+        raise RuntimeError("Set ERRAND_DRILL_KERNEL to the path of a kernel with FUSE and devtmpfs")
+    return images[-1]
+
+
 def initramfs(work, handoff=None, *, owner=None, entry="storage_drill", extra_modules=(), extra_programs=()):
     tree = work/"root"
     tree.mkdir()
@@ -87,12 +110,7 @@ def storage_evidence():
         from storage_drill import exercise
         with tempfile.TemporaryDirectory() as folder:
             return exercise(Path(folder))
-    kernel = os.environ.get("IPAAS_DRILL_KERNEL")
-    if not kernel:
-        kernels = sorted(Path("/boot").glob("vmlinuz*")) + list(Path("/usr/local/share/ipaaas").glob("drill-vmlinuz"))
-        if not kernels:
-            raise RuntimeError("Storage probe requires guest FUSE or IPAAS_DRILL_KERNEL and QEMU")
-        kernel = kernels[-1]
+    kernel = drill_kernel()
     def boot(handoff=None, owner=None):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
