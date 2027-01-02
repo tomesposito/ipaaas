@@ -45,9 +45,9 @@ Errand's claims are the ones its harnesses have passed, on synthetic data and te
 
 | Check | Result |
 | --- | --- |
-| Seven pre-live-credentials drills: handover, denied operation, lost acknowledgement, reboot, restore, model off, workload envelope | 7 of 7 passed |
+| Seven pre-live-credentials drills: handover, denied operation, lost acknowledgement, simulated reboot, restore, model off, workload envelope | 7 of 7 passed |
 | Four reference workloads — scheduled sync, webhook, polling with checkpoints, money-adjacent approval — each on two vendor fixture pairs | 4 of 4, on both pairs |
-| Connector conformance: generic REST/webhook, a SaaS directory, a money-adjacent test-mode connector | 5 cases passed across 3 connectors |
+| Connector conformance: baseline cases for generic REST/webhook, a SaaS directory, a money-adjacent test-mode connector, plus a broker probe for each library connector | 5 baseline cases passed across 3 connectors, and all 6 library connector probes passed (GitHub, Slack, Google Sheets, Stripe, HubSpot, Airtable) |
 | Clean install from the operator guide alone, including a signed upgrade applied while an invoice waited for approval | Passed — the invoice resumed and completed on its original pin |
 
 The first connectors were verified against local recording doubles and sandbox fixtures, not live vendor accounts. Vendor interoperability is still untested, and this page will say so until it isn't.
@@ -87,7 +87,7 @@ Expect eight `PASS` lines and exit 0. Each line identifies the workload, vendor 
 
 The [B-04 evidence report](docs/WORKLOADS-B-04-REPORT.md) records the results for both pairs. The B-02 and B-03 regression commands and the extra guest-storage prerequisites for B-03 are documented below.
 
-Run `python3 tenant/connector_conformance.py` with the same prerequisites to exercise the generic REST/webhook, Slack-style directory and Stripe test-mode invoice-item connectors. The five cases use loopback recording doubles and locally generated credentials. See the [connector contract](docs/CONNECTOR-CONTRACT.md) for the supported operations and approval rules.
+Run `python3 tenant/connector_conformance.py` with the same prerequisites to exercise the generic REST/webhook, Slack-style directory and Stripe test-mode invoice-item connectors. Those five baseline cases use loopback recording doubles and locally generated credentials. The same run also checks pinned recovery for each library connector and runs a broker probe for each one (GitHub, Slack, Google Sheets, Stripe, HubSpot, Airtable); its final summary line reports the baseline cases, the pinned recoveries and the library probes separately. See the [connector contract](docs/CONNECTOR-CONTRACT.md) for the supported operations and approval rules.
 
 The pre-built connector library — GitHub, Slack, Google Sheets, Stripe, HubSpot, and Airtable, each verified against a local double built from the vendor's published API, with live interoperability untested — is catalogued in [docs/CONNECTORS.md](docs/CONNECTORS.md), with operations, effect classes, auth shape, and the quirks each connector absorbs.
 
@@ -116,7 +116,7 @@ For boot supervision, [the systemd unit](tenant/watchdog.service) gives the watc
 
 Run `python3 tenant/acceptance.py` for the HTTP create flow, offline schedule, drift approval and rejection, broker denial, completeness and recovery drills. It creates and removes private temporary tenants and loopback destinations.
 
-Run `python3 tenant/drills.py` for the seven B-03 gates. The storage and Unix permissions probes use a disposable guest with FUSE. On a FUSE-less x86-64 host the runner uses QEMU TCG, busybox-static, cpio, gocryptfs, fusermount3 and a distro kernel with built-in FUSE and devtmpfs. Set `IPAAS_DRILL_KERNEL` to its vmlinuz path or install the test kernel at `/usr/local/share/ipaaas/drill-vmlinuz`. The two emulated boots have loopback only and receive no host filesystem mounts. The remaining drills use temporary synthetic directories and test destinations.
+Run `python3 tenant/drills.py` for the seven B-03 gates. The gate named reboot is simulated: it ends processes, transfers a snapshot to a fenced standby and resumes from disk — no VM or kernel is rebooted. (A real guest boot does happen elsewhere: the storage and Unix permissions probes use a disposable guest with FUSE. On a FUSE-less x86-64 host the runner uses QEMU TCG, busybox-static, cpio, gocryptfs, fusermount3 and a distro kernel with built-in FUSE and devtmpfs. Set `IPAAS_DRILL_KERNEL` to its vmlinuz path or install the test kernel at `/usr/local/share/ipaaas/drill-vmlinuz`. The two emulated boots have loopback only and receive no host filesystem mounts.) The remaining drills use temporary synthetic directories and test destinations.
 
 ### Run the synthetic fleet controller (B-05)
 

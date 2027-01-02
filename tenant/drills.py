@@ -512,7 +512,7 @@ def measure_envelope(root, authority):
 
 
 GATES = [("Handover", handover), ("Denied operation", denied), ("Lost acknowledgement", lost_ack),
-         ("Reboot", reboot), ("Restore", restore), ("Model-off", model_off), ("Workload envelope", envelope)]
+         ("Reboot (simulated: process loss + snapshot recovery, no VM reboot)", reboot), ("Restore", restore), ("Model-off", model_off), ("Workload envelope", envelope)]
 
 
 def main():
@@ -524,7 +524,8 @@ def main():
     os.umask(0o077)
     report = ["# B-03 pre-live credential drills", datetime.now(timezone.utc).isoformat(),
               "Reproduce with `python3 tenant/drills.py --report /tmp/B-03.md`. "
-              "Each probe uses fresh local directories and synthetic loopback fixtures. Exit 1 means at least one gate is open."]
+              "Each probe uses fresh local directories and synthetic loopback fixtures. Exit 1 means at least one gate is open.",
+              "The reboot gate is simulated recovery (process loss, snapshot transfer to a fenced standby, resume from disk); no VM or kernel is rebooted. Observed guest boots belong to the storage probes, not to this gate."]
     passed = 0
     for i, (name, probe) in enumerate(GATES, 1):
         with tempfile.TemporaryDirectory() as folder:
