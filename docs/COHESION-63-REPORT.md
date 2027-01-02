@@ -51,4 +51,14 @@ only code change is the drills gate label and report preamble text.
 
 ## Verification
 
-Filled in after the sweep's clean-clone regression run.
+Baseline, before editing: `python3 -B tenant/connector_conformance.py`
+exit 0 on the pre-change tree; its summary line separates the baseline
+contracts, pinned recoveries and library probes, as quoted above.
+
+Sweep verification from a clean clone of the fixed tree (Go 1.23.4 on
+PATH, persisted drill kernel): acceptance exit 0, reference_suite
+exit 0, connector_conformance exit 0 (summary: 3/3 local connector
+contracts, 6/6 pinned recoveries, the read-only Stripe pin and all six
+library broker probes passed), controller_acceptance exit 0, drills
+exit 0 — 7/7 gates, with gate 4 printed as "Reboot (simulated: process
+loss + snapshot recovery, no VM reboot) — PASS".
