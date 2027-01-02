@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Update Errand and restore a backup · Help center · Errand</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --canvas: #EEF0F5;
+    --card: white;
+    --ink: #18223B;
+    --muted: #526078;
+    --border: #D5DBE8;
+    --link: #344BD4;
+    --success: #087A55;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --canvas: #18223B;
+      --card: #222E48;
+      --ink: #F4F6FC;
+      --muted: #B8C3DA;
+      --border: #43516E;
+      --link: #A9B6FF;
+      --success: #4ADE80;
+    }
+  }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 1rem/1.5 Inter, system-ui, sans-serif; }
+  h1, h2, h3, .brand, strong { margin: 0; font-family: Manrope, system-ui, sans-serif; line-height: 1.3; }
+  h1 { font-size: clamp(1.5rem, 4vw, 1.75rem); letter-spacing: -.025em; }
+  h2 { font-size: 1.25rem; margin: 1.75rem 0 .65rem; }
+  p { margin: 0 0 .65rem; }
+  a { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; color: var(--link); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; text-underline-offset: .2em; }
+  a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); }
+  .bar, main { max-width: 720px; margin: auto; padding: 0 20px; }
+  .bar, .brand, nav { display: flex; align-items: center; }
+  .bar { flex-wrap: wrap; justify-content: space-between; gap: 4px 24px; padding-block: 14px; }
+  .brand { gap: 16px; font-weight: 700; font-size: 1.1rem; }
+  picture { display: flex; padding-right: 16px; border-right: 1px solid var(--border); }
+  .brand img { width: 120px; height: auto; }
+  nav { gap: 24px; font-size: .94rem; }
+  main { padding-block: 32px 56px; }
+  .back { margin-bottom: 12px; }
+  .updated { color: var(--muted); font-size: .9rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 1rem; }
+  ol { margin: 0; padding-left: 1.4rem; }
+  ol li { margin-bottom: .65rem; }
+  ol li:last-child { margin-bottom: 0; }
+  figure { margin: .5rem 0 0; }
+  figure img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 8px; }
+  figcaption { color: var(--muted); font-size: .9rem; margin-top: 6px; }
+  .related a { display: flex; padding: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="../brand/logos/errand-reverse.svg">
+        <img src="../brand/logos/errand-primary.svg" alt="Errand">
+      </picture>
+      Help center
+    </div>
+    <nav>
+      <a href="../index.html">Errand home</a>
+      <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">Operator guide</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <a class="back" href="index.html">← All guides</a>
+  <h1>Update Errand and restore a backup</h1>
+  <p>For the person who looks after the machine Errand runs on. This guide explains, in plain words, what updating, going back to an older version, and restoring a backup do. The exact steps are in the operator guide, linked at the end.</p>
+  <p class="updated">Last updated: <time datetime="2027-01-01">January 1, 2027</time></p>
+  <section>
+    <h2>Update to a newer version</h2>
+    <div class="card">
+      <ol>
+        <li>Errand only accepts updates that carry a valid signature from a signer you trust. An update that fails the check, names a signer you have removed, or steps below the lowest version you allow is refused.</li>
+        <li>The new version is checked before it takes over, and your jobs keep running on the version each one was approved on until a version that can run them takes over.</li>
+        <li>The older version is kept on the machine after an update. Nothing is thrown away.</li>
+      </ol>
+    </div>
+  </section>
+  <section>
+    <h2>Go back to the older version</h2>
+    <div class="card">
+      <p>If an update causes trouble, you can start the kept older version again. That is the whole of going back: the older version was never removed, and your jobs and their history stay as they are.</p>
+    </div>
+  </section>
+  <section>
+    <h2>Back up and restore</h2>
+    <div class="card">
+      <ol>
+        <li>A backup is a copy of your workspace, taken while Errand is stopped. The copy is scrambled, so it can only be opened with your key.</li>
+        <li>Keep the key separate from the copy. A copy without its key cannot be opened, by anyone.</li>
+        <li>To restore, put the copy in place on a fresh disk, open it with your key, and switch the restored workspace on before its jobs start running again.</li>
+      </ol>
+      <p>The exact steps for updating, going back, and restoring are in the <a href="https://github.com/tomesposito/ipaaas/blob/main/docs/OPERATOR-GUIDE.md">operator guide</a>.</p>
+    </div>
+  </section>
+  <section>
+    <h2>Related guides</h2>
+    <div class="card related">
+      <a href="install-errand.html">Install Errand</a>
+      <a href="read-a-failure.html">Read a failure</a>
+      <a href="release-notes.html">Release notes</a>
+    </div>
+  </section>
+</main>
+</body>
+</html>
