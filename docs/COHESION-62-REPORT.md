@@ -42,3 +42,14 @@ verification remains outstanding.
 This test-only change has no user-visible effect. No release note or
 knowledge base article change is needed. Rendering, authentication,
 schema and data paths are unchanged.
+
+## Sweep verification (January 1, 2027)
+
+The sweep independently re-ran the full regression set from a clean clone
+(/tmp/i62-verify, HEAD 5128ec9, Go 1.23.4 on PATH, persisted drill kernel):
+acceptance exit 0, reference_suite exit 0, connector_conformance exit 0,
+drills exit 0 (7/7 gates), controller_acceptance exit 0 on re-run — the
+first controller attempt failed only in finally-cleanup guest shutdown
+("Guest shutdown failed" in host.stop, exercise body passed), the same
+environmental flake recorded for B-14. Logs: i62-verify-*.log in the
+sweep's hidden_files.
